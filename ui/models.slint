@@ -299,6 +299,7 @@ export struct GalleryThumb {
 export struct SocialPerson {
     xuid: string,
     gamertag: string,
+    initial: string,
     suffix: string,
     presence: string,
     online: bool,
@@ -307,17 +308,23 @@ export struct SocialPerson {
     reason: string,
     focus-id: int,
     menu-id: int,
+    party-id: int,
 }
 
 export struct SocialConversation {
     id: string,
+    peer: string,
     gamertag: string,
+    initial: string,
     preview: string,
     unread: bool,
+    online: bool,
     avatar: image,
     avatar-loaded: bool,
     enabled: bool,
     focus-id: int,
+    menu-id: int,
+    party-id: int,
 }
 
 export struct SocialMessage {
@@ -342,12 +349,36 @@ export struct SocialTab {
 }
 
 export struct PartyAction {
+    speaking: bool,
     key: string,
+    dismiss-key: string,
+    dismiss-label: string,
     label: string,
     enabled: bool,
     focus-id: int,
     member-name: string,
     member-detail: string,
+    member-role: string,
+    member-xuid: string,
+    control: string,
+    checked: bool,
+    accessible-label: string,
+    avatar: image,
+    avatar-loaded: bool,
+    initial: string,
+}
+
+export struct PartyPickRow {
+    xuid: string,
+    gamertag: string,
+    initial: string,
+    avatar: image,
+    avatar-loaded: bool,
+    online: bool,
+    presence: string,
+    selected: bool,
+    enabled: bool,
+    focus-id: int,
 }
 
 export struct PartyMember {

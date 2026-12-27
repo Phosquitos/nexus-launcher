@@ -151,7 +151,7 @@ struct Entry {
     key: String,
     capability: Option<[u8; 32]>,
     activity: Option<[u8; 32]>,
-    sender_xuid: String,
+    sender_xuid: Option<String>,
     expires: u64,
     deadline: Instant,
     fingerprint: Fingerprint,
@@ -248,7 +248,8 @@ impl Incoming {
             key: key.to_ascii_lowercase(),
             capability,
             activity,
-            sender_xuid,
+            // Keep the offer actionable, but never resolve our own avatar as a peer.
+            sender_xuid: (sender_xuid != receiver).then_some(sender_xuid),
             expires,
             deadline: now + Duration::from_millis(remaining),
             fingerprint,
@@ -391,6 +392,19 @@ mod inbox_tests {
     }
     const OFFER_ID: &str = "11111111-2222-3333-4444-555555555555";
     const URI: &str = "ms-xbl-multiplayer://inviteAccept?invitedUser=42&sender=88&connectionString=opaque%20%2B%20text%26%3F";
+
+    #[test]
+    fn game_invite_self_sender_is_not_an_avatar_peer() {
+        let mut inbox = Incoming::default();
+        let uri = URI.replace("sender=88", "sender=42");
+        assert!(inbox.offer(
+            &[OFFER_ID, &uri, "Player", &expiry().to_string()],
+            "42",
+            Instant::now(),
+            expiry() - 1000
+        ));
+        assert!(inbox.project()[0]["senderXuid"].is_null());
+    }
 
     #[test]
     fn game_inbox_filters_owner_title_transport_and_expiry() {

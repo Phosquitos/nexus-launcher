@@ -40,7 +40,7 @@ impl Queue{
     }
     result.map(|_| ())
    })();
-   if let Err(error)=result{let mut row=shared.lock().unwrap();row["status"]="failed".into();row["bytesPerSecond"]=Value::Null;row["error"]=format!("{error}. Existing game, prefix, saves and partial content were kept.").into();for key in ["canPause","canCancel","cancelling","controlPending"]{row[key]=false.into();}}
+   if let Err(error)=result{let mut row=shared.lock().unwrap();super::record_failure(&mut row,&error);row["status"]="failed".into();row["bytesPerSecond"]=Value::Null;row["error"]=format!("{error}. Existing game, prefix, saves and partial content were kept.").into();for key in ["canPause","canCancel","cancelling","controlPending"]{row[key]=false.into();}}
    })?;Ok(Self{id,row,live,play_loan,stopping,send:Some(send),worker:Some(worker)})
  }
 }

@@ -193,6 +193,9 @@ pub fn spawn_core(profile: &Path) -> Result<(Arc<Wire>, Child), WireError> {
     let mut command = Command::new(executable);
     command.arg("--rust-core").arg(profile).env_clear()
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    if crate::core_party_media::tx_diagnostic_enabled() {
+        command.env(crate::core_party_media::TX_DIAGNOSTIC, "1");
+    }
     if let Some(market) = host_catalog_market() {
         command.env("NEXUS_CORE_LOCALE_MARKET", market);
     }

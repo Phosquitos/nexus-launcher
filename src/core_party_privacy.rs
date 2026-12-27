@@ -14,7 +14,9 @@ pub(super) const TRACKS: usize = 15;
 pub(super) struct Probe {
     pub(super) xuid: String,
     version: u64,
-    track: Track,
+    // A roster-bound relay grant can precede the first RTP packet. It must
+    // never double as a grant for a subsequently attached local track.
+    track: Option<Track>,
 }
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Change {
@@ -116,7 +118,7 @@ impl Privacy {
             !self.roster_pending && self.members.contains(xuid) && peer.checked == Some(true);
         let muted = !allowed || self.muted.contains(xuid);
         let Some(track) = self.tracks.get(&peer.mid) else {
-            return Self::close(xuid, None);
+            return vec![Change::Relay(xuid.to_owned(), allowed, muted)];
         };
         if muted {
             vec![
@@ -129,6 +131,12 @@ impl Privacy {
                 Change::Gate(track.clone(), true),
             ]
         }
+    }
+    pub(super) fn speakers(&self, tracks: &[u32]) -> Vec<String> {
+        self.peers.iter().filter(|(id, p)| {
+            !self.roster_pending && self.members.contains(*id) && !self.muted.contains(*id)
+                && p.checked == Some(true) && self.tracks.get(&p.mid).is_some_and(|t| tracks.contains(&t.serial))
+        }).map(|(id, _)| id.clone()).collect()
     }
     pub(super) fn add_peer(&mut self, xuid: String, mid: String) -> io::Result<Vec<Change>> {
         if xuid == self.own
@@ -170,10 +178,16 @@ impl Privacy {
         let version = self.version();
         let mut changes = Vec::new();
         for (xuid, p) in self.peers.iter_mut().filter(|(_, p)| p.mid == track.mid) {
+            // Keep a verified relay flowing while the newly arrived, initially
+            // closed track gets its own serial-bound authorization.
+            if p.checked == Some(true) && !self.roster_pending && self.members.contains(xuid) {
+                changes.push(Change::Gate(track.clone(), false));
+            } else {
+                changes.extend(Self::close(xuid, Some(&track)));
+            }
             p.version = version;
             p.checked = None;
             p.in_flight = false;
-            changes.extend(Self::close(xuid, Some(&track)));
         }
         self.tracks.insert(track.mid.clone(), track);
         Ok(changes)
@@ -217,7 +231,7 @@ impl Privacy {
             if p.checked.is_some() || p.in_flight || !self.members.contains(id) {
                 return None;
             }
-            let track = self.tracks.get(&p.mid)?.clone();
+            let track = self.tracks.get(&p.mid).cloned();
             Some((id, p, track))
         })?;
         peer.in_flight = true;
@@ -236,7 +250,7 @@ impl Privacy {
         };
         if !peer.in_flight
             || peer.version != probe.version
-            || self.tracks.get(&peer.mid) != Some(&probe.track)
+            || self.tracks.get(&peer.mid) != probe.track.as_ref()
         {
             return Vec::new();
         }
@@ -266,6 +280,72 @@ mod tests {
     }
 
     #[test]
+    fn party_privacy_can_request_first_rtp_without_opening_playback() {
+        let mut p = Privacy::new("1", &[member("1"), member("2")]);
+        let relay = |allow, muted| Change::Relay("2".into(), allow, muted);
+        let t = track("0", 7);
+        assert_eq!(
+            p.add_peer("2".into(), "0".into()).unwrap(),
+            [relay(false, true)]
+        );
+        let bootstrap = p.next_probe().unwrap();
+        assert!(bootstrap.track.is_none() && p.next_probe().is_none());
+        // Model a relay that emits no RTP while blocked or muted.
+        assert_eq!(p.reply(bootstrap, true), [relay(true, false)]);
+        assert_eq!(
+            p.add_track(t.clone()).unwrap(),
+            [Change::Gate(t.clone(), false)]
+        );
+        let check = p.next_probe().unwrap();
+        assert_eq!(check.track.as_ref(), Some(&t));
+        assert_eq!(
+            p.reply(check, true),
+            [relay(true, false), Change::Gate(t, true)]
+        );
+    }
+
+    #[test]
+    fn party_privacy_bootstrap_respects_denial_mute_remap_and_revocation() {
+        let mut p = Privacy::new("1", &[member("1"), member("2")]);
+        p.add_peer("3".into(), "1".into()).unwrap();
+        assert!(p.next_probe().is_none());
+        p.add_peer("2".into(), "0".into()).unwrap();
+        let denied = p.next_probe().unwrap();
+        assert_eq!(
+            p.reply(denied, false),
+            [Change::Relay("2".into(), false, true)]
+        );
+        assert!(p.next_probe().is_none());
+        p.refresh();
+        let old = p.next_probe().unwrap();
+        p.add_peer("2".into(), "2".into()).unwrap();
+        let fresh = p.next_probe().unwrap();
+        assert!(p.reply(old, true).is_empty());
+        p.mute("2", true).unwrap();
+        assert_eq!(
+            p.reply(fresh, true),
+            [Change::Relay("2".into(), true, true)]
+        );
+        assert_eq!(
+            p.mute("2", false).unwrap(),
+            [Change::Relay("2".into(), true, false)]
+        );
+        p.refresh();
+        let pending = p.next_probe().unwrap();
+        let t = track("2", 8);
+        assert!(!has_open(&p.add_track(t.clone()).unwrap(), &t));
+        let bound = p.next_probe().unwrap();
+        assert!(p.reply(pending, true).is_empty());
+        assert!(!has_open(&p.reply(bound, false), &t));
+        p.remove_track(&t);
+        let gone = p.next_probe().unwrap();
+        p.suspend_roster();
+        assert!(p.next_probe().is_none());
+        p.accept_roster(&[member("1")]);
+        assert!(p.reply(gone, true).is_empty());
+    }
+
+    #[test]
     fn party_privacy_requires_the_verified_roster_mapping_track_and_positive_policy() {
         let mut p = Privacy::new("1", &[member("1"), member("2")]);
         let a = track("audio0", 1);
@@ -284,14 +364,18 @@ mod tests {
         let first = p.next_probe().unwrap();
         assert_eq!(first.xuid, "2");
         assert!(!has_open(&p.reply(first, false), &a));
+        assert!(p.speakers(&[1]).is_empty());
         assert!(p.next_probe().is_none());
         p.refresh();
         let second = p.next_probe().unwrap();
         assert!(has_open(&p.reply(second, true), &a));
+        assert_eq!(p.speakers(&[1]), ["2"]);
+        assert!(p.speakers(&[2]).is_empty());
         assert!(p
             .mute("2", true)
             .unwrap()
             .contains(&Change::Gate(a.clone(), false)));
+        assert!(p.speakers(&[1]).is_empty());
         assert!(has_open(&p.mute("2", false).unwrap(), &a));
         assert!(p.mute("1", false).is_none());
     }

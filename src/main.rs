@@ -8,6 +8,7 @@ mod app;
 mod app_paths;
 mod scene_input;
 mod notifications;
+mod notification_cue_contract;
 mod generated;
 mod controller;
 #[cfg(test)]

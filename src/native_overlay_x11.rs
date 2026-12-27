@@ -497,6 +497,10 @@ pub(super) fn run_notice(
             host.draw(&pixels, w as u16, h as u16)?;
             c.get_window_attributes(id)?.reply()?;
             control.shown();
+            let mut _audio: Option<super::notification_audio::Playback> = None;
+            if control.claim_audio() {
+                _audio = super::notification_audio::play();
+            }
             let expiry = super::notice::notice_deadline();
             while !control.stopped() && Instant::now() < expiry {
                 while let Some(event) = c.poll_for_event()? {
@@ -749,7 +753,7 @@ pub(super) fn run(
         }
         let chat = previous
             .as_ref()
-            .is_some_and(|p| p.chat.is_some() && !p.party.open && p.profile.is_none());
+            .is_some_and(|p| p.chat.is_some() && !p.party.open && p.profile.is_none() && p.party.input_note.is_none());
         let recipient = previous.as_ref().is_some_and(|p| p.recipient.visit > 0);
         let can_compose = (chat || recipient) && focused && keymap.is_some();
         if !can_compose {

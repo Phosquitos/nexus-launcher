@@ -50,9 +50,10 @@ impl Intent {
 
 struct Completed {library:Option<crate::core_library::Library>, payload:Value, account:Option<Value>}
 
+type Diagnostic = (&'static str, crate::core_auth_protocol::LastFrame);
 pub(crate) enum Event {
     Note(&'static str),
-    Finished { account:Value, library:Option<crate::core_library::Library>, result:Result<Value,&'static str> },
+    Finished { account:Value, library:Option<crate::core_library::Library>, result:Result<Value,&'static str>, diagnostic:Diagnostic },
     SignedOut { account:Value, result:io::Result<()> },
     SavedAccounts { mode:crate::core_saved_accounts::Mode, result:io::Result<crate::core_saved_accounts::Updated> },
     SavedPlayers(io::Result<crate::core_saved_players::Updated>),
@@ -75,13 +76,14 @@ impl Login {
         let cancel=Arc::new(AtomicBool::new(false));let stop=cancel.clone();
         let (tx,receiver)=mpsc::channel();
         let worker=thread::Builder::new().name("store-signin".into()).spawn(move||{
-            let result=run(&profile,&market,&locale,&stop,&tx,&intent);
+            let mut diagnostic=("browser-prepare", crate::core_auth_protocol::LastFrame::None);
+            let result=run(&profile,&market,&locale,&stop,&tx,&intent,&mut diagnostic);
             let (library,result,account)=match result {
                 Ok(done)=>(done.library,Ok(done.payload),done.account),
                 Err(note)=>(None,Err(note),None),
             };
             let account=account.unwrap_or_else(||crate::core_account::status(&profile).unwrap_or_else(|_|json!({"stored":null,"running":false})));
-            let _=tx.send(Event::Finished{account,library,result});
+            let _=tx.send(Event::Finished{account,library,result,diagnostic});
         })?;
         Ok(Self{id:id.into(),local_account_job:false,read_only:false,cancel,receiver,worker:Some(worker)})
     }
@@ -146,7 +148,7 @@ pub(crate) fn scratch_for_browser(runtime:&Path,browser:&crate::core_login_brows
         tempfile::Builder::new().prefix("nx-").permissions(std::fs::Permissions::from_mode(0o700)).tempdir_in(app)
     }
 }
-fn run(profile:&PathBuf,market:&str,locale:&str,cancel:&AtomicBool,tx:&mpsc::Sender<Event>,intent:&Intent)->Result<Completed,&'static str> {
+fn run(profile:&PathBuf,market:&str,locale:&str,cancel:&AtomicBool,tx:&mpsc::Sender<Event>,intent:&Intent,diagnostic:&mut Diagnostic)->Result<Completed,&'static str> {
     let browser=crate::core_login_browser::resolve(profile).map_err(|_|"The selected sign-in browser is unavailable.")?;
     // Chromium's process-singleton socket is AF_UNIX and must fit sun_path.
     // The isolated source/profile paths are too long, including for TMPDIR.
@@ -159,14 +161,15 @@ fn run(profile:&PathBuf,market:&str,locale:&str,cancel:&AtomicBool,tx:&mpsc::Sen
         use std::os::unix::ffi::OsStrExt;
         if !browser.is_firefox()&&scratch.path().as_os_str().as_bytes().len()>48 {return Err("The browser runtime path is too long.");}
     }
-    if cancel.load(Ordering::Acquire){return Err("Sign-in cancelled.");}
+    if cancel.load(Ordering::Acquire){diagnostic.0="cancelled";return Err("Sign-in cancelled.");}
+    diagnostic.0="backend-start";
     let signer=match intent {
         Intent::Player(expected)=>Signer::start_player(profile,expected,cancel,locale),
         Intent::Store(true)=>Signer::start_reauthentication(profile,locale,cancel),
         Intent::Store(false)=>Signer::start(profile,locale,cancel),
     }.map_err(|e|if e.kind()==io::ErrorKind::AlreadyExists {
         "This profile already has a Store account. Use Refresh status."
-    }else if e.kind()==io::ErrorKind::Interrupted {"Sign-in cancelled."}
+    }else if e.kind()==io::ErrorKind::Interrupted {diagnostic.0="cancelled";"Sign-in cancelled."}
     else if intent.player() && e.to_string()=="Could not prepare automatic Xbox player saving." {
         "Could not prepare automatic Xbox player saving. The Store and active Xbox accounts were not switched."
     }else{"The native Xodus sign-in could not start."})?;
@@ -182,15 +185,20 @@ fn run(profile:&PathBuf,market:&str,locale:&str,cancel:&AtomicBool,tx:&mpsc::Sen
             timed_out=Instant::now()>=deadline;attempt.cancel();
         }
         if let Some(settled)=attempt.poll() {
+            diagnostic.1=attempt.last_frame();
             match settled {
-                Settlement::Cancelled=>return Err(if timed_out{"Microsoft sign-in timed out."}else{"Sign-in cancelled."}),
+                Settlement::Cancelled=>{
+                    diagnostic.0=if timed_out{"timeout"}else{"cancelled"};
+                    return Err(if timed_out{"Microsoft sign-in timed out."}else{"Sign-in cancelled."});
+                }
                 Settlement::Failed(stage)=>{
                     use crate::core_auth_attempt::Failure;
+                    diagnostic.0=stage.diagnostic();
                     return Err(match stage {
                         Failure::BrowserOpen=>"Nexus could not open the private sign-in window in the selected browser.",
                         Failure::BrowserProtocol=>"The private browser connection ended during Microsoft sign-in.",
                         Failure::BackendProtocol=>"Nexus Backend did not complete the sign-in exchange.",
-                        Failure::BackendExit=>"Nexus Backend exited before Microsoft sign-in was confirmed.",
+                        Failure::BackendExit(_)=>"Nexus Backend exited before Microsoft sign-in was confirmed.",
                         Failure::Cleanup=>"Nexus could not confirm that the sign-in attempt closed cleanly.",
                     });
                 }
@@ -199,6 +207,7 @@ fn run(profile:&PathBuf,market:&str,locale:&str,cancel:&AtomicBool,tx:&mpsc::Sen
         }
         thread::sleep(Duration::from_millis(4));
     }
+    diagnostic.0="account-verify";
     if let Intent::Player(expected)=intent {
         let account=attempt.player_status(expected,cancel).map_err(|_|"The Xbox player sign-in could not be verified. Refresh account status.")?;
         let mut payload=json!({"stored":account["stored"],"player":account["player"]});
@@ -207,6 +216,7 @@ fn run(profile:&PathBuf,market:&str,locale:&str,cancel:&AtomicBool,tx:&mpsc::Sen
     }
     let _=tx.send(Event::Note("Sign-in returned. Verifying your Microsoft Store Library..."));
     let mut library=crate::core_library::Library::default();
+    diagnostic.0="library-verify";
     let first=attempt.first_library_page(market,&mut library)
         .map_err(|_|"The account was saved, but Microsoft Store Library access could not be verified. Choose a Store region and Refresh status.")?;
     Ok(Completed{library:Some(library),payload:json!({"stored":true,"libraryVerified":true,"firstPage":first}),account:None})

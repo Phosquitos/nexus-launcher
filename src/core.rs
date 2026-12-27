@@ -582,7 +582,8 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let mut observed_preview:Option<(String,install_preview::ObservedPreview)>=None;
     let mut profiles=crate::core_profile::Profiles::default();
     let mut social=crate::core_social::Social::default();
-    let mut party=crate::core_party::Party::default();
+    let journal=crate::core_diagnostics::Journal::default();
+    let mut party=crate::core_party::Party::new(journal.clone());
     let party_supported=(bandwidth_available || crate::app_paths::APPIMAGE) && crate::core_party_media::built();
     if party_supported {data["partyVoice"]=party.view();}
     let mut game_updates:Option<crate::core_game_updates::Check>=None;
@@ -601,7 +602,6 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let connectivity=std::sync::Arc::new(crate::core_connectivity::Monitor::default());
     data["connectivity"]=json!({"state":"unknown"});
     let mut runtime_probe:Option<(String,bool,std::thread::JoinHandle<Value>)>=None;
-    let journal=crate::core_diagnostics::Journal::default();
     let mut reports=crate::core_diagnostics::Reports::default();
     let mut diagnostic_save:Option<(String,crate::core_diagnostics::Saving)>=None;
     let mut steam=crate::core_steam::Service::default();
@@ -618,6 +618,7 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let mut seq = 0u64;
     let runtime = crate::core_play::Runtime::configured();
     let mut play: Option<crate::core_play::Session> = None;
+    let mut play_op = None;
     let recent_game_invites = crate::core_game_invite::RecentAccepts::default();
     let mut pending_game_invite: Option<(String, String)> = None;
     let mut launching:Option<(String,String,crate::core_launch::Preparing)>=None;
@@ -863,6 +864,7 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
         }
         if runtime_import.busy(){let view=runtime_import.view();if data["runtimeImport"]!=view{data["runtimeImport"]=view;seq+=1;send(json!({"v":wire::VERSION,"kind":"event","seq":seq,"target":"main","name":"snapshot","data":data}))?;}}
         if let Some((request,result))=components.poll_batch() {
+            if let Ok(plan)=&result { journal.component_state(&request,plan); }
             if result.as_ref().is_ok_and(|report|report["restartRequired"]==true) {data["componentRestartRequired"]=true.into();}
             let fresh=snapshot(profile).unwrap_or(Value::Null);
             if let Ok(root)=crate::core_runtime::configured_root(&fresh) {data["runtime"]=crate::core_runtime::families(&root);}
@@ -887,6 +889,7 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
         if components.ready(){
             let fresh=snapshot(profile).unwrap_or(Value::Null);
             if let Some((request,result))=components.poll(&fresh){
+                if let Err(error)=&result { journal.note_error(&request,error); }
                 data["componentUpdates"]=components.status(&fresh);data["runtimeReleaseReviews"]=components.reviews();seq+=1;send(json!({"v":wire::VERSION,"kind":"event","seq":seq,"target":"main","name":"snapshot","data":data}))?;
                 match result{Ok(result)=>send(json!({"v":wire::VERSION,"kind":"response","id":request,"ok":true,"result":result}))?,Err(error)=>send(json!({"v":wire::VERSION,"kind":"response","id":request,"ok":false,"error":{"code":"COMPONENT_CHECK_FAILED","message":error.to_string(),"retryable":false}}))?,}
             }
@@ -970,6 +973,7 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
             match result{
                 Ok(mut session)=>{
                     session.request_id=Some(request.clone());
+                    play_op=journal.operation(&request);
                     if !cancelled {session.inhibit_display();}
                     if !cancelled{match session.record_played(){Ok(at)=>{if let Some(game)=data["games"].as_array_mut().and_then(|games|games.iter_mut().find(|g|g["id"]==game_id)){game["lastPlayed"]=at.into();}},Err(_)=>eprintln!("[nexus] game started; local play history could not be saved")}}
                     play=Some(session);
@@ -983,6 +987,7 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 }
                 Err(error)=>{
                     let consent=!cancelled && crate::core_battleye::needs_consent(&error);
+                    if !cancelled && !consent { journal.note_error(&request,&error); }
                     let code=if cancelled{"GAME_LAUNCH_CANCELLED"}else if consent{crate::core_battleye::CONSENT_CODE}else{"GAME_LAUNCH_FAILED"};
                     data["gameOperation"]=if consent { Value::Null } else { json!({"requestId":request,"gameId":game_id,"kind":"launch","status":if cancelled{"cancelled"}else{"failed"},"message":error.to_string()}) };
                     send(json!({"v":wire::VERSION,"kind":"response","id":request,"ok":false,"error":{"code":code,"message":error.to_string(),"retryable":false}}))?;
@@ -1038,7 +1043,7 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
         if let Some(event) = login.as_ref().and_then(crate::core_login::Login::poll) {
             match event {
                 crate::core_login::Event::Note(note) => { data["auth"]["note"] = note.into(); }
-                crate::core_login::Event::Finished { mut account, library:verified, result } => {
+                crate::core_login::Event::Finished { mut account, library:verified, result, diagnostic } => {
                     let active = login.take().unwrap();
                     account["running"] = false.into();
                     if let Some(verified) = verified { library_jobs.replace(verified); content.invalidate_store(); }
@@ -1047,8 +1052,11 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
                     data["auth"] = account;
                     match result {
                         Ok(payload) => send(json!({"v":wire::VERSION,"kind":"response","id":active.id,"ok":true,"result":payload}))?,
-                        Err(note) => send(json!({"v":wire::VERSION,"kind":"response","id":active.id,"ok":false,
-                            "error":{"code":"SIGN_IN_INCOMPLETE","message":note,"retryable":true}}))?,
+                        Err(note) => {
+                            journal.note_login_failure(&active.id,diagnostic.0,diagnostic.1);
+                            send(json!({"v":wire::VERSION,"kind":"response","id":active.id,"ok":false,
+                                "error":{"code":"SIGN_IN_INCOMPLETE","message":note,"retryable":true}}))?
+                        },
                     }
                 }
                 crate::core_login::Event::SignedOut{mut account,result}=>{
@@ -1146,7 +1154,10 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 send(json!({"v":wire::VERSION,"kind":"response","id":reply.id,"ok":false,"error":{"code":"XBOX_ACCOUNT_CHANGED","message":if reply.sent && reply.relationship {"The Xbox account changed. The player action could not be confirmed."} else if reply.sent{"The Xbox account changed. Message delivery could not be confirmed; do not resend automatically."}else{"The Xbox account changed. Open Social again."},"retryable":false}}))?;
             }else{match reply.result{
                 Ok(value)=>send(json!({"v":wire::VERSION,"kind":"response","id":reply.id,"ok":true,"result":value}))?,
-                Err(error)=>send(json!({"v":wire::VERSION,"kind":"response","id":reply.id,"ok":false,"error":{"code":if reply.sent && reply.relationship {"XBOX_RELATIONSHIP_UNCONFIRMED"} else if reply.sent{"MESSAGE_DELIVERY_UNCONFIRMED"}else{"XBOX_SOCIAL_UNAVAILABLE"},"message":error.to_string(),"retryable":!reply.sent}}))?,
+                Err(error)=>{
+                    journal.note_error(&reply.id,&error);
+                    send(json!({"v":wire::VERSION,"kind":"response","id":reply.id,"ok":false,"error":{"code":if reply.sent && reply.relationship {"XBOX_RELATIONSHIP_UNCONFIRMED"} else if reply.sent{"MESSAGE_DELIVERY_UNCONFIRMED"}else{"XBOX_SOCIAL_UNAVAILABLE"},"message":error.to_string(),"retryable":!reply.sent}}))?
+                },
             }}
         }
         if removal_preview.as_ref().is_some_and(|(_,_,job)|job.is_finished()) {
@@ -1263,9 +1274,11 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
             else if let Some(existing) = rows.iter_mut().find(|existing| existing["id"] == row["id"]) {
                 if finished && existing["preTransferHistory"]==true {
                     if row["error"].is_string() {existing["error"]=row["error"].clone();}
+                    if row["log"].is_array() {existing["log"]=row["log"].clone();}
                     true
                 } else if finished && (existing["recovered"] == true || existing["status"] == "completed") {
                     if row["status"] == "failed" { existing["error"] = row["error"].clone(); }
+                    if row["log"].is_array() {existing["log"]=row["log"].clone();}
                     true
                 } else if *existing == row { false } else { *existing = row; true }
             } else { rows.push(row); true };
@@ -1353,6 +1366,7 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             if let Some(exit) = session.poll()? {
+                journal.runner_exit(play_op.take(), exit);
                 social.close_game_invite_inbox();
                 let terminal=session.terminal_projection(exit);if data["gameOperation"]["cloudSaveWarning"]!=terminal["cloudSaveWarning"]{data["cloudSaveWarningAcknowledged"]=false.into();}data["gameOperation"]=terminal;
                 play.take();

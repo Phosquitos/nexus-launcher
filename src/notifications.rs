@@ -1,7 +1,8 @@
 //! Original notification-state.ts projection and account-local acknowledgements.
 //! No remote message acknowledgement, entitlement or update availability inference.
 use crate::domain::{json::{Json,Fields},snapshot::{self,AuthVm}};
-use std::{collections::HashSet,path::PathBuf,time::{Duration,Instant},io::Write};
+use std::{collections::{HashSet,VecDeque},path::PathBuf,time::{Duration,Instant},io::Write};
+use chrono::{DateTime, TimeDelta, Utc};
 use sha2::{Digest,Sha256};
 #[derive(Clone,Debug)]pub struct Item{pub key:String,pub kind:&'static str,pub target:String,pub title:String,pub detail:String,pub unread:bool}
 /// Desktop parity: one urgent notice per actual online cloud session, even
@@ -30,9 +31,37 @@ impl DesktopCloud {
     }
 }
 
+/// Ephemeral account-scoped alert history. A fresh scope always seeds silently.
+#[derive(Default)]
+pub(crate) struct MessageAlerts {
+    baseline: Option<DateTime<Utc>>,
+    baseline_keys: HashSet<String>,
+    seen: VecDeque<(String, DateTime<Utc>)>,
+}
+impl MessageAlerts {
+    pub(crate) fn since(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        self.baseline.map(|previous|previous.max(now - TimeDelta::minutes(2)))
+    }
+    pub(crate) fn seed(&mut self, now: DateTime<Utc>, keys: impl IntoIterator<Item=String>) {
+        if self.baseline.is_none() {
+            self.baseline=Some(now);
+            // Same bound as the accepted inbox. These keys last through the
+            // account scope, independently of the rolling post-baseline set.
+            self.baseline_keys.extend(keys.into_iter().take(100));
+        }
+    }
+    pub(crate) fn reserve(&mut self, key: String, now: DateTime<Utc>) -> bool {
+        self.seen.retain(|(_, at)| *at >= now - TimeDelta::seconds(150));
+        if self.baseline_keys.contains(&key) || self.seen.len() >= 512 || self.seen.iter().any(|(old,_)| old==&key) { return false; }
+        self.seen.push_back((key, now));
+        true
+    }
+}
+
 #[derive(Default)]pub struct State{
  pub scope:Option<String>,pub account:Option<String>,pub inbox:Option<Json>,pub friends:Option<Json>,pub failed:bool,
  pub inbox_failures:u8,pub inbox_request:Option<(String,String)>,pub friends_request:Option<(String,String)>,pub next:Option<Instant>,pub next_updates:Option<Instant>,pub friends_attempted:bool,pub storage:Option<PathBuf>,pub reads:Vec<String>,pub dismissed:Vec<String>,pub loaded:bool,
+ pub(crate) message_alerts:MessageAlerts,
 }
 impl State{
  pub fn sync(&mut self,snapshot:&Json){let auth=AuthVm::from_json(snapshot);let account=if auth.running{None}else{auth.player.or_else(||if auth.stored==Some(true){auth.username.clone()}else{None})};let scope=account.as_ref().map(|a|serde_json::json!([a,auth.username,snapshot.child("backend").and_then(|v|v.text("binaryPath"))]).to_string());if self.loaded&&self.scope==scope{return;}let storage=self.storage.clone();*self=Self{scope,account,storage,loaded:true,next:Some(Instant::now()+Duration::from_secs(3)),next_updates:Some(Instant::now()+Duration::from_secs(3)),..Self::default()};self.reads=Self::load(self.file(false));self.dismissed=Self::load(self.file(true));}

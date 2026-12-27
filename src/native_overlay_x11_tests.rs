@@ -59,12 +59,14 @@ fn guide_x11_real_surface_pointer_chat_escape_and_focus_restore() {
         root,
         0,
         0,
-        800,
-        600,
+        screen.width_in_pixels,
+        screen.height_in_pixels,
         0,
         xproto::WindowClass::INPUT_OUTPUT,
         screen.root_visual,
-        &xproto::CreateWindowAux::new().override_redirect(1),
+        &xproto::CreateWindowAux::new()
+            .override_redirect(1)
+            .event_mask(xproto::EventMask::BUTTON_PRESS | xproto::EventMask::BUTTON_RELEASE),
     )
     .unwrap()
     .check()
@@ -105,13 +107,8 @@ fn guide_x11_real_surface_pointer_chat_escape_and_focus_restore() {
         .reply()
         .unwrap();
     assert_eq!(name.value, b"Nexus Overlay");
-    let shape = c
-        .shape_get_rectangles(guide, shape::SK::INPUT)
-        .unwrap()
-        .reply()
-        .unwrap();
     let before = c.get_geometry(guide).unwrap().reply().unwrap();
-    let drag_x = before.x + (i16::try_from(before.width).unwrap() - 344) / 2 + 16;
+    let drag_x = before.x + (i16::try_from(before.width).unwrap() - 320) / 2 + 16;
     let drag_y = before.y + 20;
     for (event, key, x, y) in [
         (xproto::MOTION_NOTIFY_EVENT, 0, drag_x, drag_y),
@@ -148,10 +145,12 @@ fn guide_x11_real_surface_pointer_chat_escape_and_focus_restore() {
         "drag never invokes a tab or sends a social action"
     );
     assert_eq!((geo.width, geo.height), (760, 433));
-    assert!(
-        shape.rectangles.len() > 1,
-        "The UI, not the whole surface, gets clicks"
-    );
+    for kind in [shape::SK::INPUT, shape::SK::BOUNDING] {
+        let shape = c.shape_get_rectangles(guide, kind).unwrap().reply().unwrap();
+        assert_eq!(shape.rectangles.len(), 1);
+        let card = &shape.rectangles[0];
+        assert_eq!((card.x, card.y, card.width, card.height), (4, 6, 752, 420));
+    }
     let click = |x: i16, y: i16| {
         for (event, key) in [
             (xproto::MOTION_NOTIFY_EVENT, 0),
@@ -164,6 +163,26 @@ fn guide_x11_real_surface_pointer_chat_escape_and_focus_restore() {
                 .unwrap();
         }
     };
+    // Test both sides of each edge after the drag. The focus round trip
+    // also synchronizes the synthetic clicks before reading the event queue.
+    for ((x, y), (inner_x, inner_y)) in [
+        ((3, 210), (4, 210)),
+        ((756, 210), (755, 210)),
+        ((120, 5), (120, 6)),
+        ((120, 426), (120, 425)),
+    ] {
+        click(x, y);
+        assert_eq!(c.get_input_focus().unwrap().reply().unwrap().focus, guide);
+        let target = (game, geo.x + x, geo.y + y);
+        assert!(matches!(c.poll_for_event().unwrap(), Some(Event::ButtonPress(e))
+            if (e.event, e.root_x, e.root_y) == target));
+        assert!(matches!(c.poll_for_event().unwrap(), Some(Event::ButtonRelease(e))
+            if (e.event, e.root_x, e.root_y) == target));
+        click(inner_x, inner_y);
+        assert_eq!(c.get_input_focus().unwrap().reply().unwrap().focus, guide);
+        assert!(c.poll_for_event().unwrap().is_none(), "card click leaked to game");
+    }
+    assert!(worker.actions().is_empty());
     let keymap = Keymap::load(&c).unwrap();
     let key = |sym: u32, release: bool| {
         let key = keymap

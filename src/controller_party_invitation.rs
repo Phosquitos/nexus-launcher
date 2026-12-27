@@ -366,6 +366,7 @@ impl Controller {
             String::new()
         };
         let busy = self.party_command_pending()
+            || self.party_start_batch_active()
             || self
                 .party_voice()
                 .is_some_and(|v| v.bool_or("invitePending", false));

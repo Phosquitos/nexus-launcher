@@ -1477,7 +1477,7 @@
   "native.launch_diagnostics_5447f6803b": "Diagnose starten",
   "native.launch_diagnostics_copied_38254fa491": "Diagnose zum Starten kopiert.",
   "native.leaving_xbox_party_37c48656a3": "Xbox-Party wird verlassen…",
-  "native.leaving_an_existing_party_also_disconnects_97f7b69a02": "Beim Verlassen einer bestehenden Party wird dieses Konto auch auf dem anderen Gerät getrennt.",
+  "native.leaving_an_existing_party_also_disconnects_97f7b69a02": "Falls du mit diesem Konto auch auf einem anderen Gerät in dieser Party bist, verlässt du sie dort ebenfalls.",
   "native.library_will_refresh_after_you_close_the_g_43d422ab51": "Die Bibliothek wird aktualisiert, nachdem du das Spiel geschlossen hast.",
   "native.limit_download_speed_947aae8865": "Download-Geschwindigkeit begrenzen",
   "native.loading_game_picks_56bc8ad382": "Spieleauswahl wird geladen...",
