@@ -3469,7 +3469,13 @@ fn compiled_people_lists_route_buttons_and_ignore_stale_responses() {
     click(4103);
     let incoming = next(); assert_eq!(incoming["args"],json!(["received-requests",null]));
     assert!(ui.get_people_list_busy());
-    frame(); click(9450); frame(); click(4104);
+    // Incoming requests have their own detail page. Return to Friends before
+    // using the selector, leaving the incoming read outstanding.
+    frame(); assert!(ui.get_social_requests_view() && ui.get_social_in_detail());
+    click(9400); frame();
+    assert!(ui.get_social_stream_visible() && !ui.get_social_requests_view());
+    assert!(requests.try_recv().is_err(), "Back must not start another read");
+    click(9450); frame(); assert!(ui.get_picker_open()); click(4104);
     let sent = next(); assert_eq!(sent["args"],json!(["sent-requests",null]));
     answer(&sent,true,&row("42","Sent example",true));
     answer(&incoming,true,&row("43","Wrong list",false));
