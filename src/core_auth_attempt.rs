@@ -9,7 +9,7 @@ use serde_json::Value;
 use url::Url;
 
 use crate::core_auth_protocol::{Frame, Session};
-use crate::core_signer::{Progress, Signer};
+use crate::core_signer::{ExitOutcome, Progress, Signer};
 
 pub(crate) trait AuthView {
     fn open(&mut self, id: u64, url: Url, headers: BTreeMap<String, String>) -> io::Result<()>;
@@ -29,7 +29,21 @@ pub(crate) enum Settlement {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Failure { BrowserOpen, BrowserProtocol, BackendProtocol, BackendExit, Cleanup }
+pub(crate) enum Failure { BrowserOpen, BrowserProtocol, BackendProtocol, BackendExit(ExitOutcome), Cleanup }
+impl Failure {
+    pub(crate) fn diagnostic(self) -> &'static str {
+        match self {
+            Self::BrowserOpen => "browser-open",
+            Self::BrowserProtocol => "browser-protocol",
+            Self::BackendProtocol => "backend-protocol",
+            Self::BackendExit(ExitOutcome::Zero) => "backend-exit:zero",
+            Self::BackendExit(ExitOutcome::NonZero) => "backend-exit:nonzero",
+            Self::BackendExit(ExitOutcome::Signal) => "backend-exit:signal",
+            Self::BackendExit(ExitOutcome::Unknown) => "backend-exit:unknown",
+            Self::Cleanup => "cleanup",
+        }
+    }
+}
 
 pub(crate) struct Attempt<V: AuthView> {
     signer: Signer,
@@ -44,6 +58,10 @@ impl<V: AuthView> Attempt<V> {
     }
 
     pub(crate) fn cancel(&mut self) { self.stop(Settlement::Cancelled); }
+
+    pub(crate) fn last_frame(&self) -> crate::core_auth_protocol::LastFrame {
+        self.signer.session.last_frame()
+    }
 
     /// Call on the attempt's worker after browser disposal and signer OS exit.
     /// A transport success alone says nothing about Store licensing.
@@ -88,10 +106,10 @@ impl<V: AuthView> Attempt<V> {
     pub(crate) fn poll(&mut self) -> Option<Settlement> {
         if let Some(settled) = self.settled { return Some(settled); }
         match self.signer.poll() {
-            Ok(Progress::Exited { complete }) => {
+            Ok(Progress::Exited { complete, outcome }) => {
                 let disposed = self.dispose_view();
                 let result = self.stop.unwrap_or_else(|| if disposed.is_err(){ Settlement::Failed(Failure::Cleanup) }
-                    else if complete {Settlement::TransportComplete} else {Settlement::Failed(Failure::BackendExit)});
+                    else if complete {Settlement::TransportComplete} else {Settlement::Failed(Failure::BackendExit(outcome))});
                 self.settled = Some(result);
                 return Some(result);
             }

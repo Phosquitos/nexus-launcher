@@ -1,6 +1,23 @@
 use super::*;
 
 #[test]
+fn diagnostics_transfer_accepts_only_observed_stage_status_pairs() {
+    for (line, expected) in [("transfer-http 200", "stage=transfer-http http=200 expected=206"),
+        ("transfer-request 0", "stage=transfer-request"), ("transfer-http 429", "stage=download-http http=429"),
+        ("transfer-range 206", "stage=transfer-range"), ("transfer-eof 0", "stage=transfer-eof"),
+        ("transfer-io 0", "stage=transfer-io"), ("transfer-quota 0", "stage=transfer-io code=quota"),
+        ("transfer-storage-full 0", "stage=transfer-io code=storage-full"),
+        ("transfer-denied 0", "stage=transfer-io code=denied"), ("transfer-read-only 0", "stage=transfer-io code=read-only")] {
+        let mut pipe = Pipe::default();
+        for chunk in format!("NEXUS_TRANSFER_DIAGNOSTIC_V1 {line}\n").as_bytes().chunks(3) { pipe.consume(chunk); }
+        assert_eq!(pipe.trail.failure().unwrap().diagnostic(), expected);
+    }
+    for line in ["transfer-request 403", "metadata-http 200", "transfer-http 206", "transfer-quota 200", "transfer-http 200 CANARY"] {
+        assert_eq!(record(format!("NEXUS_TRANSFER_DIAGNOSTIC_V1 {line}").as_bytes()), None);
+    }
+}
+
+#[test]
 fn content_license_distinguishes_quota_from_http_501_and_ownership() {
     for (line, expected) in [
         (

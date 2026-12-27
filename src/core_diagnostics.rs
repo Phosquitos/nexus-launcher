@@ -15,6 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 #[path="core_retained_log.rs"]pub(crate)mod retained;
+#[path="core_failure.rs"]pub(crate) mod failure;
 pub(crate) const METHODS: &[&str] = &[
     "read-backend-diagnostic-log",
     "read-diagnostic-log", "copy-diagnostic-log", "reveal-diagnostic-log",
@@ -29,12 +30,29 @@ const ROUTINE_READS: &[&str] = &[
     crate::domain::wire::CREDENTIAL_PROVIDER_STATUS, "runtime-families",
     "game-runtime-readiness", "game-launch-options", crate::core_catalog::ARTWORK,
 ];
+const LOGIN_FAILURES: &[&str] = &[
+    "browser-open", "browser-protocol", "backend-protocol",
+    "backend-exit:zero", "backend-exit:nonzero", "backend-exit:signal", "backend-exit:unknown",
+    "cleanup", "browser-prepare", "backend-start", "timeout", "cancelled",
+    "account-verify", "library-verify",
+];
+struct Pending { method: String, op: u64, failure: Option<String> }
 #[derive(Default)]
 struct Records {
-    pending: HashMap<String, String>,
+    next: u64,
+    pending: HashMap<String, Pending>,
     rows: VecDeque<String>,
     routine_ok: HashMap<&'static str, u64>,
     truncated: bool,
+}
+impl Records {
+    fn push(&mut self, op: u64, event: String) {
+        if self.rows.len() >= 36 {
+            self.rows.pop_front();
+            self.truncated = true;
+        }
+        self.rows.push_back(format!("{} UTC op={op} {event}", Utc::now().format("%H:%M:%S")));
+    }
 }
 #[derive(Clone, Default)]
 pub(crate) struct Journal(Arc<Mutex<Records>>);
@@ -44,10 +62,68 @@ impl Journal {
             return;
         }
         if let Ok(mut records) = self.0.lock() {
-            if records.pending.len() >= 128 {
-                records.pending.clear();
+            // Never drop all in-flight operations on overload. A duplicate id
+            // is ambiguous: discard its association instead of reassigning it.
+            if records.pending.remove(id).is_some() || records.pending.len() >= 128 {
+                records.truncated = true;
+                return;
             }
-            records.pending.insert(id.into(), method.into());
+            records.next = records.next.saturating_add(1);
+            let op = records.next;
+            records.pending.insert(id.into(), Pending { method: method.into(), op, failure: None });
+        }
+    }
+    pub fn note_login_failure(&self, id: &str, outcome: &'static str, last: crate::core_auth_protocol::LastFrame) {
+        if !LOGIN_FAILURES.contains(&outcome) { return; }
+        if let Ok(mut records) = self.0.lock() {
+            if let Some(pending) = records.pending.get_mut(id) {
+                if pending.method == "login" {
+                    pending.failure.get_or_insert_with(|| format!("[{outcome}] last={}", last.label()));
+                }
+            }
+        }
+    }
+    pub fn operation(&self, id: &str) -> Option<u64> {
+        self.0.lock().ok()?.pending.get(id).map(|p| p.op)
+    }
+    // Completing a batch RPC is not equivalent to applying every component.
+    // Retries include previous rows, so label these as plan state, not attempts.
+    pub fn component_state(&self, id: &str, plan: &Value) {
+        let Some(items) = plan["items"].as_array() else { return };
+        let Ok(mut records) = self.0.lock() else { return };
+        let Some(op) = records.pending.get(id).map(|p| p.op) else { return };
+        for item in items.iter().take(4) {
+            let component = match item["id"].as_str() {
+                Some("launcher") => "launcher", Some("backend") => "backend",
+                Some("runtime-nexus") => "runtime-standard", Some("runtime-nexus-cachyos") => "runtime-cachyos",
+                _ => continue,
+            };
+            let state = match (item["outcome"].as_str(), item["committed"].as_bool()) {
+                (Some("failed-before-commit"), Some(false)) => "failed-before-commit",
+                (Some("committed-needs-attention"), Some(true)) => "committed-needs-attention",
+                (Some("stale"), Some(false)) => "stale",
+                _ => continue,
+            };
+            records.push(op, format!("component.plan {component}: {state}"));
+        }
+    }
+    pub fn note_error(&self, id: &str, error: &io::Error) {
+        if let Some(context) = failure::Context::from_error(error) {
+            if let Ok(mut records) = self.0.lock() {
+                if let Some(pending) = records.pending.get_mut(id) {
+                    pending.failure.get_or_insert_with(|| context.detail());
+                }
+            }
+        }
+    }
+    pub fn runner_exit(&self, op: Option<u64>, exit: std::process::ExitStatus) {
+        use crate::core_signer::ExitOutcome;
+        if let (Some(op), Ok(mut records)) = (op, self.0.lock()) {
+            let outcome = match ExitOutcome::of(&exit) {
+                ExitOutcome::Zero => "zero", ExitOutcome::NonZero => "nonzero",
+                ExitOutcome::Signal => "signal", ExitOutcome::Unknown => "unknown",
+            };
+            records.push(op, format!("runner.exit: {outcome}"));
         }
     }
     pub fn observe(&self, value: &Value) {
@@ -58,9 +134,10 @@ impl Journal {
             return;
         };
         if let Ok(mut records) = self.0.lock() {
-            let Some(method) = records.pending.remove(id) else {
+            let Some(pending) = records.pending.remove(id) else {
                 return;
             };
+            let method = pending.method;
             // Never records ids, args, response data, error messages or provider
             // codes. Only an allowlisted local method and its actual outcome.
             if value["ok"] == true {
@@ -70,17 +147,14 @@ impl Journal {
                     return;
                 }
             }
-            let row = format!(
-                "{} {}: {}",
-                Utc::now().format("%H:%M:%S"),
-                method,
-                if value["ok"] == true { "ok" } else { "failed" }
-            );
-            if records.rows.len() >= 36 {
-                records.rows.pop_front();
-                records.truncated = true;
-            }
-            records.rows.push_back(row);
+            let row = if value["ok"] == true {
+                format!("{method}: ok")
+            } else if let Some(detail) = pending.failure {
+                format!("{method}: failed {detail}")
+            } else {
+                format!("{method}: failed")
+            };
+            records.push(pending.op, row);
         }
     }
     pub fn read(&self) -> Value {
@@ -92,8 +166,8 @@ impl Journal {
         }).collect::<Vec<_>>();
         let summary = (!routine.is_empty()).then(|| format!("Routine requests (ok replies): {}", routine.join(", ")));
         let content = std::iter::once(format!(
-            "Nexus Rust Core {}. Current session only.",
-            env!("CARGO_PKG_VERSION")
+            "Nexus Rust Core {}. Current session only.{}",
+            env!("CARGO_PKG_VERSION"), if records.truncated { " [TRUNCATED]" } else { "" }
         ))
         .chain(summary)
         .chain(records.rows.iter().cloned())
@@ -352,7 +426,7 @@ fn report(
     } else {
         format!("Backend available: {}; version: {}", data["backend"]["available"], clean(&data["backend"]["version"]))
     };
-    let mut lines=vec!["Nexus Launcher diagnostic report".into(),format!("Created: {}",Utc::now().to_rfc3339()),"Automatic redaction is best effort. Review this report before sharing.".into(),"Bounded session snapshots only. Game files, prefixes, saves and credential stores are not read.".into(),String::new(),"## Versions".into(),format!("Launcher: {}",env!("CARGO_PKG_VERSION")),format!("Core: native Rust; protocol: {}; source: {}",crate::wire::VERSION,crate::wire::EXPECTED_SOURCE_COMMIT),backend,format!("Default runtime snapshot: {}; installed: {}; commit: {}",clean(&data["runtime"]["name"]),data["runtime"]["installed"],clean(&data["runtime"]["commit"])),String::new(),"## System".into(),system_info(),String::new(),"## Current Core session".into(),journal.read()["content"].as_str().unwrap_or("").to_owned()];
+    let mut lines=vec!["Nexus Launcher diagnostic report".into(),format!("Created: {}",Utc::now().to_rfc3339()),"Automatic redaction is best effort. Review this report before sharing.".into(),"Bounded session snapshots only. Game files, prefixes, saves and credential stores are not read.".into(),String::new(),"## Versions".into(),format!("Launcher: {}",env!("CARGO_PKG_VERSION")),format!("Core: native Rust; protocol: {}; protocol source pin (not build): {}",crate::wire::VERSION,crate::wire::EXPECTED_SOURCE_COMMIT),backend,format!("Default runtime snapshot: {}; installed: {}; commit: {}",clean(&data["runtime"]["name"]),data["runtime"]["installed"],clean(&data["runtime"]["commit"])),String::new(),"## System".into(),system_info(),String::new(),"## Current Core session".into(),journal.read()["content"].as_str().unwrap_or("").to_owned()];
     for task in data["downloads"].as_array().into_iter().flatten().take(5) {
         lines.push(format!(
             "\n## Download: {}\nStatus: {}; product: {}\nPhase: {}\nError: {}",

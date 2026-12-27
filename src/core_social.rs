@@ -433,6 +433,7 @@ struct Job {
     owner: String,
     op: Operation,
 }
+use crate::core_diagnostics::failure::{Context as DiagnosticContext, Stage};
 pub(crate) struct Reply {
     pub id: String,
     pub game_operation: Option<String>,
@@ -464,15 +465,15 @@ fn line(stdout: &mut ChildStdout, stop: &AtomicBool, sent: bool) -> io::Result<V
             return Err(invalid("Xbox social request did not finish"));
         }
         match stdout.read(&mut buffer) {
-            Ok(0) => return Err(invalid("Xbox social helper disconnected")),
+            Ok(0) => return Err(Stage::SocialDisconnect.wrap(invalid("Xbox social helper disconnected"))),
             Ok(count) => {
                 raw.extend_from_slice(&buffer[..count]);
                 if raw.len() > 8_000_000 {
-                    return Err(invalid("Xbox social response is too large"));
+                    return Err(Stage::SocialFrame.wrap(invalid("Xbox social response is too large")));
                 }
                 if raw.contains(&b'\n') {
                     return serde_json::from_slice(&raw)
-                        .map_err(|_| invalid("Invalid Xbox social reply"));
+                        .map_err(|_| Stage::SocialFrame.wrap(invalid("Invalid Xbox social reply")));
                 }
             }
             Err(error)
@@ -487,6 +488,37 @@ fn line(stdout: &mut ChildStdout, stop: &AtomicBool, sent: bool) -> io::Result<V
         }
     }
 }
+// Only classify a stage on a correlated negative reply. Never retain the
+// helper's arbitrary stage text, even when it resembles a known prefix.
+fn check_reply(reply: &Value, sequence: u64, sent: bool, relationship: bool) -> io::Result<()> {
+    if reply["id"].as_u64() != Some(sequence) {
+        return Err(Stage::SocialSequence.wrap(invalid("Invalid Xbox social reply identity")));
+    }
+    if reply["ok"] == true { return Ok(()); }
+    let (stage, kind) = match (reply["ok"].as_bool(), reply["stage"].as_str()) {
+        (Some(false), Some("social-rate-limited" | "people-rate-limited")) => (Stage::SocialLimited, io::ErrorKind::WouldBlock),
+        (Some(false), Some("social-permission-denied" | "people-permission-denied")) => (Stage::SocialDenied, io::ErrorKind::PermissionDenied),
+        (Some(false), Some("timeout")) => (Stage::SocialTimeout, io::ErrorKind::TimedOut),
+        _ => (Stage::SocialRejected, io::ErrorKind::Other),
+    };
+    let message = if sent && relationship {
+        "Xbox did not confirm the player action. Refresh before trying again."
+    } else if sent {
+        "Message delivery could not be confirmed. Refresh before trying again."
+    } else if stage == Stage::SocialLimited {
+        "Microsoft is rate-limiting requests. Wait before trying again."
+    } else {
+        "Xbox social is unavailable. Check your connection and account privacy, then retry."
+    };
+    Err(stage.wrap(io::Error::new(kind, message)))
+}
+fn helper_failed(error: &io::Error) -> bool {
+    // A valid negative response is not a broken pipe. Keep the existing
+    // handling of local PermissionDenied errors independent of remote 429s.
+    error.kind() != io::ErrorKind::PermissionDenied && !matches!(
+        DiagnosticContext::from_error(error).map(|c| c.stage),
+        Some(Stage::SocialLimited | Stage::SocialTimeout | Stage::SocialRejected))
+}
 fn exchange(
     stdin: &mut ChildStdin,
     stdout: &mut ChildStdout,
@@ -499,21 +531,7 @@ fn exchange(
     stdin.write_all(b"\n")?;
     stdin.flush()?;
     let reply = line(stdout, stop, job.op.sent)?;
-    if reply["id"].as_u64() != Some(sequence) {
-        return Err(invalid("Invalid Xbox social reply identity"));
-    }
-    if reply["ok"] != true {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            if job.op.sent && job.op.relationship {
-                "Xbox did not confirm the player action. Refresh before trying again."
-            } else if job.op.sent {
-                "Message delivery could not be confirmed. Refresh before trying again."
-            } else {
-                "Xbox social is unavailable. Check your connection and account privacy, then retry."
-            },
-        ));
-    }
+    check_reply(&reply, sequence, job.op.sent, job.op.relationship)?;
     if job.game_operation.is_some() && job.id == GAME_INBOX {
         let result = &reply["result"];
         if job.op.kind != "invites" || result["schema"] != 1 || result["kind"] != "invites" || result["account"] != job.owner
@@ -613,15 +631,15 @@ fn serve(
                 }
             }
         }
-        let failed = result
-            .as_ref()
-            .is_err_and(|error| error.kind() != io::ErrorKind::PermissionDenied);
+        let failed = result.as_ref().is_err_and(helper_failed);
         let result = if job.op.sent && result.is_err() {
-            Err(invalid(if job.op.relationship {
+            let stage = result.as_ref().err().and_then(DiagnosticContext::from_error).map(|c| c.stage);
+            let uncertain = invalid(if job.op.relationship {
                 "Xbox did not confirm the player action. Refresh before trying again."
             } else {
                 "Message delivery could not be confirmed. Refresh the conversation before trying again."
-            }))
+            });
+            Err(match stage { Some(s) => s.wrap(uncertain), None => uncertain })
         } else {
             result
         };
@@ -818,6 +836,32 @@ impl Social {
 #[cfg(test)]
 mod party_read_tests {
     use super::*;
+
+    #[test]
+    fn diagnostics_social_limit_is_not_a_broken_helper_or_permission_failure() {
+        let check = |stage: &str, sent| check_reply(&json!({"id":9,"ok":false,"stage":stage}), 9, sent, false).unwrap_err();
+        for stage in ["social-rate-limited", "people-rate-limited"] {
+            let e = check(stage, false);
+            assert_eq!(e.kind(), io::ErrorKind::WouldBlock);
+            assert!(!helper_failed(&e));
+            assert!(e.to_string().contains("rate-limiting"));
+            let journal = crate::core_diagnostics::Journal::default();
+            journal.begin("CANARY", "xbox-social-inbox", &["xbox-social-inbox"]);
+            journal.note_error("CANARY", &e);
+            journal.observe(&json!({"id":"CANARY","kind":"response","ok":false}));
+            assert!(journal.read()["content"].as_str().unwrap().contains("stage=social.rate-limited http=429"));
+            assert!(check(stage, true).to_string().contains("could not be confirmed"));
+        }
+        assert!(check_reply(&json!({"id":10,"ok":true}), 10, false, false).is_ok());
+        let denied = check("social-permission-denied", false);
+        assert_eq!(denied.kind(), io::ErrorKind::PermissionDenied);
+        assert!(!helper_failed(&denied) && !helper_failed(&check("timeout", false)));
+        let foreign = check("social-rate-limited CANARY", false);
+        assert_eq!(DiagnosticContext::from_error(&foreign).unwrap().detail(), "stage=social.unavailable");
+        let mismatch = check_reply(&json!({"id":8,"ok":false,"stage":"social-rate-limited"}), 9, false, false).unwrap_err();
+        assert!(helper_failed(&mismatch));
+        assert!(helper_failed(&io::ErrorKind::WouldBlock.into()));
+    }
 
     #[test]
     fn loading_speed_only_own_read_only_history_can_leave_the_social_lane() {

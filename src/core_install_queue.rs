@@ -255,6 +255,7 @@ impl Queue {
             let s=Selection{offer:&offer,content:&content,market:&market,library:&library,addons,parent,parent_key};
             if let Err(error)=perform(profile,&configured,s,&job_id,recover,account.as_deref(),during_play,&shared,&receive,&transfer,&loan){
                 let mut row=shared.lock().unwrap();row["status"]="failed".into();
+                record_failure(&mut row, &error);
                 row["error"]=install_failure(&row,&error).into();
                 row["bytesPerSecond"]=Value::Null;
                 for key in ["canPause","canCancel","cancelling","controlPending"]{row[key]=false.into();}
@@ -593,6 +594,22 @@ mod tests {
     }
 
     #[test]
+    fn diagnostics_install_preserves_stage_and_errno_without_error_text() {
+        use crate::core_install_state::FinalizationFailure as F;
+        for (stage, tag) in [(F::Receipt, "install.receipt-write"), (F::AddonStage, "dlc.verify-staged"), (F::AddonConfig, "dlc.materialize-config")] {
+            let mut row = json!({"kind":"content"});
+            let e = F::AddonFiles.classify(stage.classify(io::Error::from_raw_os_error(nix::libc::ENOSPC)));
+            assert!(install_failure(&row, &e).contains("ran out of space"));
+            record_failure(&mut row, &e);
+            assert!(row["log"][0].as_str().unwrap().ends_with(&format!("stage={tag} os=ENOSPC")));
+            let e = stage.classify(io::Error::other("PRIVATE_CANARY"));
+            record_failure(&mut row, &e);
+            assert!(row["log"][1].as_str().unwrap().ends_with(tag));
+            assert!(!row.to_string().contains("CANARY"));
+        }
+    }
+
+    #[test]
     fn content_license_stderr_takes_the_real_install_failure_path() {
         use std::os::unix::fs::{DirBuilderExt,MetadataExt};
         let slot=tempfile::Builder::new().prefix("license-install-terminal-").tempdir_in(crate::core::profiles_root()).unwrap();
@@ -883,7 +900,29 @@ fn drive_with_limit<'a>(profile: &Path, live: &Mutex<bool>, command: &mut std::p
     drive(job,row,rx)
 }
 
-/// true means the completed job may be followed by another explicitly selected item.
+// Store only the fixed diagnostic in the existing in-memory download log.
+// Never use the error's Display string, a backend line, or a task identifier.
+fn record_failure(row: &mut Value, error: &io::Error) {
+    use crate::core_diagnostics::failure::{Context, os_tag};
+    use crate::core_install_state::FinalizationFailure;
+    let detail = if let Some(context) = Context::from_error(error) {
+        context.detail()
+    } else if let Some(failure) = crate::core_content_license::Failure::from_io(error) {
+        failure.diagnostic()
+    } else if let Some(stage) = error.get_ref().and_then(|e| e.downcast_ref::<FinalizationFailure>()) {
+        format!("stage={}", stage.tag())
+    } else if error.get_ref().is_some_and(|e| e.is::<crate::core_install::StagePermissions>()) {
+        "stage=install.stage-permissions".into()
+    } else if let Some(os) = error.raw_os_error().and_then(os_tag) {
+        format!("stage=filesystem os={os}")
+    } else { return; };
+    let operation = match row["kind"].as_str() { Some("content") => "dlc", Some("update") => "update", _ => "install" };
+    if row["log"].is_null() { row["log"] = json!([]); }
+    if let Some(log) = row["log"].as_array_mut() {
+        log.push(format!("{} UTC {operation}: failed {detail}", chrono::Utc::now().format("%H:%M:%S")).into());
+    }
+}
+
 fn install_failure(row:&Value,error:&io::Error)->String {
     if let Some(license)=crate::core_content_license::Failure::from_io(error) {return license.to_string();}
     if let Some(failure)=error.get_ref().and_then(|inner|inner.downcast_ref::<crate::core_install::StagePermissions>()) {
@@ -892,7 +931,7 @@ fn install_failure(row:&Value,error:&io::Error)->String {
     if let Some(failure)=error.get_ref().and_then(|inner|inner.downcast_ref::<crate::core_install_state::FinalizationFailure>()) {
         return failure.to_string();
     }
-    match error.raw_os_error() {
+    match error.raw_os_error().or_else(||crate::core_diagnostics::failure::Context::from_error(error)?.os()) {
         Some(nix::libc::ENOSPC | nix::libc::EDQUOT) => return "The filesystem ran out of space or reached its quota.".into(),
         Some(nix::libc::EROFS) => return "The filesystem became read-only during this operation.".into(),
         Some(nix::libc::EACCES | nix::libc::EPERM) => return "The launcher was denied access to a file or folder needed for this installation.".into(),
@@ -902,6 +941,7 @@ fn install_failure(row:&Value,error:&io::Error)->String {
     else {"The installation could not complete. Check the account, Store package and available disk space."}.into()
 }
 
+/// true means the completed job may be followed by another explicitly selected item.
 fn drive(mut job: Job<'_>, row: &Mutex<Value>, rx: &Controls) -> io::Result<bool> {
     let mut cancel_reply: Option<mpsc::Sender<bool>> = None;
     let mut interrupted_on_close = false;

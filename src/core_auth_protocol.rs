@@ -93,8 +93,23 @@ impl Reader {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum LastFrame {
+    #[default]
+    None, Ready, Open, Context, Close,
+}
+impl LastFrame {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::None => "none", Self::Ready => "ready", Self::Open => "open",
+            Self::Context => "context", Self::Close => "close",
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Session {
+    last: LastFrame,
     ready: bool,
     active: Option<u64>,
     latest: u64,
@@ -103,6 +118,7 @@ pub struct Session {
     failed: bool,
 }
 impl Session {
+    pub(crate) fn last_frame(&self) -> LastFrame { self.last }
     /// Return a required signer reply for Ready. Open/Context/Close are consumed
     /// by the browser only after this ordering check succeeds.
     pub fn receive(&mut self, frame: &Frame) -> io::Result<Option<Value>> {
@@ -118,6 +134,11 @@ impl Session {
             Frame::Context { session, .. } if self.active == Some(*session) => None,
             Frame::Close { session } if self.active == Some(*session) => { self.active = None; None }
             _ => { self.failed = true; return Err(invalid()); }
+        };
+        // Only a validated transition counts. No frame payload leaves the protocol.
+        self.last = match frame {
+            Frame::Ready => LastFrame::Ready, Frame::Open { .. } => LastFrame::Open,
+            Frame::Context { .. } => LastFrame::Context, Frame::Close { .. } => LastFrame::Close,
         };
         Ok(answer)
     }

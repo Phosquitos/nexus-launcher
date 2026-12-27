@@ -54,6 +54,15 @@ fn redirected(current:&url::Url, location:&str)->io::Result<url::Url> {
     }
     Ok(next)
 }
+fn asset_error(error: ureq::Error) -> io::Error {
+    use crate::core_diagnostics::failure::Stage;
+    let stage = match error {
+        ureq::Error::StatusCode(code) => Stage::ComponentHttp(code),
+        ureq::Error::Timeout(_) => Stage::ComponentTimeout,
+        _ => Stage::ComponentRequest,
+    };
+    stage.wrap(invalid("Published runtime asset could not be downloaded"))
+}
 pub(crate) fn asset_response(url:&str,archive:bool,cancel:&AtomicBool)->io::Result<ureq::http::Response<ureq::Body>> {
     check(cancel)?;
     let config=ureq::Agent::config_builder().https_only(true).max_redirects(0)
@@ -72,13 +81,16 @@ pub(crate) fn asset_response(url:&str,archive:bool,cancel:&AtomicBool)->io::Resu
         let response=client.get(next.as_str())
             .header("User-Agent",concat!("Nexus-native/",env!("CARGO_PKG_VERSION")))
             .header("Accept",if archive {"application/octet-stream"}else{"application/json"})
-            .call().map_err(|_|invalid("Published runtime asset could not be downloaded"))?;
+            .call().map_err(asset_error)?;
         if matches!(response.status().as_u16(),301|302|303|307|308) {
             let location=response.headers().get("location").and_then(|v|v.to_str().ok()).ok_or_else(||invalid("Missing runtime release redirect"))?;
             next=redirected(&next,location)?;
             continue;
         }
-        if !response.status().is_success() {return Err(invalid("Published runtime asset is unavailable"));}
+        if !response.status().is_success() {
+            return Err(crate::core_diagnostics::failure::Stage::ComponentHttp(response.status().as_u16())
+                .wrap(invalid("Published runtime asset is unavailable")));
+        }
         return Ok(response);
     }
     Err(invalid("Too many runtime release redirects"))

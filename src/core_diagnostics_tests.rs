@@ -1,5 +1,108 @@
 use super::*;
 use std::os::unix::fs::{symlink, DirBuilderExt};
+
+#[test]
+fn diagnostics_process_classifies_only_accepted_frames_in_report() {
+    use crate::{core_auth_attempt::{Attempt, AuthView, Settlement}, core_auth_protocol::Session, core_signer::Signer};
+    struct Mock;
+    impl AuthView for Mock {
+        fn open(&mut self, _: u64, _: url::Url, _: std::collections::BTreeMap<String, String>) -> io::Result<()> { Ok(()) }
+        fn context(&mut self, _: u64, _: String) -> io::Result<()> { unreachable!() }
+        fn close_leg(&mut self, _: u64) -> io::Result<()> { Ok(()) }
+        fn poll_reply(&mut self, _: &Session) -> io::Result<Option<Value>> { Ok(None) }
+        fn dispose(&mut self) -> io::Result<()> { Ok(()) }
+    }
+    for (mode, expected) in [
+        ("early", "login: failed [backend-exit:nonzero] last=none"),
+        ("incomplete", "login: failed [backend-exit:zero] last=open"),
+        ("error", "login: failed [backend-exit:nonzero] last=open"),
+        ("invalid", "login: failed [backend-protocol] last=open"),
+        ("complete", "login: ok"),
+    ] {
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.env_clear().args(["-c", r#"
+            printf '%s\n' 'STDERR_CANARY' >&2
+            [ "$1" = early ] && exit 2
+            printf '%s\n' 'NEXUS_AUTH_V1 {"type":"ready","version":1}'
+            IFS= read -r line && [ "$line" = '{"type":"hello","version":1}' ] || exit 9
+            printf '%s\n' 'NEXUS_AUTH_V1 {"type":"open","session":1,"url":"https://login.live.com/URL_CANARY","headers":{}}'
+            case "$1" in
+              error) exit 1;;
+              invalid) printf '%s\n' 'NEXUS_AUTH_V1 {"type":"close","session":2}';;
+              complete) printf '%s\n' 'NEXUS_AUTH_V1 {"type":"close","session":1}';;
+            esac
+            exit 0
+        "#, "fixture", mode]);
+        let journal = Journal::default();
+        journal.begin("ID_CANARY", "login", &["login"]);
+        let mut attempt = Attempt::new(Signer::test_child(&mut cmd).unwrap(), Mock);
+        let start = Instant::now();
+        let settled = loop {
+            if let Some(s) = attempt.poll() { break s; }
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        if let Settlement::Failed(f) = settled {
+            journal.note_login_failure("ID_CANARY", f.diagnostic(), attempt.last_frame());
+        }
+        // The successful response stands in for account verification, not a real login.
+        assert_eq!(settled == Settlement::TransportComplete, mode == "complete");
+        journal.observe(&json!({"kind":"response","id":"ID_CANARY","ok":settled==Settlement::TransportComplete}));
+        let dir = tempfile::tempdir().unwrap();
+        let result = report(dir.path(), &state(), &journal, None).unwrap();
+        assert!(result.contains(expected), "{mode}");
+        assert!(!result.contains("CANARY") && !result.contains("login.live.com"));
+    }
+}
+
+#[test]
+fn diagnostics_interleaved_operations_keep_their_own_first_failure() {
+    use failure::Stage;
+    use std::os::unix::process::ExitStatusExt;
+    let journal = Journal::default();
+    for (id, method) in [("a_CANARY", "launch-game"), ("b_CANARY", "component-updates-apply"),
+        ("c_CANARY", "launch-game"), ("d_CANARY", "runtime-family-check")] {
+        journal.begin(id, method, &[method]);
+    }
+    let launch = journal.operation("c_CANARY");
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            journal.note_error("a_CANARY", &Stage::SocketConnect.with_os(invalid("CANARY"), Some(nix::libc::ECONNREFUSED)));
+            journal.note_error("a_CANARY", &Stage::ServiceStart.wrap(invalid("CANARY")));
+            journal.observe(&json!({"kind":"response","id":"a_CANARY","ok":false}));
+        });
+        scope.spawn(|| {
+            journal.component_state("b_CANARY", &json!({"items":[
+                {"id":"runtime-nexus","outcome":"committed-needs-attention","committed":true,"message":"CANARY"},
+                {"id":"CANARY","outcome":"failed-before-commit","committed":false},
+                {"id":"backend","outcome":"updated","committed":true}]}));
+            journal.observe(&json!({"kind":"response","id":"b_CANARY","ok":true}));
+            journal.observe(&json!({"kind":"response","id":"c_CANARY","ok":true}));
+            journal.runner_exit(launch, std::process::ExitStatus::from_raw(1 << 8));
+        });
+    });
+    journal.note_error("d_CANARY", &Stage::ComponentHttp(503).wrap(invalid("CANARY")));
+    journal.observe(&json!({"kind":"response","id":"d_CANARY","ok":false}));
+    let view = journal.read();
+    let text = view["content"].as_str().unwrap();
+    for expected in ["UTC op=1 launch-game: failed stage=service.ready timeout last=socket-connect os=ECONNREFUSED",
+        "op=2 component.plan runtime-standard: committed-needs-attention", "op=2 component-updates-apply: ok",
+        "op=3 launch-game: ok", "op=3 runner.exit: nonzero", "op=4 runtime-family-check: failed stage=component.fetch http=503"] {
+        assert!(text.contains(expected), "{expected}");
+    }
+    assert!(!text.contains("CANARY") && !text.contains("service.start") && !text.contains("backend"));
+}
+
+#[test]
+fn diagnostics_pending_pressure_does_not_clear_other_operations() {
+    let journal = Journal::default();
+    for i in 0..129 { journal.begin(&i.to_string(), "login", &["login"]); }
+    assert_eq!(journal.operation("0"), Some(1));
+    assert_eq!(journal.operation("128"), None);
+    journal.begin("1", "login", &["login"]);
+    assert_eq!(journal.operation("1"), None);
+    assert_eq!(journal.read()["truncated"], true);
+}
 fn state() -> Value {
     json!({"backend":{"available":true,"version":"fixture"},"runtime":{"name":"Standard","installed":true,"commit":"fixture"},"auth":{"username":"PRIVATE_PERSON_CANARY"},"games":[{"id":"fixture-game","title":"Fixture game","storeId":"BASE00000001","installedVersion":"1.0.0.0","installState":"imported"}],"downloads":[],"gameOperation":null})
 }
@@ -93,6 +196,36 @@ fn diagnostics_journal_keeps_only_allowlisted_method_outcomes_not_payloads() {
     let view = journal.read();
     assert_eq!(view["sessionOnly"], true);
     assert_eq!(view["truncated"], false);
+}
+
+#[test]
+fn diagnostics_login_failure_keeps_only_a_fixed_typed_outcome() {
+    use crate::core_auth_protocol::LastFrame;
+    let journal = Journal::default();
+    journal.begin("PRIVATE_REQUEST_CANARY", "login", &["login"]);
+    journal.note_login_failure("PRIVATE_REQUEST_CANARY", "backend-exit:signal", LastFrame::Open);
+    journal.note_login_failure("PRIVATE_REQUEST_CANARY", "cleanup", LastFrame::None);
+    journal.observe(&json!({"kind":"response","id":"PRIVATE_REQUEST_CANARY","ok":false,
+        "error":{"code":"SIGN_IN_INCOMPLETE","message":"MESSAGE_CANARY","retryable":true}}));
+    let text = journal.read()["content"].as_str().unwrap().to_owned();
+    assert!(text.contains("UTC op=1 login: failed [backend-exit:signal] last=open"));
+
+    journal.begin("RAW_INPUT_CANARY", "login", &["login"]);
+    journal.note_login_failure("RAW_INPUT_CANARY", "RAW_OUTCOME_CANARY", LastFrame::None);
+    journal.begin("OTHER_METHOD_CANARY", "cancel-login", &["cancel-login"]);
+    journal.note_login_failure("OTHER_METHOD_CANARY", "backend-exit:signal", LastFrame::None);
+    for id in ["RAW_INPUT_CANARY", "OTHER_METHOD_CANARY"] {
+        journal.observe(&json!({"kind":"response","id":id,"ok":false,
+            "error":{"code":"CODE_CANARY","message":"MESSAGE_CANARY"}}));
+    }
+    let text = journal.read()["content"].as_str().unwrap().to_owned();
+    let lines = text.lines().collect::<Vec<_>>();
+    assert!(lines.iter().any(|line| line.ends_with("login: failed")));
+    assert!(lines.iter().any(|line| line.ends_with("cancel-login: failed")));
+    for canary in ["RAW_INPUT_CANARY", "RAW_OUTCOME_CANARY", "OTHER_METHOD_CANARY",
+        "PRIVATE_REQUEST_CANARY", "CODE_CANARY", "MESSAGE_CANARY"] {
+        assert!(!text.contains(canary));
+    }
 }
 
 #[test]
