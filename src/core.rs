@@ -582,7 +582,8 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let mut observed_preview:Option<(String,install_preview::ObservedPreview)>=None;
     let mut profiles=crate::core_profile::Profiles::default();
     let mut social=crate::core_social::Social::default();
-    let mut party=crate::core_party::Party::default();
+    let journal=crate::core_diagnostics::Journal::default();
+    let mut party=crate::core_party::Party::new(journal.clone());
     let party_supported=(bandwidth_available || crate::app_paths::APPIMAGE) && crate::core_party_media::built();
     if party_supported {data["partyVoice"]=party.view();}
     let mut game_updates:Option<crate::core_game_updates::Check>=None;
@@ -601,7 +602,6 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let connectivity=std::sync::Arc::new(crate::core_connectivity::Monitor::default());
     data["connectivity"]=json!({"state":"unknown"});
     let mut runtime_probe:Option<(String,bool,std::thread::JoinHandle<Value>)>=None;
-    let journal=crate::core_diagnostics::Journal::default();
     let mut reports=crate::core_diagnostics::Reports::default();
     let mut diagnostic_save:Option<(String,crate::core_diagnostics::Saving)>=None;
     let mut steam=crate::core_steam::Service::default();

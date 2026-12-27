@@ -129,6 +129,7 @@ pub(super) struct Guide {
     loaded_chat_avatar_url: Option<String>,
     next_token: i32,
     chat_request: Option<(String, i32)>,
+    chat_visit: u64,
     chat_refresh: Instant,
     send_request: Option<(String, i32)>,
     unconfirmed_token: Option<i32>,
@@ -137,6 +138,8 @@ pub(super) struct Guide {
     outgoing_tokens: HashMap<i32, String>,
     next_outgoing_token: i32,
     party_buttons: PartyTokens,
+    inputs: Option<GuideInputs>,
+    own_picture: Option<(String, AvatarPixels)>,
     party_recipient: Option<PartyRecipient>,
     party_draft: Option<super::party_invitation_controller::Draft>,
     next_profile_party: i32,
@@ -172,6 +175,7 @@ impl Guide {
             loaded_chat_avatar_url: None,
             next_token: 0,
             chat_request: None,
+            chat_visit: 0,
             chat_refresh: Instant::now(),
             send_request: None,
             unconfirmed_token: None,
@@ -180,12 +184,51 @@ impl Guide {
             outgoing_tokens: HashMap::new(),
             next_outgoing_token: 0,
             party_buttons: PartyTokens::default(),
+            inputs: None,
+            own_picture: None,
             party_recipient: None,
             party_draft: None,
             next_profile_party: 0,
             party_request: None,
             party_error: String::new(),
         }
+    }
+}
+
+// Device identities never leave this thread. The renderer gets display labels
+// and short-lived Party tokens that expire when the picker or session changes.
+struct GuideInputs {
+    session: String,
+    pending: Option<std::thread::JoinHandle<std::io::Result<Vec<(String, String)>>>>,
+    devices: Vec<Option<String>>,
+    options: Vec<crate::generated::PartyAction>,
+    note: String,
+}
+
+impl GuideInputs {
+    fn open(session: String, lang: &crate::i18n::Lang) -> Self {
+        let pending = std::thread::Builder::new().name("guide-inputs".into())
+            .spawn(crate::core_party_media::list_inputs).ok();
+        let note = lang.t(if pending.is_some() { "social.party_inputs_loading" } else { "social.party_inputs_failed" });
+        Self { session, pending, devices: vec![], options: vec![], note }
+    }
+
+    fn populate(&mut self, lang: &crate::i18n::Lang, rows: Vec<(String, String)>, saved: Option<Option<String>>) {
+        self.devices = vec![None];
+        let mut names = vec![lang.t("social.party_input_default")];
+        for (i,(id,label)) in rows.iter().enumerate() {
+            self.devices.push(Some(id.clone()));
+            names.push(if rows.iter().filter(|(_,name)| name == label).count() > 1 {
+                format!("{} ({})", label, rows[..=i].iter().filter(|(_,name)| name == label).count())
+            } else { label.clone() });
+        }
+        self.options = names.into_iter().enumerate().map(|(i,name)| crate::generated::PartyAction {
+            key: format!("input:{i}").into(), label: name.into(), enabled: true,
+            checked: saved.as_ref() == Some(&self.devices[i]), control: "input".into(), ..Default::default()
+        }).collect();
+        self.note = lang.t(if saved.is_none() { "social.party_inputs_failed" }
+            else if !self.options.iter().any(|row| row.checked) { "social.party_input_missing" }
+            else { "social.party_input_next" });
     }
 }
 
@@ -224,9 +267,17 @@ impl PartyTokens {
             };
             rows.push(PartyButton {
                 token,
+                is_self: !row.member_name.is_empty() && row.member_xuid.is_empty(),
                 label: row.label.into(),
                 member_name: row.member_name.into(),
                 member_detail: row.member_detail.into(),
+                member_role: row.member_role.into(),
+                control: row.control.into(),
+                checked: row.checked,
+                speaking: row.speaking,
+                picture: None,
+                inviter: String::new(),
+                dismiss: None,
                 enabled: token > 0,
             });
         }
@@ -324,6 +375,7 @@ fn people_with_limit(
 
 
 fn messages(rows: &[Value], peer: &str, lang: &crate::i18n::Lang) -> Vec<Message> {
+    let today = chrono::Local::now().date_naive();
     let mut sorted: Vec<_> = rows
         .iter()
         .take(100)
@@ -340,7 +392,7 @@ fn messages(rows: &[Value], peer: &str, lang: &crate::i18n::Lang) -> Vec<Message
                     .take(640)
                     .collect()
             };
-            let time = when.format("%H:%M %:z").to_string();
+            let time = lang.chat_timestamp(row["timestamp"].as_str()?, today);
             Some((
                 when,
                 Message {
@@ -551,9 +603,10 @@ impl Controller {
                 _ => String::new(),
             },
             summary: lang.t("native.loading_xbox_friends_21b39d59d7"),
-            chat_label: lang.t("native.messages_04d7b48339"),
+            chat_label: lang.t("social.chats_ef5b40"),
             inbox: crate::native_overlay::InboxPanel {
                 available: self.implemented(inbox::READ),
+                unread_label: lang.t("social.unread_1b9f38"),
                 retry_label: lang.t("social.try_again_d8b839"),
                 ..Default::default()
             },
@@ -604,6 +657,8 @@ impl Controller {
             guide.request = None;
             guide.panel.people.clear();
             guide.panel.party = PartyPanel::default();
+            guide.inputs = None;
+            guide.own_picture = None;
             guide.party_buttons.current.clear();
             guide.party_recipient = None;
             guide.party_draft = None;
@@ -671,6 +726,17 @@ impl Controller {
         let state = self.guide_invite_state().to_owned();
         let actions = guide.worker.actions();
         let had_actions=!actions.is_empty();
+        // Reuse the current account's existing notifications. Only a flag
+        // crosses into the Guide; no new inbox read, preview, or target.
+        use slint::Model as _;
+        let unread = guide.panel.inbox.available && guide.panel.chat_available
+            && ui.get_unread_count() > 0 && ui.get_notices().iter()
+                .any(|n| n.unread && n.kind == "message" && !self.relationship_blocks_message(n.target.as_str()));
+        if guide.panel.inbox.unread_hint != unread {
+            let guide = self.guide.as_mut().unwrap();
+            guide.panel.inbox.unread_hint = unread;
+            guide.worker.show(guide.panel.clone());
+        }
         self.guide
             .as_mut()
             .unwrap()
@@ -793,7 +859,7 @@ impl Controller {
     /// including a removal.
     fn advance_guide_friend_avatars(&mut self) {
         let Some(guide) = self.guide.as_ref().filter(|guide| {
-            guide.worker.mapped() && !guide.panel.party.open && guide.panel.profile.is_none()
+            guide.worker.mapped() && guide.panel.profile.is_none()
         }) else {
             return;
         };
@@ -1026,6 +1092,30 @@ impl Controller {
 
     fn update_guide_party(&mut self) {
         self.sync_guide_party_draft();
+        let current = self.party_voice().and_then(|v| v.text("session")).map(str::to_owned);
+        let connected = self.party_voice().and_then(|v| v.text("phase")) == Some("connected");
+        let own = connected.then(|| super::AuthVm::from_json(&self.snapshot).avatar).flatten();
+        if self.guide.as_ref().is_some_and(|g| g.own_picture.as_ref().map(|v| &v.0) != own.as_ref()) {
+            let pixels = own.and_then(|url| Some((url.clone(), AvatarPixels::from_image(&self.peek_avatar(Some(&url))?)?)));
+            self.guide.as_mut().unwrap().own_picture = pixels;
+        }
+        let leaving = self.party_leave_pending();
+        if let Some(guide) = &mut self.guide {
+            if guide.inputs.as_ref().is_some_and(|p| Some(&p.session) != current.as_ref() || leaving
+                || guide.panel.recipient.visit != 0 || guide.panel.profile.is_some()
+                || !connected && !guide.panel.party.open) {
+                guide.inputs = None;
+            }
+            if let Some(picker) = &mut guide.inputs {
+                if picker.pending.as_ref().is_some_and(|p| p.is_finished()) {
+                    let rows = picker.pending.take().unwrap().join().ok().and_then(Result::ok);
+                    let saved = self.local_ui_profile.as_deref().and_then(|p| crate::core_party_media::selected_input(p).ok());
+                    let failed = rows.is_none();
+                    picker.populate(&self.lang, rows.unwrap_or_default(), saved);
+                    if failed { picker.note = self.lang.t("social.party_inputs_failed"); }
+                }
+            }
+        }
         let Some(guide) = self.guide.as_ref() else {
             return;
         };
@@ -1053,55 +1143,46 @@ impl Controller {
                 })
         });
         let selection_valid = selected.is_some();
-        let title = self.lang.text("Party");
-        let status = match phase {
-            "connected" => self
-                .lang
-                .t("native.connected_to_xbox_party_7b0d960744"),
-            "connecting" => self
-                .lang
-                .t("native.connecting_to_xbox_party_bc6afaeea9"),
-            "leaving" => self
-                .lang
-                .t("native.leaving_xbox_party_37c48656a3"),
-            _ => title.clone(),
-        };
-        let mut detail = if !guide.party_error.is_empty() {
-            guide.party_error.clone()
-        } else if let Some(error) = view.and_then(|v| v.text("error")) {
-            self.lang.text(error)
-        } else if phase == "connected" {
-            if view.and_then(|v| v.flag("inviteResult")) == Some(true) {
-                self.lang
-                    .t("native.party_invitation_sent_5fe3a73c84")
-            } else if view.and_then(|v| v.flag("inviteResult")) == Some(false) {
-                self.lang.t("native.xbox_did_not_confirm_sending_the_party_inv_7c4b9a64f8")
-            } else if view.is_some_and(|v| v.bool_or("mic", false)) {
-                self.lang
-                    .t("native.your_microphone_is_on_0a7dbf5df0")
-            } else {
-                self.lang
-                    .t("native.your_microphone_is_off_43a4c483e5")
-            }
-        } else if self.party_reads.failed[0] {
-            self.lang.t("native.could_not_check_active_xbox_parties_66af580d2d")
-        } else if !self.party_reads.existing.is_empty() && matches!(phase, "idle" | "error") {
-            self.lang.t("native.leaving_an_existing_party_also_disconnects_97f7b69a02")
-        } else {
-            self.lang.t("native.voice_starts_with_your_microphone_off_9a35304418")
-        };
+        let title = self.lang.t("social.party_dfa82f");
+        let presentation = crate::ui::paint::party_presentation(
+            &self.lang, self.party_reads_available(), &self.party_reads, view,
+            self.party_leave_pending(), open && (guide.party_draft.is_some() || selection_valid), self.party_invite_pending(),
+        );
+        let detail = [&guide.party_error, &presentation.error, &presentation.membership, &presentation.notes]
+            .into_iter().map(String::as_str).filter(|line| !line.is_empty())
+            .collect::<Vec<_>>().join("\n");
         let mut buttons = Vec::new();
-        if open {
-            if guide.party_draft.is_some() {
-                detail.push_str(&format!("\n{}",self.lang.t("native.connect_here_to_review_the_proposed_recipi_2b0bb76189")));
-            }
+        // Only the local voice session owns the dock. Account membership,
+        // joining, and microphone/output state are not connection signals.
+        let show_dock = connected && !leaving && guide.panel.recipient.visit == 0 && guide.panel.profile.is_none();
+        if open || show_dock {
             buttons.extend(crate::ui::paint::party_actions(self, |peer| {
                 guide
                     .party_friends()
                     .iter()
                     .find(|p| guide.peers.get(&p.token).is_some_and(|id| id == peer))
                     .map(|p| p.name.clone())
+            }).into_iter().filter(|row| {
+                // While Leave is in flight a connected snapshot can still
+                // arrive. Do not move its dock buttons into the Party list.
+                if connected && !show_dock && matches!(row.control.as_str(), "mic" | "audio" | "settings" | "leave") { return false; }
+                if row.control == "invite-unnamed" { return false; }
+                if let Some(selection) = row.key.strip_prefix("dismiss-invite:") {
+                    return open && self.party_reads.invites.as_ref().is_some_and(|rows| rows.items("").iter().any(|invite|
+                        invite.text("selection") == Some(selection) && invite.text("gamertag").is_some_and(|s| !s.trim().is_empty())));
+                }
+                open || matches!(row.control.as_str(), "mic" | "audio" | "settings" | "leave") || !row.member_name.is_empty()
+            }).map(|mut row| {
+                if !open && !row.member_name.is_empty() { row.enabled = false; }
+                if row.key == "start" { row.control = "start".into(); }
+                if row.key.starts_with("connect-existing:") { row.control = "connect".into(); }
+                if guide.party_draft.is_some() && matches!(row.control.as_str(), "start" | "connect") {
+                    row.key = format!("review:{}",row.key).into();
+                }
+                row
             }));
+        }
+        if open {
             if phase == "connected" {
                 if let Some(choice) = selected {
                     let name = guide
@@ -1113,6 +1194,7 @@ impl Controller {
                         .as_str();
                     buttons.push(crate::generated::PartyAction {
                         key: format!("send-friend:{}", choice.token).into(),
+                        control: "send-friend".into(),
                         label: format!(
                             "{}: {name}",
                             self.lang.t("native.invite_to_party_bf1d98350f")
@@ -1152,7 +1234,8 @@ impl Controller {
                 })
             {
                 buttons.push(crate::generated::PartyAction {
-                    key: "choose-recipient".into(),
+                        key: "choose-recipient".into(),
+                        control: "choose".into(),
                     label: self
                         .lang
                         .t("native.choose_recipient_ebd842c1eb")
@@ -1163,6 +1246,7 @@ impl Controller {
             }
             buttons.push(crate::generated::PartyAction {
                 key: "refresh".into(),
+                control: "refresh".into(),
                 label: self.lang.t("offline.refresh").into(),
                 enabled: !self.party_reads.loading(),
                 ..Default::default()
@@ -1173,16 +1257,49 @@ impl Controller {
         } else {
             String::new()
         };
+        if let Some(picker) = &guide.inputs {
+            buttons.clear();
+            buttons.push(crate::generated::PartyAction { key:"input-close".into(), control:"back".into(),
+                label:self.lang.t("native.back_76900f1bfd").into(), enabled:true, ..Default::default() });
+            buttons.extend(picker.options.iter().cloned());
+        }
+        let picture = |id: &str| guide.panel.people.iter().find(|p| guide.peers.get(&p.token).is_some_and(|x| x == id))
+            .and_then(|p| guide.panel.friend_pictures.get(&p.token)).cloned();
+        let visuals: Vec<_> = buttons.iter().map(|row| {
+            if let Some(key) = row.key.strip_prefix("accept-invite:") {
+                if let Some(invite) = self.party_reads.invites.as_ref().and_then(|rows| rows.items("").iter().find(|r| r.text("selection") == Some(key))) {
+                    return (invite.text("gamertag").unwrap_or_default().to_owned(), invite.text("senderXuid").and_then(picture));
+                }
+            }
+            let pic = if row.member_name.is_empty() { None } else if row.member_xuid.is_empty() {
+                guide.own_picture.as_ref().map(|v| v.1.clone())
+            } else { picture(&row.member_xuid) };
+            (String::new(),pic)
+        }).collect();
         let guide = self.guide.as_mut().unwrap();
         if !selection_valid {
             guide.party_recipient = None;
         }
-        let actions = guide.party_buttons.update(&session, buttons);
+        // Never associate a dismissal by display name, order or adjacent index.
+        let offer_keys: Vec<_> = buttons.iter().map(|b| b.key.to_string()).collect();
+        let mut actions = guide.party_buttons.update(&session, buttons);
+        let dismissals: HashMap<_,_> = offer_keys.iter().zip(&actions).filter_map(|(key,row)| {
+            let selection = key.strip_prefix("dismiss-invite:")?;
+            (row.enabled && row.control == "invite-dismiss").then(|| (selection,(row.token,row.label.clone())))
+        }).collect();
+        for (key,row) in offer_keys.iter().zip(&mut actions) {
+            row.dismiss = key.strip_prefix("accept-invite:").and_then(|id| dismissals.get(id)).cloned();
+        }
+        for (row,(name,pic)) in actions.iter_mut().zip(visuals) { row.inviter = name; row.picture = pic; }
         let panel = PartyPanel {
+            invitations_title: self.lang.t("native.party_invitations_d98dc8cc73"),
+            input_title: self.lang.t("social.party_input_title"),
+            input_note: guide.inputs.as_ref().map(|p| p.note.clone()),
+            dock: show_dock,
             available,
             open,
             title,
-            status,
+            status: presentation.status,
             detail,
             members_title,
             actions,
@@ -1209,6 +1326,7 @@ impl Controller {
     }
 
     fn guide_action(&mut self, ui: &App, wire: &Wire, action: Action) {
+        if self.guide.as_ref().is_some_and(|g| g.inputs.is_some()) && !matches!(action,Action::Party(_)) { return; }
         if self.guide_profile_party_action(ui, wire, &action)
             || self.guide_directory_action(&action)
             || self.guide_relationship_action(ui, wire, &action)
@@ -1253,10 +1371,39 @@ impl Controller {
                 self.update_guide_party();
                 return;
             }
-            Action::Party(token) if guide.panel.party.open => {
+            Action::Party(token) if (guide.panel.party.open || guide.panel.party.dock)
+                && guide.panel.recipient.visit == 0 && guide.panel.profile.is_none() => {
                 let Some((session, key)) = guide.party_buttons.resolve(token) else {
                     return;
                 };
+                if !guide.panel.party.open && !matches!(key.as_str(), "mic-on" | "mic-off" | "audio-on" | "audio-off" | "leave" | "leave-current" | "party-settings" | "input-close") && !key.starts_with("input:") { return; }
+                if let Some(picker) = &mut guide.inputs {
+                    if key == "input-close" { guide.inputs = None; }
+                    else if let Some(i) = key.strip_prefix("input:").and_then(|i| i.parse::<usize>().ok()) {
+                        let Some(id) = picker.devices.get(i) else { return; };
+                        if picker.session != session { return; }
+                        if self.local_ui_profile.as_deref().is_some_and(|p| crate::core_party_media::save_input(p,id.as_deref()).is_ok()) {
+                            for (idx,row) in picker.options.iter_mut().enumerate() { row.checked = idx == i; }
+                            picker.note = self.lang.t("social.party_input_next");
+                        } else { picker.note = self.lang.t("social.party_inputs_failed"); }
+                    }
+                    self.update_guide_party();
+                    return;
+                }
+                if key == "party-settings" {
+                    if self.party_voice().and_then(|v|v.text("session")) != Some(&session) || self.party_leave_pending() { return; }
+                    self.guide.as_mut().unwrap().inputs = Some(GuideInputs::open(session, &self.lang));
+                    self.update_guide_party();
+                    return;
+                }
+                if let Some(selection) = key.strip_prefix("dismiss-invite:") {
+                    if self.party_voice().and_then(|v|v.text("session")) == Some(&session) {
+                        self.dismiss_offer(selection);
+                        self.paint(ui);
+                        self.update_guide_party();
+                    }
+                    return;
+                }
                 if key == "choose-recipient" {
                     self.open_guide_party_picker(&session);
                     return;
@@ -1270,6 +1417,8 @@ impl Controller {
                     self.update_guide_party();
                     return;
                 }
+                let review = key.strip_prefix("review:");
+                if review.is_some() && guide.party_draft.is_none() { return; }
                 let friend = key
                     .split_once(':')
                     .and_then(|(op, number)| {
@@ -1302,12 +1451,12 @@ impl Controller {
                         _ => None,
                     }
                 } else {
-                    self.party_action_args(&key, &session)
+                    self.party_action_args(review.unwrap_or(&key), &session)
                 };
                 if let Some((method, args)) = request {
-                    let id = self
-                        .send_party_action(ui, wire, method, args, PARTY_REPLY)
-                        .ok();
+                    let id = if review.is_some() {
+                        self.connect_for_review(ui, wire, method, args, PARTY_REPLY)
+                    } else { self.send_party_action(ui, wire, method, args, PARTY_REPLY) }.ok();
                     let guide = self.guide.as_mut().unwrap();
                     if let Some(id) = id.as_deref() {
                         super::party_invitation_controller::Draft::command(
@@ -1718,12 +1867,18 @@ impl Guide {
     /// the caller only pays for a `show` when a row picture actually goes away.
     pub(super) fn sync_friend_avatars(&mut self) -> bool {
         let wanted = self.friend_pictures();
+        let inbox_pictures: HashMap<_,_> = self.panel.inbox.rows.iter().filter_map(|row| {
+            let id = self.inbox.peer(row.token)?;
+            let friend = self.panel.people.iter().find(|p| self.peers.get(&p.token).is_some_and(|peer| peer == id))?;
+            Some((row.token, wanted.get(&friend.token)?.clone()))
+        }).collect();
         // Do not pin old image buffers as friends enter and leave the visible roster.
         self.friend_avatars.retain(|token, _| wanted.contains_key(token));
-        if self.panel.friend_pictures == wanted {
+        if self.panel.friend_pictures == wanted && self.panel.inbox_pictures == inbox_pictures {
             return false;
         }
         self.panel.friend_pictures = wanted;
+        self.panel.inbox_pictures = inbox_pictures;
         true
     }
 
@@ -1742,7 +1897,10 @@ impl Guide {
         {
             return;
         }
+        let Some(visit) = self.chat_visit.checked_add(1) else { return; };
+        self.chat_visit = visit;
         self.panel.chat = Some(Chat {
+            visit,
             token: person.token,
             name: person.name,
             presence: person.presence,
@@ -1790,7 +1948,7 @@ impl Guide {
                     "native.game_invitations_in_guide_require_an_xbo_a698279fde"
                 }
                 "ready" if !present(token) => "native.this_friend_is_offline_d1f31e8307",
-                "ready" => "native.an_online_lobby_with_an_open_slot_is_req_06ebd3fb5f",
+                "ready" => return String::new(),
                 "waiting-for-game" => "native.start_or_join_an_online_lobby_to_enable_5e8428a262",
                 "verifying-player" => "native.verifying_the_xbox_player_for_this_game_f8a3841836",
                 "player-unavailable" => "native.could_not_verify_the_xbox_player_checkin_1d667e7d1a",
@@ -1959,6 +2117,176 @@ mod tests {
     }
 
     #[test]
+    fn guide_recipient_draft_starts_or_connects_muted_and_requires_explicit_send() {
+        use slint::platform::{software_renderer::{MinimalSoftwareWindow, RepaintBufferType}, Platform, PlatformError, WindowAdapter};
+        use std::rc::Rc;
+        struct Offscreen(Rc<MinimalSoftwareWindow>);
+        impl Platform for Offscreen {
+            fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> { Ok(self.0.clone()) }
+        }
+        slint::platform::set_platform(Box::new(Offscreen(MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer)))).unwrap();
+        let ui = App::new().unwrap();
+        for existing in [false, true] {
+            let (wire, requests) = Wire::capturing_for_tests();
+            let mut c = Controller::new(crate::i18n::Lang::new("en"));
+            c.guide_display.status = crate::native_overlay::DisplayCapability::Ready;
+            c.implemented.extend(crate::core_party::METHODS.iter().copied().chain([
+                FRIENDS, CONVERSATION, SEND, crate::core_social::PARTY_ACTIVE, crate::core_social::PARTY_INVITES,
+            ]).map(str::to_owned));
+            let mut snapshot = json!({"settings":{"firstRunCompleted":true,"interfaceLanguage":"en"},
+                "auth":{"stored":true,"username":"fixture-store","player":"fixture-player"},
+                "gameOperation":{"id":"fixture-op","gameId":"fixture-game","kind":"launch","status":"running"},
+                "partyVoice":{"phase":"idle","session":"4","mic":false,"peers":[]}});
+            c.apply_snapshot(&ui,&snapshot);
+            let mut guide = Guide::new(c.guide_scope().unwrap(),Worker::fixture_mapped(),Panel::default());
+            let person = Person { token:1, name:"Fixture friend".into(), presence:String::new(),online:true };
+            guide.begin_chat(person.clone(),&c.lang);
+            let visit = guide.panel.chat.as_ref().unwrap().visit;
+            guide.begin_chat(person.clone(),&c.lang);
+            assert_eq!(guide.panel.chat.as_ref().unwrap().visit,visit);
+            guide.panel.chat=None;
+            guide.begin_chat(person.clone(),&c.lang);
+            assert!(guide.panel.chat.as_ref().unwrap().visit>visit);
+            guide.panel.chat=None;
+            guide.peers.insert(1,"43".into());
+            guide.panel.people.push(person);
+            guide.panel.party.open=true;
+            c.guide=Some(guide);
+            c.party_reads.active=Some(if existing {1} else {0});
+            if existing { c.party_reads.existing.push("a".repeat(64)); }
+            let stage = |c:&mut Controller| {
+                assert_eq!(c.party_prepare_session("43"),Some("4"));
+                c.stage_guide_party_recipient(PartyRecipient{session:"4".into(),token:1,peer:"43".into()});
+                c.update_guide_party();
+            };
+            let token = |c:&Controller,kind:&str| c.guide.as_ref().unwrap().panel.party.actions.iter()
+                .find(|r|r.control==kind && r.enabled).unwrap().token;
+            let kind=if existing {"connect"} else {"start"};
+            stage(&mut c);
+            let stale=token(&c,kind);
+            let cancel=c.guide.as_ref().unwrap().panel.party.actions.iter().find(|r|r.label=="Cancel recipient selection").unwrap().token;
+            c.guide_action(&ui,&wire,Action::Party(cancel));
+            c.guide_action(&ui,&wire,Action::Party(stale));
+            assert!(requests.try_recv().is_err());
+            stage(&mut c);
+            c.guide_action(&ui,&wire,Action::Party(token(&c,kind)));
+            let next=||->Value{serde_json::from_slice(&requests.try_recv().unwrap()[4..]).unwrap()};
+            let start=next();
+            assert_eq!(start["method"],if existing {crate::core_party::CONNECT} else {crate::core_party::START});
+            if existing {assert_eq!(start["args"][2],"a".repeat(64));}
+            assert!(c.initial_mic.is_none() && requests.try_recv().is_err());
+            snapshot["partyVoice"]=json!({"phase":"connected","session":"5","mic":false,"output":false,"peers":[]});
+            c.apply_snapshot(&ui,&snapshot); c.update_guide_party();
+            assert!(!c.guide.as_ref().unwrap().panel.party.actions.iter().any(|r|r.control=="send-friend"));
+            let id=start["id"].as_str().unwrap(); wire.complete_request(id);
+            c.response(&ui,&wire,id,true,&json!({"queued":true}),None); c.update_guide_party();
+            assert!(c.take_initial_mic().is_none() && requests.try_recv().is_err());
+            let panel=&c.guide.as_ref().unwrap().panel.party;
+            assert!(panel.detail.contains("No invitation has been sent") && !panel.detail.contains("Your microphone is separate"));
+            let send=token(&c,"send-friend");
+            assert!(panel.actions.iter().any(|r|r.token==send && r.label.contains("Fixture friend")));
+            c.guide_action(&ui,&wire,Action::Party(send));
+            c.guide_action(&ui,&wire,Action::Party(send));
+            let invite=next();
+            assert_eq!(invite["method"],crate::core_party::INVITE);
+            assert_eq!(invite["args"],json!(["fixture-store","fixture-player","5","43"]));
+            assert!(requests.try_recv().is_err());
+            let id=invite["id"].as_str().unwrap(); wire.complete_request(id);
+            c.response(&ui,&wire,id,false,&Value::Null,None); c.update_guide_party();
+            assert!(c.guide.as_ref().unwrap().panel.party.detail.contains("Xbox Party request unavailable"));
+        }
+    }
+
+    #[test]
+    fn guide_voice_dock_rechecks_generation_and_game_invites_use_the_selected_online_friend() {
+        use slint::platform::{software_renderer::{MinimalSoftwareWindow, RepaintBufferType}, Platform, PlatformError, WindowAdapter};
+        use std::rc::Rc;
+        struct Offscreen(Rc<MinimalSoftwareWindow>);
+        impl Platform for Offscreen {
+            fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> { Ok(self.0.clone()) }
+        }
+        slint::platform::set_platform(Box::new(Offscreen(MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer)))).unwrap();
+        let ui = App::new().unwrap();
+        let (wire, requests) = Wire::capturing_for_tests();
+        let mut controller = Controller::new(crate::i18n::Lang::new("en"));
+        controller.guide_display.status = crate::native_overlay::DisplayCapability::Ready;
+        controller.implemented.extend(crate::core_party::METHODS.iter().copied().chain([
+            FRIENDS, SEND, CONVERSATION, INVITE, crate::core_social::PARTY_ACTIVE, crate::core_social::PARTY_INVITES,
+        ]).map(str::to_owned));
+        let mut snapshot = json!({
+            "settings":{"firstRunCompleted":true},
+            "auth":{"stored":true,"username":"fixture-store","player":"fixture-player"},
+            "gameOperation":{"id":"fixture-op","gameId":"fixture-game","kind":"launch","status":"running","inviteState":"waiting-for-game"},
+            "partyVoice":{"phase":"connected","session":"4","mic":true,"output":true,"peers":[{"xuid":"42","speaking":true}]}
+        });
+        controller.apply_snapshot(&ui, &snapshot);
+        let scope = controller.guide_scope().unwrap();
+        let mut guide = Guide::new(scope, Worker::fixture_mapped(), Panel::default());
+        for (token,id) in [(1,"42"),(2,"43")] {
+            guide.peers.insert(token,id.into());
+            guide.panel.people.push(Person {token,name:"Same name".into(),presence:String::new(),online:true});
+        }
+        guide.panel.selected=2;
+        guide.update_invites(&controller.lang,"waiting-for-game");
+        assert!(!guide.panel.invite_enabled && !guide.panel.invite_reason.is_empty());
+        controller.guide=Some(guide);
+        controller.update_guide_party();
+        let party=&controller.guide.as_ref().unwrap().panel.party;
+        assert!(!party.open && party.dock);
+        assert!(party.actions.iter().any(|r| r.speaking && !r.enabled && r.token==0));
+        let old=party.actions.iter().find(|r|r.control=="mic").unwrap().token;
+        controller.guide_action(&ui,&wire,Action::Invite(2));
+        assert!(requests.try_recv().is_err());
+        snapshot["gameOperation"]["inviteState"]="ready".into();
+        snapshot["partyVoice"]["session"]="5".into();
+        controller.apply_snapshot(&ui,&snapshot);
+        controller.update_guide_party();
+        controller.guide_action(&ui,&wire,Action::Party(old));
+        controller.guide_action(&ui,&wire,Action::Invite(1));
+        let guide=controller.guide.as_mut().unwrap();
+        guide.panel.people[1].online=false;
+        controller.guide_action(&ui,&wire,Action::Invite(2));
+        let guide=controller.guide.as_mut().unwrap();
+        guide.panel.people[1].online=true;
+        guide.relationship_blocked.insert("43".into());
+        controller.guide_action(&ui,&wire,Action::Invite(2));
+        assert!(requests.try_recv().is_err());
+        let guide=controller.guide.as_mut().unwrap();
+        guide.relationship_blocked.clear();
+        guide.update_invites(&controller.lang,"ready");
+        assert!(guide.panel.invite_enabled && guide.panel.invite_reason.is_empty());
+        controller.guide_action(&ui,&wire,Action::Invite(2));
+        controller.guide_action(&ui,&wire,Action::Invite(2));
+        let frame=requests.try_recv().unwrap();
+        let req:Value=serde_json::from_slice(&frame[4..]).unwrap();
+        assert_eq!(req["method"],INVITE);
+        assert_eq!(req["args"],json!(["fixture-op","fixture-player","43"]));
+        assert!(requests.try_recv().is_err());
+        let guide=controller.guide.as_mut().unwrap();
+        let mut inputs=GuideInputs {session:"5".into(),pending:None,devices:vec![],options:vec![],note:String::new()};
+        inputs.populate(&controller.lang,vec![("fake-a".into(),"Headset".into()),("fake-b".into(),"Headset".into())],Some(Some("fake-b".into())));
+        assert_eq!(inputs.options[1].label,"Headset (1)");
+        assert!(inputs.options[2].checked);
+        guide.inputs=Some(inputs);
+        controller.update_guide_party();
+        let token=controller.guide.as_ref().unwrap().panel.party.actions.iter().find(|r|r.control=="input").unwrap().token;
+        let close=controller.guide.as_ref().unwrap().panel.party.actions.iter().find(|r|r.control=="back").unwrap().token;
+        controller.guide_action(&ui,&wire,Action::Party(close));
+        assert!(controller.guide.as_ref().unwrap().party_buttons.resolve(token).is_none());
+        controller.guide_action(&ui,&wire,Action::Party(token));
+        let guide=controller.guide.as_mut().unwrap();
+        guide.panel.inbox.open=true;
+        let mic=guide.panel.party.actions.iter().find(|r|r.control=="mic").unwrap().token;
+        controller.guide_action(&ui,&wire,Action::Party(mic));
+        let frame=requests.try_recv().unwrap();
+        let req:Value=serde_json::from_slice(&frame[4..]).unwrap();
+        assert_eq!(req["method"],crate::core_party::MIC);
+        assert_eq!(req["args"][2],"5");
+        assert_eq!(req["args"][3],false);
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[test]
     fn overlay_scope_requires_a_running_owned_launch_and_changes_with_account_or_game() {
         let mut snapshot = json!({"gameOperation":{"id":"nexus-runner-a","gameId":"saved-game","kind":"launch","status":"running"},"auth":{"stored":true,"username":"login-a","player":"player-a"}});
         let first = Scope::current(&Json::from_value(&snapshot)).unwrap();
@@ -1975,6 +2303,230 @@ mod tests {
         snapshot["auth"]["running"] = false.into();
         snapshot["auth"]["stored"] = false.into();
         assert!(Scope::current(&Json::from_value(&snapshot)).is_none());
+    }
+
+    #[test]
+    fn party_voice_main_and_guide_agree_on_account_membership_and_local_voice_in_czech() {
+        use slint::Model;
+        use slint::platform::{
+            software_renderer::{MinimalSoftwareWindow, RepaintBufferType},
+            Platform, PlatformError, WindowAdapter,
+        };
+        use std::rc::Rc;
+        struct Offscreen(Rc<MinimalSoftwareWindow>);
+        impl Platform for Offscreen {
+            fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
+                Ok(self.0.clone())
+            }
+        }
+        let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        slint::platform::set_platform(Box::new(Offscreen(window))).unwrap();
+        let ui = App::new().unwrap();
+        let mut controller = Controller::new(crate::i18n::Lang::new("cs"));
+        controller.implemented.extend(crate::core_party::METHODS.iter().copied().chain([
+            FRIENDS, crate::core_social::PARTY_ACTIVE, crate::core_social::PARTY_INVITES,
+        ]).map(str::to_owned));
+        controller.guide_display.status = crate::native_overlay::DisplayCapability::Ready;
+        controller.social_open = true;
+        controller.social.tab = "party".into();
+        let mut snapshot = json!({
+            "settings":{"firstRunCompleted":true,"interfaceLanguage":"cs"},
+            "auth":{"stored":true,"username":"fixture-store","player":"fixture-player"},
+            "gameOperation":{"id":"fixture-op","gameId":"fixture-game","kind":"launch","status":"running"},
+            "partyVoice":{"phase":"idle","session":"4","mic":false}
+        });
+        controller.apply_snapshot(&ui, &snapshot);
+        let scope = controller.guide_scope().expect("synthetic owned launch with an available Guide");
+        let mut panel = Panel::default();
+        panel.party.open = true;
+        controller.guide = Some(Guide::new(scope, Worker::fixture_mapped(), panel));
+        let (wire, requests) = Wire::capturing_for_tests();
+        let finish_reads = |ctrl: &mut Controller, active: Option<Value>| {
+            for (method, result) in [(crate::core_social::PARTY_ACTIVE, active),
+                (crate::core_social::PARTY_INVITES, Some(json!([])))] {
+                let frame = requests.try_recv().unwrap();
+                let req: Value = serde_json::from_slice(&frame[4..]).unwrap();
+                assert_eq!(req["method"], method);
+                let id = req["id"].as_str().unwrap();
+                wire.complete_request(id);
+                ctrl.response(&ui, &wire, id, result.is_some(), &result.unwrap_or(Value::Null), None);
+            }
+        };
+        let compare = |ctrl: &mut Controller| {
+            ctrl.paint(&ui);
+            ctrl.update_guide_party();
+            let guide = &ctrl.guide.as_ref().unwrap().panel.party;
+            assert!(guide.open);
+            assert_eq!(guide.dock, ctrl.party_voice().and_then(|v| v.text("phase")) == Some("connected") && !ctrl.party_leave_pending());
+            assert_eq!(ui.get_social_party_status().as_str(), guide.status);
+            let detail = [ui.get_social_party_error(), ui.get_social_party_active_summary(), ui.get_social_party_voice_note()];
+            assert_eq!(detail.iter().map(|line| line.as_str()).filter(|line| !line.is_empty())
+                .collect::<Vec<_>>().join("\n"), guide.detail);
+        };
+        let choice = "a".repeat(64);
+        controller.party_reads.active = Some(0);
+        let expiry = chrono::Utc::now().timestamp_millis() + 60_000;
+        let offer = |letter: &str, name: &str| json!({"selection":letter.repeat(64),"gamertag":name,"expiresAt":expiry});
+        let a = offer("a", "Ada#42");
+        let b = offer("b", "Guest#73");
+        controller.party_reads.invites = Some(Json::from_value(&json!([a,b,offer("c", "")])));
+        compare(&mut controller);
+        let guide = controller.guide.as_ref().unwrap();
+        let mut tokens = Vec::new();
+        for (name, id) in [("Ada#42", "a"), ("Guest#73", "b")] {
+            let button = guide.panel.party.actions.iter().find(|r| r.label == format!("Přijmout pozvánku od {name}")).unwrap();
+            let (session, action) = guide.party_buttons.resolve(button.token).unwrap();
+            assert_eq!(action, format!("accept-invite:{}", id.repeat(64)));
+            let dismiss = button.dismiss.as_ref().unwrap().0;
+            assert_eq!(guide.party_buttons.resolve(dismiss).unwrap(), (session.clone(),format!("dismiss-invite:{}",id.repeat(64))));
+            assert_eq!(controller.party_action_args(&action, &session).unwrap().1[2], id.repeat(64));
+            tokens.push(button.token);
+        }
+        assert_ne!(tokens[0],tokens[1]);
+        assert_eq!(guide.panel.party.actions.iter().filter(|r| r.control == "settings").count(), 1);
+        assert_eq!(guide.panel.party.actions.iter().filter(|r| r.control == "invite-dismiss").count(), 2);
+        assert_eq!(guide.panel.party.actions.iter().filter(|r| r.control == "invite-accept").map(|r|r.inviter.as_str()).collect::<Vec<_>>(), ["Ada#42", "Guest#73"]);
+        assert!(guide.party_buttons.current.iter().all(|(token,(_,key))|
+            matches!(key.as_str(), "start" | "refresh" | "party-settings") || tokens.contains(token)
+            || ["a","b"].iter().any(|id| key == &format!("dismiss-invite:{}", id.repeat(64)))));
+        assert_eq!(ui.get_social_party_invitations().row_count(),3);
+        let fresh = offer("d", "Ada#42");
+        assert_eq!(controller.current_offers(&[a.clone(), b.clone()]).len(), 2);
+        snapshot["partyVoice"]["retiredOffer"] = json!(choice);
+        controller.apply_snapshot(&ui, &snapshot);
+        assert_eq!(controller.current_offers(&[a.clone(), fresh.clone()]), vec![fresh]);
+        assert_eq!(controller.party_reads.invites.as_ref().unwrap().items("").len(), 2);
+        snapshot["partyVoice"]["retiredOffer"] = Value::Null;
+        compare(&mut controller);
+        let buttons = &controller.guide.as_ref().unwrap().party_buttons;
+        assert!(buttons.resolve(tokens[0]).is_none());
+        assert!(buttons.resolve(tokens[1]).is_some());
+        controller.party_reads.active = None;
+        compare(&mut controller);
+        assert!(controller.guide.as_ref().unwrap().party_buttons.resolve(tokens[1]).is_none());
+        assert!(requests.try_recv().is_err());
+        controller.request_party_reads(&ui, &wire);
+        finish_reads(&mut controller, Some(json!({"count":1,"choices":[choice]})));
+        compare(&mut controller);
+        assert_eq!(ui.get_social_party_status(), controller.lang.t("social.party_in_party"));
+        assert!(ui.get_social_party_active_summary().is_empty());
+        assert!(!ui.get_social_party_voice_note().contains("Hlas tu není připojený."));
+        assert!(ui.get_social_party_voice_note().contains("Pokud jsi v této Party i na jiném zařízení"));
+        assert!(controller.guide.as_ref().unwrap().panel.party.actions.iter().any(|row| row.enabled && row.control == "connect" && row.label == "Připojit se tady"));
+        assert!(requests.try_recv().is_err(), "Copy cannot send Connect, Leave or Invite");
+
+        controller.request_party_reads(&ui, &wire);
+        compare(&mut controller);
+        assert!(!ui.get_social_party_voice_note().contains("Hlas tu není připojený."));
+        assert!(!ui.get_social_party_voice_note().contains("Pokud jsi v této Party i na jiném zařízení"));
+        finish_reads(&mut controller, None);
+        compare(&mut controller);
+        assert_eq!(ui.get_social_party_active_summary(), "Aktivní Xbox Party se nepodařilo ověřit.");
+        for (phase, expected) in [("connecting", "Připojuji se k Xbox Party…"),
+            ("connected", "V Party"), ("leaving", "Opouštím Xbox Party…"),
+            ("error", "Xbox Party leave not confirmed")] {
+            snapshot["partyVoice"]["phase"] = phase.into();
+            snapshot["partyVoice"]["retryLeave"] = json!(matches!(phase, "error" | "leaving"));
+            controller.apply_snapshot(&ui, &snapshot);
+            compare(&mut controller);
+            assert_eq!(ui.get_social_party_status(), expected);
+            assert!(ui.get_social_party_active_summary().is_empty());
+            if phase == "connected" {
+                assert_eq!(ui.get_social_party_voice_note(), "");
+                assert!(!ui.get_social_party_voice_note().contains("Mikrofon"));
+            }
+        }
+        snapshot["partyVoice"]["retryLeave"] = json!(false);
+        snapshot["partyVoice"]["phase"] = "connecting".into();
+        controller.apply_snapshot(&ui, &snapshot);
+        compare(&mut controller);
+        assert!(ui.get_social_party_actions().iter().any(|row| {
+            row.key == "leave" && row.label == controller.lang.t("native.leave_party_080aba5354").as_str()
+        }), "Before provenance is known, do not claim that stopping is local-only");
+        snapshot["partyVoice"]["localVoiceOnly"] = json!(true);
+        let mut cancel_token = None;
+        for phase in ["connecting", "connected"] {
+            let (key, control, label) = if phase == "connecting" {
+                ("leave", "leave-local", controller.lang.t("ui.cancel_19766ed"))
+            } else { ("leave-current", "leave", "Opustit Party".to_owned()) };
+            snapshot["partyVoice"]["phase"] = phase.into();
+            controller.apply_snapshot(&ui, &snapshot);
+            compare(&mut controller);
+            assert!(ui.get_social_party_actions().iter().any(|row| {
+                row.key == key && row.control == control && row.label == label.as_str() && row.accessible_label == label.as_str()
+            }));
+            let guide = controller.guide.as_ref().unwrap();
+            let token = guide.panel.party.actions.iter().find(|row| row.label == label.as_str()).unwrap().token;
+            let (session, action) = guide.party_buttons.resolve(token).unwrap();
+            assert_eq!(action, key);
+            let (method, args) = controller.party_action_args(&action, &session).unwrap();
+            assert_eq!(method, crate::core_party::LEAVE);
+            if phase == "connecting" {
+                cancel_token = Some(token);
+                assert_eq!(args.len(), 3);
+                assert!(controller.party_action_args("leave-current", &session).is_none());
+            } else {
+                assert!(guide.party_buttons.resolve(cancel_token.unwrap()).is_none());
+                assert!(controller.party_action_args("leave", &session).is_none());
+                assert_eq!(args[3], "current");
+            }
+            assert!(!ui.get_social_party_actions().iter().any(|row| row.label == "Disconnect voice here"));
+            assert!(!controller.guide.as_ref().unwrap().panel.party.actions.iter().any(|row| row.label == "Disconnect voice here" || row.label == "Ukončit místní hlas"));
+            if phase == "connecting" {
+                assert_eq!(ui.get_social_party_status(), "Připojuji se k Xbox Party…");
+                assert!(ui.get_social_party_active_summary().is_empty());
+            } else {
+                assert_eq!(ui.get_social_party_status(), "Party");
+                assert_eq!(ui.get_social_party_active_summary(), "Členství v Party zatím není potvrzené.");
+            }
+        }
+        snapshot["partyVoice"]["membershipConfirmed"] = true.into();
+        snapshot["partyVoice"]["selfMember"] = json!({"role":null});
+        controller.apply_snapshot(&ui, &snapshot);
+        compare(&mut controller);
+        assert_eq!(ui.get_social_party_status(), controller.lang.t("social.party_in_party"));
+        assert!(ui.get_social_party_active_summary().is_empty());
+        let session = snapshot["partyVoice"]["session"].as_str().unwrap();
+        assert_eq!(controller.party_action_args("leave-current", session).unwrap().1[3], "current");
+        assert!(controller.party_action_args("leave", session).is_none());
+        snapshot["partyVoice"]["output"] = true.into();
+        snapshot["partyVoice"]["peers"] = json!([{"xuid":"43","role":"owner","speaking":true}]);
+        controller.apply_snapshot(&ui, &snapshot);
+        compare(&mut controller);
+        assert!(ui.get_social_party_actions().iter().any(|r| r.key == "mute:43" && r.speaking && !r.member_role.is_empty()));
+        let guide = controller.guide.as_ref().unwrap();
+        let peer_token = guide.panel.party.actions.iter().find(|row| {
+            guide.party_buttons.resolve(row.token).is_some_and(|(_,key)| key == "mute:43")
+        }).unwrap().token;
+        assert_eq!(guide.panel.party.actions.iter().filter(|row| row.is_self).count(),1);
+        assert!(guide.panel.party.actions.iter().any(|row|row.token==peer_token && !row.is_self));
+        snapshot["partyVoice"]["peers"] = json!([]);
+        snapshot["partyVoice"]["selfMember"] = json!({"role":"owner"});
+        controller.apply_snapshot(&ui, &snapshot);
+        compare(&mut controller);
+        assert!(controller.guide.as_ref().unwrap().party_buttons.resolve(peer_token).is_none());
+        assert!(ui.get_social_party_actions().iter().any(|r| r.member_xuid.is_empty() && !r.member_role.is_empty()));
+        assert!(!ui.get_social_party_actions().iter().any(|r| r.key == "mute:43" || r.speaking));
+        assert_eq!(ui.get_social_party_status(), controller.lang.t("social.party_in_party"));
+        snapshot["partyVoice"]["membershipConfirmed"] = false.into();
+        controller.apply_snapshot(&ui, &snapshot);
+        compare(&mut controller);
+        assert_eq!(ui.get_social_party_active_summary(), "Členství v Party zatím není potvrzené.");
+        snapshot["partyVoice"]["phase"] = "leaving".into();
+        controller.apply_snapshot(&ui, &snapshot);
+        compare(&mut controller);
+        assert_eq!(ui.get_social_party_status(), "Odpojuji hlas na tomto zařízení…");
+        snapshot["partyVoice"]["phase"] = "error".into();
+        snapshot["partyVoice"]["localVoiceOnly"] = json!(false);
+        snapshot["partyVoice"]["error"] = "Xbox did not provide a voice answer in time. Voice did not connect on this device.".into();
+        controller.apply_snapshot(&ui, &snapshot);
+        compare(&mut controller);
+        assert_eq!(ui.get_social_party_error(), "Xbox did not provide a voice answer in time. Voice did not connect on this device.");
+        snapshot["partyVoice"]["error"] = "Xbox Party status is unavailable.".into();
+        controller.apply_snapshot(&ui, &snapshot);
+        compare(&mut controller);
+        assert_eq!(ui.get_social_party_error(), "Stav Xbox Party není dostupný.");
+        assert!(requests.try_recv().is_err());
     }
 
     #[test]
@@ -2586,17 +3138,19 @@ mod tests {
         controller.advance_guide(&ui, &wire, true);
         let draft_panel = &controller.guide.as_ref().unwrap().panel.party;
         assert!(draft_panel.detail.contains("No invitation has been sent"));
+        assert!(draft_panel.actions.iter().any(|r|r.control=="start" && r.enabled));
         assert!(!draft_panel
             .actions
             .iter()
             .any(|row| row.label.starts_with("Invite to Party:")));
         queue(
             &controller,
-            Action::Party(party_button(&controller, "Start a Party")),
+            Action::Party(party_button(&controller, "Start a party")),
         );
         controller.advance_guide(&ui, &wire, true);
         let start = next_request();
         assert_eq!(start["method"], crate::core_party::START);
+        assert!(controller.initial_mic.is_none());
         assert!(requests.try_recv().is_err());
         snapshot["partyVoice"] =
             json!({"phase":"connecting","session":"19","mic":false,"peers":[]});
@@ -2606,7 +3160,12 @@ mod tests {
         snapshot["partyVoice"]["phase"] = "connected".into();
         controller.apply_snapshot(&ui, &snapshot);
         controller.advance_guide(&ui, &wire, true);
+        assert!(controller.take_initial_mic().is_none());
+        let review = &controller.guide.as_ref().unwrap().panel.party;
+        assert!(review.detail.contains("No invitation has been sent"));
+        assert!(review.actions.iter().any(|r|r.control=="send-friend" && r.enabled));
         assert!(requests.try_recv().is_err());
+        queue(&controller, Action::Party(confirm(&controller)));
         queue(&controller, Action::Party(confirm(&controller)));
         controller.advance_guide(&ui, &wire, true);
         let invite = next_request();

@@ -348,9 +348,14 @@ impl<S: Read + Write> PartySocket<S> {
 
     pub(crate) fn poll(&mut self) -> io::Result<Option<Notice>> {
         check(&self.stop, None)?;
-        let message = receive(&mut self.ws)?;
+        // A stop during an idle read is not a connection failure. Return to
+        // the live loop's stop check so it can retain the explicit Leave target.
+        // Never reinterpret a failed read or deliver a buffered event on stop.
+        let Some(value) = receive(&mut self.ws)? else {
+            return Ok(None);
+        };
         check(&self.stop, None)?; // buffered network messages may arrive after revocation
-        let (Some(value), Some(party)) = (message, &mut self.bound) else {
+        let Some(party) = &mut self.bound else {
             return Ok(None);
         };
         if party.kicked
@@ -503,6 +508,41 @@ mod tests {
                 .to_string()
                 .into(),
         )
+    }
+
+    #[test]
+    fn party_current_leave_during_idle_poll_is_not_a_socket_failure() {
+        struct StopOnRead(Arc<AtomicBool>, io::ErrorKind);
+        impl Read for StopOnRead {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                self.0.store(true, Ordering::Release);
+                Err(self.1.into())
+            }
+        }
+        impl Write for StopOnRead {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> { panic!("unexpected write") }
+            fn flush(&mut self) -> io::Result<()> { Ok(()) }
+        }
+        use io::ErrorKind::{ConnectionAborted, TimedOut, WouldBlock};
+        for kind in [TimedOut, WouldBlock, ConnectionAborted] {
+            let stop = Arc::new(AtomicBool::new(false));
+            let mut socket = PartySocket {
+                ws: WebSocket::from_raw_socket(StopOnRead(stop.clone(), kind),
+                    tungstenite::protocol::Role::Client, Some(config())),
+                identity: Identity { xuid: "42".into(), connection_id: String::new(), server_nonce: String::new() },
+                stop: stop.clone(),
+                bound: None,
+            };
+            socket.bind_party("confirmed-party", None).unwrap();
+            let result = socket.poll();
+            assert!(stop.load(Ordering::Acquire));
+            if kind == ConnectionAborted {
+                assert_eq!(result.unwrap_err().kind(), ConnectionAborted);
+            } else {
+                assert_eq!(result.unwrap(), None);
+            }
+            assert_eq!(socket.poll().unwrap_err().kind(), ConnectionAborted);
+        }
     }
 
     #[test]

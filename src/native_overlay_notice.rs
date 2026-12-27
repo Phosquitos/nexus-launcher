@@ -36,13 +36,33 @@ pub(crate) enum NoticeKind {
     Achievement { score: Option<u16>, header: String },
 }
 impl NoticeKind {
-    // Only an achievement card travels with Pulse B1 and carries a cue.
+    // Only an achievement card travels with Pulse B1. Message/Invitation
+    // keep their static card and use the shared notification cue.
     fn pulse(&self) -> Option<(Option<u16>, &str)> {
         match self {
             Self::Achievement { score, header } => Some((*score, header)),
             Self::Message | Self::Invitation => None,
         }
     }
+
+    pub(super) fn cue(&self) -> Cue {
+        match self {
+            Self::Achievement { .. } => Cue::Achievement,
+            Self::Message | Self::Invitation => Cue::Notification,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Cue {
+    Achievement,
+    Notification,
+}
+
+#[allow(dead_code)]
+enum CuePlayback {
+    Achievement(super::achievement_audio::Playback),
+    Notification(super::notification_audio::Playback),
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Notice {
@@ -147,7 +167,11 @@ slint::slint! {
                 x: 13px; y: 17px; width: 52px; height: 52px; border-radius: 26px; clip: true;
                 background: #0c620c; border-width: 1px; border-color: #9fd8a2;
                 if root.picture-loaded: Image { x: 0px; y: 0px; width: parent.width; height: parent.height; source: root.picture; image-fit: cover; }
-                if !root.picture-loaded: Text { text: root.initials; color: #ffffff; font-size: 19px; font-weight: 650;
+                if !root.picture-loaded && root.invitation: Image {
+                    x: 9px; y: 9px; width: 34px; height: 34px;
+                    source: @image-url("../assets/icons/circle-user-round.svg"); colorize: #ffffff;
+                }
+                if !root.picture-loaded && !root.invitation: Text { text: root.initials; color: #ffffff; font-size: 19px; font-weight: 650;
                        horizontal-alignment: center; vertical-alignment: center; }
             }
             Text { x: 78px; y: 10px; width: parent.width - 91px; height: 24px;
@@ -241,7 +265,9 @@ pub(super) fn notice_scene(row: &Notice) -> Result<(Rc<MinimalSoftwareWindow>, N
     view.set_invitation(row.kind == NoticeKind::Invitation);
     view.set_picture(row.avatar.as_ref().map(AvatarPixels::image).unwrap_or_default());
     view.set_picture_loaded(row.avatar.is_some());
-    view.set_initials(initials(&row.title).into());
+    if row.kind != NoticeKind::Invitation {
+        view.set_initials(initials(&row.title).into());
+    }
     view.show()?;
     Ok((window, view))
 }
@@ -329,6 +355,7 @@ fn run_wayland(control: &NoticeControl, row: &Notice, process: Option<GuideProce
                 // The viewport abuts the monitor bottom; the gap is internal.
                 margin: (0, 0, 0, 0),
                 achievement: true,
+                cue: row.kind.cue(),
             }
         }
         None => {
@@ -342,6 +369,7 @@ fn run_wayland(control: &NoticeControl, row: &Notice, process: Option<GuideProce
                 anchor: Anchor::Bottom | Anchor::Right,
                 margin: (0, NOTICE_MARGIN as i32, NOTICE_MARGIN as i32, 0),
                 achievement: false,
+                cue: row.kind.cue(),
             }
         }
     };
@@ -366,6 +394,7 @@ struct Launch {
     anchor: zwlr_layer_surface_v1::Anchor,
     margin: (i32, i32, i32, i32),
     achievement: bool,
+    cue: Cue,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -389,6 +418,7 @@ fn present(
         anchor,
         margin,
         achievement,
+        cue,
     } = launch;
     let qh = queue.handle();
     let surface = compositor.create_surface(&qh, ());
@@ -442,7 +472,7 @@ fn present(
     let mut start: Option<Instant> = None;
     let mut visible_frame = None;
     let mut presented = false;
-    let mut _audio = None;
+    let mut _audio: Option<CuePlayback> = None;
     while !control.stopped() && !host.closed {
         registry.dispatch_pending()?;
         if selected
@@ -479,7 +509,12 @@ fn present(
             if control.stopped() {break;}
             presented=true;
             control.shown();
-            if achievement && control.claim_audio() {_audio=super::achievement_audio::play();}
+            if control.claim_audio() {
+                _audio = match cue {
+                    Cue::Achievement => super::achievement_audio::play().map(CuePlayback::Achievement),
+                    Cue::Notification => super::notification_audio::play().map(CuePlayback::Notification),
+                };
+            }
         }
     }
     drop(host.layer.take());
@@ -599,6 +634,64 @@ mod tests {
     }
 
     #[test]
+    fn invitation_avatar_shows_sender() {
+        let mut pixels = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(64, 64);
+        for (i, p) in pixels.make_mut_slice().iter_mut().enumerate() {
+            let (x, y) = (i % 64, i / 64);
+            if (x as f32 - 31.5).hypot(y as f32 - 31.5) > 32. {
+                continue;
+            }
+            *p = match y / 8 * 8 + x / 8 {
+                18 | 21 | 33 | 38 | 42..=45 => slint::Rgba8Pixel::new(32, 24, 60, 255),
+                _ => slint::Rgba8Pixel::new(255, 190, 60, 255),
+            };
+        }
+        check_invitation(Some(
+            AvatarPixels::from_image(&slint::Image::from_rgba8(pixels)).unwrap(),
+        ));
+    }
+
+    #[test]
+    fn invitation_avatar_missing_uses_player_icon_not_title_initials() {
+        check_invitation(None);
+    }
+
+    fn check_invitation(avatar: Option<AvatarPixels>) {
+        let loaded = avatar.is_some();
+        let (window, view) = notice_scene(&Notice {
+            kind: NoticeKind::Invitation,
+            title: "Xbox Party".into(),
+            body: "Nova invited you to a party.".into(),
+            avatar,
+        })
+        .unwrap();
+        window.set_size(PhysicalSize::new(NOTICE_WIDTH, NOTICE_HEIGHT));
+        assert!(view.get_invitation() && view.get_initials().is_empty());
+        assert_eq!(view.get_picture_loaded(), loaded);
+        slint::platform::update_timers_and_animations();
+        let shot = view.window().take_snapshot().unwrap();
+        let image =
+            image::RgbaImage::from_raw(shot.width(), shot.height(), shot.as_bytes().to_vec())
+                .unwrap();
+        let center = image.get_pixel(43, 47);
+        if loaded {
+            assert!(center[0] > 200 && center[2] < 100);
+        } else {
+            assert!((31..55).any(|x| image.get_pixel(x, 43)[2] > 180));
+        }
+        if let Some(dir) = std::env::var_os("NEXUS_TEST_INVITE_CAPTURE") {
+            image
+                .save(std::path::Path::new(&dir).join(if loaded {
+                    "avatar.png"
+                } else {
+                    "fallback.png"
+                }))
+                .unwrap();
+        }
+        view.hide().unwrap();
+    }
+
+    #[test]
     fn game_notice_scene_uses_avatar_and_plain_text() {
         let (window, view) = notice_scene(&Notice {
             kind: NoticeKind::Message,
@@ -700,25 +793,50 @@ mod tests {
     }
 
     #[test]
-    fn message_and_invitation_keep_their_lifetime_and_have_no_cue() {
+    fn message_and_invitation_keep_their_lifetime_and_use_notification_cue() {
         assert_eq!(notice_window(false), Duration::from_secs(5));
         assert_eq!(NoticeKind::Message.pulse(), None);
         assert_eq!(NoticeKind::Invitation.pulse(), None);
+        assert_eq!(NoticeKind::Message.cue(), Cue::Notification);
+        assert_eq!(NoticeKind::Invitation.cue(), Cue::Notification);
         assert_eq!(
             achievement_kind(Some(15), "cs").pulse(),
             Some((Some(15), "ODEMČENÝ ÚSPĚCH"))
         );
+        assert_eq!(achievement_kind(Some(15), "cs").cue(), Cue::Achievement);
     }
 
     #[test]
     fn cue_is_claimed_once_and_only_after_the_card_is_visible() {
+        for kind in [
+            NoticeKind::Message,
+            NoticeKind::Invitation,
+            achievement_kind(Some(15), "cs"),
+        ] {
+            let control = NoticeControl::default();
+            let mut sink = Vec::new();
+            if control.claim_audio() {
+                sink.push(kind.cue());
+            }
+            assert!(sink.is_empty(), "hidden frames never start a cue");
+            assert_eq!(control.audio.load(Ordering::Acquire), false);
+            control.shown();
+            if control.claim_audio() {
+                sink.push(kind.cue());
+            }
+            assert!(!control.claim_audio(), "the cue never restarts");
+            assert_eq!(sink, vec![kind.cue()]);
+            assert!(control.presented());
+        }
+    }
+
+    #[test]
+    fn stopped_notice_never_claims_its_cue() {
         let control = NoticeControl::default();
-        assert!(!control.claim_audio(), "hidden frames never start the cue");
-        assert_eq!(control.audio.load(Ordering::Acquire), false);
         control.shown();
-        assert!(control.claim_audio());
-        assert!(!control.claim_audio(), "the cue never restarts");
-        assert!(control.presented());
+        control.stopped.store(true, Ordering::Release);
+        assert!(!control.claim_audio());
+        assert_eq!(control.audio.load(Ordering::Acquire), false);
     }
 
     fn achievement_kind(score: Option<u16>, language: &str) -> NoticeKind {

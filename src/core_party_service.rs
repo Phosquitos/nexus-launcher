@@ -19,6 +19,65 @@ use std::{
 pub(super) fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
+
+/// Private diagnostic categories. No payload, identifier or OS error can be stored here.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum AllocationFailure {
+    Timeout,
+    RpcUnconfirmed,
+    ReplyTooLarge,
+    ReplyJson,
+    ReplyEnvelope,
+    ReplyDocument,
+    ReplyMetadata,
+    ReplyTransportEmpty,
+    ReplyTransportField,
+    TargetMismatch,
+    SelfUnconfirmed,
+}
+impl AllocationFailure {
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            Self::Timeout => "timeout",
+            Self::RpcUnconfirmed => "rpc-unconfirmed",
+            Self::ReplyTooLarge => "reply-too-large",
+            Self::ReplyJson => "reply-json",
+            Self::ReplyEnvelope => "reply-envelope",
+            Self::ReplyDocument => "reply-document",
+            Self::ReplyMetadata => "reply-metadata",
+            Self::ReplyTransportEmpty => "reply-transport-empty",
+            Self::ReplyTransportField => "reply-transport-field",
+            Self::TargetMismatch => "target-mismatch",
+            Self::SelfUnconfirmed => "self-unconfirmed",
+        }
+    }
+
+    fn error(self, message: &'static str) -> io::Error {
+        let kind = if self == Self::Timeout {
+            io::ErrorKind::TimedOut
+        } else {
+            io::ErrorKind::InvalidData
+        };
+        io::Error::new(kind, RequestFailure(self, message))
+    }
+
+    pub(super) fn from_error(error: &io::Error) -> Option<Self> {
+        error
+            .get_ref()?
+            .downcast_ref::<RequestFailure>()
+            .map(|failure| failure.0)
+    }
+}
+
+#[derive(Debug)]
+struct RequestFailure(AllocationFailure, &'static str);
+impl std::fmt::Display for RequestFailure {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str(self.1)
+    }
+}
+impl std::error::Error for RequestFailure {}
+
 fn bounded(value: &Value, cap: usize) -> Option<&str> {
     value
         .as_str()
@@ -86,6 +145,45 @@ fn existing_selection(ids: Vec<PartyId>, key: &str) -> io::Result<PartyId> {
         .ok_or_else(|| invalid("That Xbox Party is no longer active on this account"))
 }
 
+// Account lists are discovery hints, not proof of current membership. Only
+// a complete matching roster can disprove membership. An unavailable or
+// malformed read must not silently turn into either membership or absence.
+pub(super) fn confirmed_memberships(
+    ids: Vec<PartyId>,
+    own: &str,
+    mut details: impl FnMut(&PartyId) -> io::Result<Value>,
+) -> io::Result<Vec<PartyId>> {
+    if !core_social::xuid(own) {
+        return Err(invalid("Invalid Xbox player"));
+    }
+    let mut confirmed = Vec::new();
+    for id in ids {
+        // Voice transport is not membership evidence. A valid cross-device
+        // roster may have no local WebRTC answer or an empty one.
+        let doc = Document::parse_reply(&details(&id)?, true)?;
+        if doc.id != id {
+            return Err(invalid("Xbox returned a different Party"));
+        }
+        if doc.has_member(own) {
+            confirmed.push(id);
+        }
+    }
+    Ok(confirmed)
+}
+
+fn check_invitation_membership(
+    active: &Value,
+    xuid: &str,
+    details: impl FnMut(&PartyId) -> io::Result<Value>,
+) -> io::Result<()> {
+    if !confirmed_memberships(active_ids(active)?, xuid, details)?.is_empty() {
+        return Err(invalid(
+            "Leave the current Xbox Party before accepting an invitation",
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Member {
     pub(crate) xuid: String,
@@ -97,10 +195,21 @@ pub(crate) struct Document {
     pub(crate) members: Vec<Member>,
     pub(crate) change: Option<u64>,
     pub(crate) answer: Option<String>,
+    /// Explicit-empty transport from Create, Accept or a scoped read.
+    pub(crate) empty_setup_transport: bool,
 }
 impl Document {
     fn parse(value: &Value) -> io::Result<Self> {
-        let error = || invalid("Xbox returned an invalid Party document");
+        Self::parse_reply(value, false)
+    }
+
+    pub(crate) fn parse_pending_setup(value: &Value) -> io::Result<Self> {
+        Self::parse_reply(value, true)
+    }
+
+    fn parse_reply(value: &Value, allow_empty_setup: bool) -> io::Result<Self> {
+        let error =
+            || AllocationFailure::ReplyDocument.error("Xbox returned an invalid Party document");
         let id = PartyId::parse(&value["id"]).ok_or_else(error)?;
         let rows = value["members"]
             .as_array()
@@ -114,40 +223,61 @@ impl Document {
                 .filter(|s| core_social::xuid(s) && ids.insert(*s))
                 .ok_or_else(error)?
                 .into();
-            let role = nullable(&row["role"], |v| bounded(v, 64).map(str::to_owned))?;
+            let role = nullable(&row["role"], AllocationFailure::ReplyMetadata, |v| {
+                bounded(v, 64).map(str::to_owned)
+            })?;
             members.push(Member { xuid, role });
         }
-        let owner = nullable(&value["owner"], |v| {
+        let owner = nullable(&value["owner"], AllocationFailure::ReplyMetadata, |v| {
             v.as_str()
                 .filter(|s| core_social::xuid(s))
                 .map(str::to_owned)
         })?;
-        let change = nullable(&value["changeNumber"], |v| {
-            v.as_u64().filter(|n| *n <= 9_007_199_254_740_991)
-        })?;
-        let answer = nullable(&value["transportResponse"], |v| {
-            v.as_str()
-                .filter(|s| !s.is_empty() && s.len() <= 128 * 1024)
-                .map(str::to_owned)
-        })?;
+        let change = nullable(
+            &value["changeNumber"],
+            AllocationFailure::ReplyMetadata,
+            |v| v.as_u64().filter(|n| *n <= 9_007_199_254_740_991),
+        )?;
+        let transport = &value["transportResponse"];
+        let empty = transport.as_str() == Some("");
+        let empty_setup_transport = allow_empty_setup && empty;
+        let answer = if empty_setup_transport {
+            None
+        } else {
+            let category = if empty {
+                AllocationFailure::ReplyTransportEmpty
+            } else {
+                AllocationFailure::ReplyTransportField
+            };
+            nullable(transport, category, |v| {
+                v.as_str()
+                    .filter(|s| !s.is_empty() && s.len() <= 128 * 1024)
+                    .map(str::to_owned)
+            })?
+        };
         Ok(Self {
             id,
             owner,
             members,
             change,
             answer,
+            empty_setup_transport,
         })
     }
     pub(crate) fn has_member(&self, xuid: &str) -> bool {
         self.members.iter().any(|row| row.xuid == xuid)
     }
 }
-fn nullable<T>(v: &Value, f: impl FnOnce(&Value) -> Option<T>) -> io::Result<Option<T>> {
+fn nullable<T>(
+    v: &Value,
+    category: AllocationFailure,
+    f: impl FnOnce(&Value) -> Option<T>,
+) -> io::Result<Option<T>> {
     if v.is_null() {
         Ok(None)
     } else {
         f(v).map(Some)
-            .ok_or_else(|| invalid("Xbox returned an invalid Party value"))
+            .ok_or_else(|| category.error("Xbox returned an invalid Party value"))
     }
 }
 
@@ -171,17 +301,40 @@ fn create_fields(offer: &str, identity: &Identity) -> io::Result<Value> {
     )
 }
 fn envelope(bytes: &[u8], owner: &str, operation: &str) -> io::Result<Value> {
-    let fail = || invalid("The SDK returned a different Xbox account or Party operation");
-    let mut v: Value = serde_json::from_slice(bytes).map_err(|_| fail())?;
+    let message = "The SDK returned a different Xbox account or Party operation";
+    let mut v: Value =
+        serde_json::from_slice(bytes).map_err(|_| AllocationFailure::ReplyJson.error(message))?;
     if v["schema"] != 1
         || v["kind"] != "party"
         || v["account"] != owner
         || v["operation"] != operation
         || !v["result"].is_object()
     {
-        return Err(fail());
+        return Err(AllocationFailure::ReplyEnvelope.error(message));
     }
     Ok(v["result"].take())
+}
+
+fn join_document(reply: &Value, id: &PartyId) -> io::Result<Document> {
+    let doc = Document::parse(reply)?;
+    if doc.id != *id {
+        return Err(AllocationFailure::TargetMismatch.error("Xbox returned a different Party"));
+    }
+    Ok(doc)
+}
+
+// Older backends return only a Party document. Newer ones may also
+// explicitly report a dead handle before attempting the membership PUT.
+fn accepted_document(reply: &Value) -> io::Result<Option<Document>> {
+    if reply == &json!({"inviteGone":true}) { return Ok(None); }
+    Document::parse_pending_setup(reply).map(Some)
+}
+
+fn live_document(reply: &Value, id: &PartyId) -> io::Result<Option<Document>> {
+    if reply == &json!({"partyGone":true,"id":id.as_str()}) { return Ok(None); }
+    let doc = Document::parse_pending_setup(reply)?;
+    if doc.id != *id { return Err(invalid("Xbox returned a different Party")); }
+    Ok(Some(doc))
 }
 fn accept_selection(
     bytes: &[u8],
@@ -223,10 +376,7 @@ fn check(deadline: Instant, stop: &impl Fn() -> bool) -> io::Result<()> {
         return Err(cancelled());
     }
     if Instant::now() >= deadline {
-        return Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "Xbox Party request timed out",
-        ));
+        return Err(AllocationFailure::Timeout.error("Xbox Party request timed out"));
     }
     Ok(())
 }
@@ -238,7 +388,9 @@ fn exchange(
     stop: impl Fn() -> bool,
 ) -> io::Result<Vec<u8>> {
     check(deadline, &stop)?;
-    let failure = || invalid("The pinned SDK did not confirm the Party request");
+    let failure = || {
+        AllocationFailure::RpcUnconfirmed.error("The pinned SDK did not confirm the Party request")
+    };
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -249,7 +401,7 @@ fn exchange(
         let mut stdin = child.stdin.take().ok_or_else(failure)?;
         let mut stdout = child.stdout.take().ok_or_else(failure)?;
         for fd in [stdin.as_raw_fd(), stdout.as_raw_fd()] {
-            fcntl(fd, FcntlArg::F_SETFL(OFlag::O_NONBLOCK))?;
+            fcntl(fd, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).map_err(|_| failure())?;
         }
         let mut written = 0;
         // The fixed CLI reads its bounded request until EOF before producing any output.
@@ -275,7 +427,10 @@ fn exchange(
                         out.extend_from_slice(&buffer[..n]);
                         continue;
                     }
-                    Ok(_) => return Err(failure()),
+                    Ok(_) => {
+                        return Err(AllocationFailure::ReplyTooLarge
+                            .error("The SDK Party reply was too large"))
+                    }
                     Err(e)
                         if matches!(
                             e.kind(),
@@ -287,7 +442,7 @@ fn exchange(
                     Err(_) => return Err(failure()),
                 }
             }
-            if let Some(status) = child.try_wait()? {
+            if let Some(status) = child.try_wait().map_err(|_| failure())? {
                 if !status.success() {
                     return Err(failure());
                 }
@@ -355,7 +510,7 @@ impl Service {
         identity: &Identity,
         revoked: impl Fn() -> bool,
     ) -> io::Result<Document> {
-        Document::parse(&self.request(
+        Document::parse_pending_setup(&self.request(
             "create",
             create_fields(offer, identity)?,
             SDK_LIMIT,
@@ -372,11 +527,13 @@ impl Service {
             return Err(invalid("Choose a current Xbox Party invitation"));
         }
         let active = self.request("active", json!({}), Duration::from_secs(8), &stop)?;
-        if !active_ids(&active)?.is_empty() {
-            return Err(invalid(
-                "Leave the current Xbox Party before accepting an invitation",
-            ));
-        }
+        // The notification socket already bound this XUID to the account.
+        let deadline = Instant::now() + Duration::from_secs(8);
+        check_invitation_membership(&active, xuid, |id| {
+            check(deadline, &stop)?;
+            self.request("get", json!({"partyId":id.as_str()}),
+                deadline.saturating_duration_since(Instant::now()), &stop)
+        })?;
         let mut child = core_account::portable_command(&self.profile, &self.cli);
         child.args(["native-social", "invites"]);
         let bytes = exchange(
@@ -399,13 +556,20 @@ impl Service {
         offer: &str,
         identity: &Identity,
         revoked: impl Fn() -> bool,
-    ) -> io::Result<Document> {
+    ) -> io::Result<Option<Document>> {
         if invite.expires <= chrono::Utc::now().timestamp_millis() {
-            return Err(invalid("The Xbox Party invitation expired"));
+            return Ok(None);
         }
         let mut fields = create_fields(offer, identity)?;
         fields["inviteId"] = invite.handle.as_str().into();
-        Document::parse(&self.request("accept-invite", fields, SDK_LIMIT, revoked)?)
+        fields["inviteExpiresAt"] = invite.expires.into();
+        fields["expectedPlayer"] = identity.xuid.as_str().into();
+        accepted_document(&self.request(
+            "accept-invite",
+            fields,
+            SDK_LIMIT,
+            revoked,
+        )?)
     }
     pub(crate) fn invite(
         &self,
@@ -419,7 +583,7 @@ impl Service {
         let mut child = core_account::portable_command(&self.profile, &self.cli);
         child.args(["native-social", "people"]);
         let input =
-            json!({"operation":"relationship","account":self.owner,"target":peer}).to_string();
+            json!({"operation":"relationship","account":self.owner,"xuid":peer}).to_string();
         let bytes = exchange(
             &mut child,
             input.as_bytes(),
@@ -442,12 +606,40 @@ impl Service {
         }
         Ok(())
     }
+    pub(crate) fn memberships(&self, ids: Vec<PartyId>, stop: impl Fn() -> bool) -> io::Result<Vec<PartyId>> {
+        if ids.is_empty() {
+            return Ok(ids);
+        }
+        self.memberships_with_player(ids, stop).map(|(ids, _)| ids)
+    }
+    fn memberships_with_player(&self, ids: Vec<PartyId>, stop: impl Fn() -> bool) -> io::Result<(Vec<PartyId>, String)> {
+        // One deadline for the entire lookup, not one timeout per candidate.
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut child = core_account::portable_command(&self.profile, &self.cli);
+        child.args(["native-social", "profile", "me"]);
+        let bytes = exchange(&mut child, b"", deadline, &stop)?;
+        let own = core_social::party_self_xuid(&bytes, &self.owner)?;
+        let verified = confirmed_memberships(ids, &own, |id| {
+            check(deadline, &stop)?;
+            self.request("get", json!({"partyId":id.as_str()}),
+                deadline.saturating_duration_since(Instant::now()), &stop)
+        })?;
+        Ok((verified, own))
+    }
+
     pub(crate) fn existing(&self, key: &str, stop: impl Fn() -> bool) -> io::Result<PartyId> {
+        self.existing_with_player(key, stop).map(|(id, _)| id)
+    }
+    pub(crate) fn existing_with_player(&self, key: &str, stop: impl Fn() -> bool) -> io::Result<(PartyId, String)> {
         if !valid_selection(key) {
             return Err(invalid("Choose a current Xbox Party"));
         }
-        let result = self.request("active", json!({}), Duration::from_secs(8), stop)?;
-        existing_selection(active_ids(&result)?, key)
+        let result = self.request("active", json!({}), Duration::from_secs(8), &stop)?;
+        let candidate = existing_selection(active_ids(&result)?, key)?;
+        // Both explicit Connect and Leave must recheck the selected Party,
+        // even if the earlier overview contained a valid membership.
+        let (verified, own) = self.memberships_with_player(vec![candidate], stop)?;
+        Ok((existing_selection(verified, key)?, own))
     }
     pub(crate) fn join(
         &self,
@@ -458,11 +650,7 @@ impl Service {
     ) -> io::Result<Document> {
         let mut fields = create_fields(offer, identity)?;
         fields["partyId"] = id.as_str().into();
-        let doc = Document::parse(&self.request("join", fields, SDK_LIMIT, revoked)?)?;
-        if doc.id != *id {
-            return Err(invalid("Xbox returned a different Party"));
-        }
-        Ok(doc)
+        join_document(&self.request("join", fields, SDK_LIMIT, revoked)?, id)
     }
     pub(crate) fn get(
         &self,
@@ -470,8 +658,32 @@ impl Service {
         limit: Duration,
         stop: impl Fn() -> bool,
     ) -> io::Result<Document> {
-        let doc =
-            Document::parse(&self.request("get", json!({"partyId":id.as_str()}), limit, stop)?)?;
+        self.get_document(id, limit, stop, Document::parse)
+    }
+
+    pub(crate) fn live_roster(&self, id: &PartyId, own: &str, stop: impl Fn() -> bool) -> io::Result<Option<Document>> {
+        let fields = json!({"partyId":id.as_str(),"liveRoster":true,"expectedPlayer":own});
+        live_document(&self.request("get", fields, Duration::from_secs(8), stop)?, id)
+    }
+
+    /// Read only the Party identified by the original verified Create or Accept reply.
+    pub(crate) fn get_pending_setup(
+        &self,
+        id: &PartyId,
+        limit: Duration,
+        stop: impl Fn() -> bool,
+    ) -> io::Result<Document> {
+        self.get_document(id, limit, stop, Document::parse_pending_setup)
+    }
+
+    fn get_document(
+        &self,
+        id: &PartyId,
+        limit: Duration,
+        stop: impl Fn() -> bool,
+        parse: fn(&Value) -> io::Result<Document>,
+    ) -> io::Result<Document> {
+        let doc = parse(&self.request("get", json!({"partyId":id.as_str()}), limit, stop)?)?;
         if doc.id != *id {
             return Err(invalid("Xbox returned a different Party"));
         }
@@ -505,6 +717,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn party_live_roster_requires_matching_gone_or_complete_document() {
+        let id = PartyId::parse(&json!("here")).unwrap();
+        assert!(live_document(&json!({"id":"here","partyGone":true}), &id).unwrap().is_none());
+        for bad in [json!({"id":"there","partyGone":true}),json!({"id":"here"}),
+                    json!({"id":"there","members":[]}), json!({"id":"here","members":[{}]})] {
+            assert!(live_document(&bad,&id).is_err());
+        }
+        assert!(live_document(&json!({"id":"here","members":[],"transportResponse":""}),&id).unwrap().unwrap().members.is_empty());
+    }
+
+    #[test]
+    fn party_invitation_only_explicit_gone_is_terminal_without_membership() {
+        assert!(accepted_document(&json!({"inviteGone":true})).unwrap().is_none());
+        for bad in [json!({}), json!({"inviteGone":false}), json!({"inviteGone":true,"error":"timeout"})] {
+            assert!(accepted_document(&bad).is_err());
+        }
+        let accepted = json!({"id":"here","members":[{"xuid":"42"}],"transportResponse":""});
+        assert!(accepted_document(&accepted).unwrap().unwrap().has_member("42"));
+    }
+
+    #[test]
+    fn party_invitation_allows_only_disproved_stale_membership_before_valid_selection() {
+        let inbox = json!({"schema":1,"kind":"invites","account":"player","recipient":"42","items":[
+            {"id":"notice","kind":"party","gamertag":"Friend","sender":"43","handle":"server-handle","handleType":"mpsd","expiration":"2030-01-01T00:00:00Z"}
+        ]});
+        let key = core_social::party_invites(&inbox, 0, Some("42")).unwrap()[0].selection.clone();
+        let resolve = |doc: Option<Value>| {
+            check_invitation_membership(&json!({"ids":["ended"]}), "42", |id| {
+                assert_eq!(id.as_str(), "ended");
+                doc.clone().ok_or_else(|| invalid("fixture read failed"))
+            })?;
+            accept_selection(inbox.to_string().as_bytes(), "player", "42", &key, 0)
+        };
+        let stale = json!({"id":"ended","members":[{"xuid":"43"}]});
+        assert_eq!(resolve(Some(stale)).unwrap().handle.as_str(), "server-handle");
+        assert!(resolve(Some(json!({"id":"ended","members":[{"xuid":"42"}]}))).is_err());
+        assert!(resolve(Some(json!({"id":"different","members":[{"xuid":"43"}]}))).is_err());
+        assert!(resolve(Some(json!({"id":"ended"}))).is_err());
+        assert!(resolve(None).is_err());
+        assert!(check_invitation_membership(&json!({"ids":[]}), "42", |_| panic!("empty index")).is_ok());
+    }
+
+    #[test]
     fn party_invitation_revalidates_account_recipient_expiry_and_the_same_private_handle() {
         let mut inbox = json!({"schema":1,"kind":"invites","account":"player","recipient":"42","items":[
             {"id":"notice","kind":"party","gamertag":"Friend","sender":"43","handle":"server-handle","handleType":"mpsd","expiration":"2030-01-01T00:00:00Z"}
@@ -529,6 +784,52 @@ mod tests {
     }
 
     #[test]
+    fn party_invite_dispatch_checks_relationship_then_sends_exact_party_and_peer() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("portable-sdk/sdk/home");
+        fs::create_dir_all(&home).unwrap();
+        let fixture = tmp.path().join("offline-cli");
+        fs::write(&fixture, r#"#!/bin/sh
+set -eu
+test "$5" = native-social
+IFS= read -r request || :
+printf '%s\n' "$request" >> "$HOME/requests"
+case "$6" in
+  people) case "$request" in
+            *'"target":'*) exit 1 ;;
+            *'"xuid":"43"'*|*'"xuid":"44"'*) ;;
+            *) exit 1 ;;
+          esac
+          printf '%s' '{"schema":1,"kind":"people","operation":"relationship","account":"fixture","result":{"xuid":"43","isFriend":true,"blocked":false}}' ;;
+  party) test -f "$HOME/allow" && success=true || success=false
+         printf '{"schema":1,"kind":"party","operation":"invite","account":"fixture","result":{"success":%s}}' "$success" ;;
+  *) exit 1 ;;
+esac
+"#).unwrap();
+        fs::set_permissions(&fixture, fs::Permissions::from_mode(0o700)).unwrap();
+        let cli = File::open(fixture).unwrap();
+        // The script interpreter must reopen this test-only descriptor after exec.
+        fcntl(cli.as_raw_fd(), FcntlArg::F_SETFD(nix::fcntl::FdFlag::empty())).unwrap();
+        let service = Service { profile: tmp.path().into(), owner: "fixture".into(), cli };
+        let id = PartyId("fixture-party".into());
+        let log = home.join("requests");
+        assert!(service.invite(&id,"me",||false).is_err());
+        assert!(service.invite(&id,"43",||true).is_err());
+        assert!(!log.exists());
+        assert!(service.invite(&id,"44",||false).is_err());
+        assert_eq!(fs::read_to_string(&log).unwrap().lines().count(),1);
+        assert!(service.invite(&id,"43",||false).is_err());
+        fs::write(home.join("allow"),b"").unwrap();
+        service.invite(&id,"43",||false).unwrap();
+        let calls: Vec<Value> = fs::read_to_string(log).unwrap().lines().map(|line|serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(calls[0],json!({"account":"fixture","operation":"relationship","xuid":"44"}));
+        let relationship = json!({"account":"fixture","operation":"relationship","xuid":"43"});
+        let invite = json!({"account":"fixture","operation":"invite","partyId":"fixture-party","xuid":"43"});
+        assert_eq!(&calls[1..], &[relationship.clone(),invite.clone(),relationship,invite]);
+    }
+
+    #[test]
     fn party_invite_requires_confirmed_friendship_and_same_account_on_the_sdk_reply() {
         let mut reply = json!({"schema":1,"kind":"people","account":"player","operation":"relationship","result":{"xuid":"43","isFriend":true,"blocked":false}});
         let check =
@@ -541,6 +842,24 @@ mod tests {
         reply["result"]["blocked"] = false.into();
         reply["result"]["isFriend"] = false.into();
         assert!(!check(&reply, "player", "43"));
+    }
+
+    #[test]
+    fn party_existing_action_rechecks_self_on_exact_selected_roster() {
+        let current = || active_ids(&json!({"ids":["same-party"]})).unwrap();
+        let key = current()[0].selection();
+        let resolve = |doc: Value| {
+            let candidate = existing_selection(current(), &key)?;
+            let verified = confirmed_memberships(vec![candidate], "42", |_| Ok(doc.clone()))?;
+            existing_selection(verified, &key)
+        };
+        assert!(resolve(json!({"id":"same-party","members":[{"xuid":"42"}],"transportResponse":""})).is_ok());
+        for doc in [json!({"id":"same-party","members":[{"xuid":"43"}]}),
+            json!({"id":"other-party","members":[{"xuid":"42"}]}),
+            json!({"id":"same-party","members":[]}), json!({"id":"same-party"}),
+            json!({"id":"same-party","members":[{"xuid":"42"},{"xuid":"42"}]})] {
+            assert!(resolve(doc).is_err());
+        }
     }
 
     #[test]
@@ -619,8 +938,174 @@ mod tests {
                 .kind(),
             io::ErrorKind::Interrupted
         );
+        let timeout = exchange(&mut command(), b"", Instant::now(), || false).unwrap_err();
+        assert_eq!(
+            AllocationFailure::from_error(&timeout),
+            Some(AllocationFailure::Timeout)
+        );
+        let interrupted = exchange(&mut command(), b"", Instant::now(), || true).unwrap_err();
+        assert_eq!(AllocationFailure::from_error(&interrupted), None);
         let mut uncertain = Command::new("/bin/sh");
-        uncertain.env_clear().args(["-c", "/bin/cat; exit 1"]);
-        assert!(exchange(&mut uncertain, input.as_bytes(), deadline(), || false).is_err());
+        uncertain
+            .env_clear()
+            .args(["-c", "/bin/cat; echo PRIVATE-STDERR >&2; exit 1"]);
+        let error = exchange(&mut uncertain, input.as_bytes(), deadline(), || false).unwrap_err();
+        assert_eq!(
+            AllocationFailure::from_error(&error),
+            Some(AllocationFailure::RpcUnconfirmed)
+        );
+        assert_eq!(
+            error.to_string(),
+            "The pinned SDK did not confirm the Party request"
+        );
+    }
+
+    #[test]
+    fn party_join_classifies_invalid_envelope_document_and_wrong_target_without_payload() {
+        let target = PartyId::parse(&json!("selected-party")).unwrap();
+        let reply = |bytes: &[u8]| {
+            envelope(bytes, "fixture-owner", "join")
+                .and_then(|value| join_document(&value, &target))
+        };
+        let code =
+            |result: io::Result<Document>| AllocationFailure::from_error(&result.err().unwrap());
+        assert_eq!(
+            code(reply(b"not JSON PRIVATE-SDP")),
+            Some(AllocationFailure::ReplyJson)
+        );
+        let mut wire = json!({"schema":1,"kind":"party","account":"fixture-owner","operation":"join",
+            "result":{"id":"other-party","members":[]}});
+        let parse = |value: &Value| reply(value.to_string().as_bytes());
+        assert_eq!(code(parse(&wire)), Some(AllocationFailure::TargetMismatch));
+        wire["result"]["id"] = "selected-party".into();
+        wire["account"] = "different-fixture".into();
+        assert_eq!(code(parse(&wire)), Some(AllocationFailure::ReplyEnvelope));
+        wire["account"] = "fixture-owner".into();
+        wire["result"]["members"] = json!([{"xuid":"42"},{"xuid":"42"}]);
+        assert_eq!(code(parse(&wire)), Some(AllocationFailure::ReplyDocument));
+        wire["result"]["members"] = json!([{"xuid":"42","role":42}]);
+        assert_eq!(code(parse(&wire)), Some(AllocationFailure::ReplyMetadata));
+        wire["result"]["members"][0]["role"] = Value::Null;
+        assert!(parse(&wire).unwrap().has_member("42"));
+    }
+
+    #[test]
+    fn party_allocation_sdk_v024_accept_and_join_contract_preserves_null_as_pending() {
+        use AllocationFailure::{ReplyMetadata, ReplyTransportEmpty, ReplyTransportField};
+        let target = PartyId::parse(&json!("selected-party")).unwrap();
+        // Shape of the public v0.2.24 projector, with wholly synthetic values.
+        for operation in ["accept-invite", "join"] {
+            let mut wire = json!({"schema":1,"kind":"party","account":"fixture-owner","operation":operation,
+                "result":{"id":"selected-party","owner":"43","members":[{"xuid":"42","role":null},
+                    {"xuid":"43","role":"owner"}],"changeNumber":17,"transportResponse":null,"joinability":"inviteOnly"}});
+            let parse = |value: &Value| {
+                let result = envelope(value.to_string().as_bytes(), "fixture-owner", operation)?;
+                if operation == "join" {
+                    join_document(&result, &target)
+                } else {
+                    Document::parse_pending_setup(&result)
+                }
+            };
+            let category =
+                |value: &Value| AllocationFailure::from_error(&parse(value).err().unwrap());
+            let doc = parse(&wire).unwrap();
+            assert!(doc.id == target && doc.has_member("42"));
+            assert_eq!(doc.owner.as_deref(), Some("43"));
+            assert_eq!(doc.change, Some(17));
+            assert!(
+                doc.answer.is_none(),
+                "Null enters the existing exact-Party read path"
+            );
+
+            wire["result"]["transportResponse"] = "".into();
+            if operation == "join" {
+                assert_eq!(category(&wire), Some(ReplyTransportEmpty));
+            } else {
+                let pending = parse(&wire).unwrap();
+                assert!(pending.empty_setup_transport && pending.answer.is_none());
+            }
+            wire["result"]["transportResponse"] = json!({"not":"a string"});
+            assert_eq!(category(&wire), Some(ReplyTransportField));
+            wire["result"]["transportResponse"] = "X".repeat(128 * 1024 + 1).into();
+            assert_eq!(category(&wire), Some(ReplyTransportField));
+            wire["result"]["transportResponse"] = "synthetic nonempty answer".into();
+            assert_eq!(
+                parse(&wire).unwrap().answer.as_deref(),
+                Some("synthetic nonempty answer")
+            );
+            wire["result"]["members"][0]["role"] = "".into();
+            assert_eq!(category(&wire), Some(ReplyMetadata));
+            wire["result"]["members"][0]["role"] = Value::Null;
+            wire["result"]["changeNumber"] = 9_007_199_254_740_992_u64.into();
+            assert_eq!(category(&wire), Some(ReplyMetadata));
+        }
+    }
+
+    #[test]
+    fn party_exchange_distinguishes_oversized_reply_before_json_decoding() {
+        let mut child = Command::new("/usr/bin/head");
+        child
+            .env_clear()
+            .arg("-c")
+            .arg((MAX_REPLY + 1).to_string())
+            .arg("/dev/zero");
+        let error = exchange(
+            &mut child,
+            b"",
+            Instant::now() + Duration::from_secs(5),
+            || false,
+        )
+        .unwrap_err();
+        assert_eq!(
+            AllocationFailure::from_error(&error),
+            Some(AllocationFailure::ReplyTooLarge)
+        );
+    }
+
+    #[test]
+    fn party_create_exact_empty_transport_is_pending_only_on_bound_reply() {
+        let mut wire=json!({"schema":1,"kind":"party","operation":"create","account":"player",
+            "result":{"id":"party","owner":"42","members":[{"xuid":"42"}],"transportResponse":""}});
+        let parse=|wire:&Value| Document::parse_pending_setup(&envelope(
+            wire.to_string().as_bytes(),"player","create")?);
+        let strict=Document::parse(&wire["result"]).err().unwrap();
+        assert_eq!(AllocationFailure::from_error(&strict),Some(AllocationFailure::ReplyTransportEmpty));
+        assert!(parse(&wire).unwrap().empty_setup_transport);
+        for (field,wrong) in [("account","other"),("operation","join"),("kind","invites")] {
+            let mut mismatch=wire.clone(); mismatch[field]=wrong.into(); assert!(parse(&mismatch).is_err());
+        }
+        wire["result"]["transportResponse"]=Value::Null;
+        assert!(!parse(&wire).unwrap().empty_setup_transport);
+        wire["result"].as_object_mut().unwrap().remove("transportResponse");
+        assert!(!parse(&wire).unwrap().empty_setup_transport);
+        wire["result"]["transportResponse"]=json!({});
+        assert!(parse(&wire).is_err());
+    }
+
+    #[test]
+    fn party_accept_pending_exact_empty_is_distinct_from_null_and_other_invalid_fields() {
+        let fresh = |field: Value| {
+            json!({"id":"selected-party","owner":"43","members":[{"xuid":"42"},{"xuid":"43"}],
+            "changeNumber":17,"transportResponse":field})
+        };
+        let explicit = fresh(json!(""));
+        let doc = Document::parse_pending_setup(&explicit).unwrap();
+        assert!(doc.empty_setup_transport && doc.answer.is_none());
+        assert!(Document::parse(&explicit).is_err());
+        let id = PartyId::parse(&json!("selected-party")).unwrap();
+        assert!(join_document(&explicit, &id).is_err());
+        let null = Document::parse_pending_setup(&fresh(Value::Null)).unwrap();
+        assert!(!null.empty_setup_transport && null.answer.is_none());
+        // Nonempty malformed text follows the original answer validation, not
+        // the exact-empty path. The parser must not silently normalize it.
+        let whitespace = Document::parse_pending_setup(&fresh(json!(" \n\t"))).unwrap();
+        assert!(!whitespace.empty_setup_transport);
+        assert_eq!(whitespace.answer.as_deref(), Some(" \n\t"));
+        for field in [json!({"not":"a string"}), json!("X".repeat(128 * 1024 + 1))] {
+            assert!(Document::parse_pending_setup(&fresh(field)).is_err());
+        }
+        let mut malformed = explicit;
+        malformed["members"] = json!([{"xuid":"42"},{"xuid":"42"}]);
+        assert!(Document::parse_pending_setup(&malformed).is_err());
     }
 }

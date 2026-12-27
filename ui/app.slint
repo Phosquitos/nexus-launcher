@@ -24,7 +24,7 @@ import { InstallContentDialog } from "features/install-content.slint";
 import { InstallContentRow, ComponentUpdateRow } from "models.slint";
 import { ContentItem } from "models.slint";
 import { SocialPanel, ChatView } from "features/social.slint";
-import { SocialPerson, SocialConversation, SocialMessage, RuntimeInviteRow, RuntimePickerRow, SocialTab, PartyAction, CatalogRow, LibraryRow, ProfileGame, ProfileCount } from "models.slint";
+import { SocialPerson, SocialConversation, SocialMessage, RuntimeInviteRow, RuntimePickerRow, SocialTab, PartyAction, PartyPickRow, CatalogRow, LibraryRow, ProfileGame, ProfileCount } from "models.slint";
 import { MenuItem as MenuItemRow, MenuEntry, CatalogCard } from "models.slint";
 import { NavRow, RecentRow, Notice, GameCard } from "models.slint";
 
@@ -659,6 +659,18 @@ export component App inherits Window {
     in property <string> social-refresh;
     in property <string> social-new-chat;
     in property <string> social-search-placeholder;
+    in property <string> social-row-actions-label;
+    in property <bool> social-stream-visible;
+    in property <string> social-add-friend-label;
+    in property <string> social-requests-label;
+    in property <bool> social-requests-view;
+    in property <bool> social-request-actions;
+    in property <bool> social-request-busy;
+    in property <string> social-request-title;
+    in property <string> social-request-intro;
+    in property <string> social-request-accept;
+    in property <string> social-request-decline;
+    in property <string> social-request-status;
     in property <string> social-search-label;
     in property <string> social-people-count;
     in property <string> social-empty;
@@ -708,16 +720,40 @@ export component App inherits Window {
     in property <string> social-chat-start-game-hint;
     in property <string> social-party-status;
     in property <string> social-party-invitations-title;
-    in property <[string]> social-party-invitations;
+    in property <[PartyAction]> social-party-invitations;
     in property <string> social-party-active-summary;
     in property <string> social-party-invite-summary;
     in property <string> social-party-voice-note;
     in property <string> social-party-refresh-label;
     in property <bool> social-party-refresh-ready;
     in property <[PartyAction]> social-party-actions;
+    in property <[PartyAction]> social-party-control-actions;
+    in property <[PartyAction]> social-party-plain-actions;
+    in property <[PartyAction]> social-party-roster-actions;
     in property <string> social-party-members-title;
     in property <string> social-party-session;
     in property <string> social-party-error;
+    in property <bool> social-party-strip-visible: false;
+    in property <bool> social-party-strip-connected: false;
+    in property <string> social-party-strip-title;
+    in property <string> social-party-strip-detail;
+    in property <string> social-party-strip-status;
+    in property <[PartyAction]> social-party-strip-actions;
+    in property <length> social-party-strip-offset: 0px;
+    in property <bool> social-party-controls-visible: false;
+    in property <bool> social-party-pick-open: false;
+    in property <string> social-party-pick-title;
+    in property <string> social-party-pick-subtitle;
+    in property <string> social-party-pick-search-placeholder;
+    in property <string> social-party-pick-search-value;
+    in property <string> social-party-pick-friends-title;
+    in property <string> social-party-pick-selected;
+    in property <string> social-party-pick-status;
+    in property <string> social-party-pick-skip-hint;
+    in property <string> social-party-pick-skip;
+    in property <string> social-party-pick-invite;
+    in property <bool> social-party-pick-can-invite: false;
+    in property <[PartyPickRow]> social-party-pick-friends;
     in property <bool> social-party-recipient-open;
     in property <bool> social-party-recipient-can-choose;
     in property <bool> social-party-recipient-can-send;
@@ -1708,6 +1744,21 @@ export component App inherits Window {
                         sign-in-notice: root.social-sign-in-notice;
                         people-title: root.social-people-title;
                         people-list-enabled: root.people-list-enabled;
+                        stream-visible: root.social-stream-visible;
+                        row-actions-label: root.social-row-actions-label;
+                        add-friend-label: root.social-add-friend-label;
+                        requests-label: root.social-requests-label;
+                        requests-view: root.social-requests-view;
+                        request-actions: root.social-request-actions;
+                        request-busy: root.social-request-busy;
+                        request-title: root.social-request-title;
+                        request-intro: root.social-request-intro;
+                        request-accept: root.social-request-accept;
+                        request-decline: root.social-request-decline;
+                        request-status: root.social-request-status;
+                        decide-request(peer,key) => { root.intent("social-request-decide", peer, key); }
+                        refresh-requests => { root.intent("social-request-refresh", "", ""); }
+                        show-friend-requests => { root.intent("social-friend-requests", "", ""); }
                         people-list-label: root.people-list-label;
                          people-list-choice: root.people-list-choice;
                          people-list-options: root.people-list-options;
@@ -1780,8 +1831,37 @@ export component App inherits Window {
                         party-refresh-label: root.social-party-refresh-label;
                         party-refresh-ready: root.social-party-refresh-ready;
                         party-actions: root.social-party-actions;
+                        party-control-actions: root.social-party-control-actions;
+                        party-plain-actions: root.social-party-plain-actions;
+                        party-roster-actions: root.social-party-roster-actions;
                         party-members-title: root.social-party-members-title;
                         party-error: root.social-party-error;
+                        party-strip-visible: root.social-party-strip-visible;
+                        party-strip-connected: root.social-party-strip-connected;
+                        party-strip-title: root.social-party-strip-title;
+                        party-strip-detail: root.social-party-strip-detail;
+                        party-strip-status: root.social-party-strip-status;
+                        party-strip-actions: root.social-party-strip-actions;
+                        party-strip-offset: root.social-party-strip-offset;
+                        party-controls-visible: root.social-party-controls-visible;
+                        party-strip-action(key) => { root.intent("party-strip-action", key, root.social-party-session); }
+                        party-pick-open: root.social-party-pick-open;
+                        party-pick-title: root.social-party-pick-title;
+                        party-pick-subtitle: root.social-party-pick-subtitle;
+                        party-pick-search-placeholder: root.social-party-pick-search-placeholder;
+                        party-pick-search-value: root.social-party-pick-search-value;
+                        party-pick-friends-title: root.social-party-pick-friends-title;
+                        party-pick-selected: root.social-party-pick-selected;
+                        party-pick-status: root.social-party-pick-status;
+                        party-pick-skip-hint: root.social-party-pick-skip-hint;
+                        party-pick-skip: root.social-party-pick-skip;
+                        party-pick-invite: root.social-party-pick-invite;
+                        party-pick-can-invite: root.social-party-pick-can-invite;
+                        party-pick-friends: root.social-party-pick-friends;
+                        party-pick-toggle(xuid) => { root.intent("party-start-toggle", xuid, ""); }
+                        party-pick-query(value) => { root.intent("party-start-query", "", value); }
+                        party-pick-skip-clicked => { root.intent("party-start-skip", "", ""); }
+                        party-pick-invite-clicked => { root.intent("party-start-invite", "", ""); }
                         party-recipient-open: root.social-party-recipient-open;
                         party-recipient-can-choose: root.social-party-recipient-can-choose;
                         party-recipient-can-send: root.social-party-recipient-can-send;
@@ -1820,7 +1900,8 @@ export component App inherits Window {
                         search-submitted => { root.intent("social-search-submit", "", ""); }
                         person-opened(xuid) => { root.intent(root.social-choosing-chat ? "social-open-chat" : "social-person-menu", xuid, ""); }
                         person-menu(xuid) => { root.intent("social-person-actions", xuid, ""); }
-                        conversation-opened(id) => { root.intent("social-open-chat", id, ""); }
+                        prepare-row-party(xuid) => { root.intent("social-row-prepare-party", xuid, ""); }
+                        conversation-opened(id, peer) => { root.intent("social-open-inbox", id, peer); }
                         chat-refresh => { root.intent("social-chat-refresh", "", ""); }
                         chat-compose(value) => { root.intent("social-compose", "", value); }
                         chat-send => { root.intent("social-send", "", ""); }

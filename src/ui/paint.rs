@@ -711,7 +711,10 @@ fn paint_content(ctrl: &mut Controller, ui: &App) {
 /// Xbox social surface (XboxSocial.tsx): tabs, people, inbox, conversation and
 /// the party panel from real replies only.
 fn paint_social(ctrl: &mut Controller, ui: &App) {
-    if !ctrl.social_open{return;}
+    let row_initial = |name:&str| name.trim_start().chars().next()
+        .and_then(|ch|ch.to_uppercase().next()).map(|ch|ch.to_string()).unwrap_or_default();
+    if !ctrl.social_open { ctrl.sync_party_start(); return; }
+    ctrl.sync_party_start();
     let t = ctrl.lang().clone();
     let snapshot = ctrl.snapshot().clone();
     let auth = AuthVm::from_json(&snapshot);
@@ -720,13 +723,21 @@ fn paint_social(ctrl: &mut Controller, ui: &App) {
     let signed_in = auth.player.is_some() || auth.stored == Some(true);
     ui.set_social_signed_in(signed_in);
     ui.set_social_sign_in_notice(t.t("social.sign_in_through_nexus_settings_to_load_friends_and_mess_134b98").into());
-    ui.set_social_people_title(if social.choosing_chat{t.text("New chat")}else{t.t("social.people_7db208")}.into());
+    let merged = signed_in && social.tab == "friends" && !social.choosing_chat
+        && social.lists.list == crate::controller::people_controller::List::Friends;
+    ui.set_social_people_title(if social.choosing_chat{t.text("New chat")}else{t.t("social.people_and_chats")}.into());
+    ui.set_social_row_actions_label(t.t("social.row_actions").into());
+    ui.set_social_add_friend_label(t.t("native.add_friend_c1f8728197").into());
+    ui.set_social_request_title(t.t("native.incoming_friend_requests_48cee381d5").into());
+    ui.set_social_request_intro(t.t("social.incoming_request_intro").into());
+    ui.set_social_request_accept(t.t("ui.accept_89713b9").into());
+    ui.set_social_request_decline(t.t("social.request_decline").into());
     ui.set_social_chats_title(t.t("social.chats_ef5b40").into());
     ui.set_social_refresh(t.t("ui.refresh_0e91610").into());
     ui.set_social_back(t.text("Back").into());
     ui.set_social_new_chat(t.text("New chat").into());
     ui.set_social_search_label(t.text("Search players").into());
-    ui.set_social_search_placeholder(t.text("Search gamertags").into());
+    ui.set_social_search_placeholder(if merged { t.t("social.search_people_and_chats") } else { t.text("Search gamertags") }.into());
     ui.set_social_search_value(social.search.clone().into());
     ui.set_social_empty(t.t("social.message_unavailable").into());
     ui.set_social_loading(t.t("ui.loading_ba3bbbe").into());
@@ -742,8 +753,76 @@ fn paint_social(ctrl: &mut Controller, ui: &App) {
     ctrl.paint_people_list(ui);
     ui.set_social_choosing_chat(social.choosing_chat);
     ui.set_social_profile_target(social.profile_target.clone().into());
-    ui.set_social_in_detail(social.selected.is_some()||social.choosing_chat||(social.tab=="profile"&&!own_profile));
+    ui.set_social_in_detail(social.selected.is_some()||social.choosing_chat||(social.tab=="profile"&&!own_profile)||ctrl.incoming_requests_visible());
     ui.set_social_tab(social.tab.clone().into());
+
+    let picker=ctrl.party_start_picker_view();
+    ui.set_social_party_pick_open(picker.is_some());
+    ui.set_social_party_pick_title(t.t("social.party_pick_title").into());
+    ui.set_social_party_pick_subtitle(t.t("social.party_pick_subtitle").into());
+    ui.set_social_party_pick_search_placeholder(t.t("social.party_search_friends").into());
+    ui.set_social_party_pick_friends_title(t.t("ui.friends_bd104d1").into());
+    ui.set_social_party_pick_skip_hint(t.t("social.party_skip_hint").into());
+    ui.set_social_party_pick_skip(t.t("social.party_skip").into());
+    let mut picker_rows=Vec::new();
+    let mut picker_status=String::new();
+    if let Some(view)=picker.as_ref() {
+        ui.set_social_party_pick_search_value(view.query.clone().into());
+        ui.set_social_party_pick_selected(t.t_values(
+            "social.party_selected_of_limit",
+            &[("count",&view.selected.len().to_string()),("limit",&ctrl.party_start_limit().to_string())],
+        ).into());
+        ui.set_social_party_pick_invite(t.t_values(
+            "social.party_invite_count",&[("count",&view.selected.len().to_string())],
+        ).into());
+        ui.set_social_party_pick_can_invite(view.can_invite);
+        let query=view.query.trim().to_lowercase();
+        if let Some(friends)=social.friends.as_ref() {
+            let mut matched=0usize;
+            for row in friends.items("") {
+                let Some(xuid)=row.text("xuid").filter(|id|crate::core_social::xuid(id)
+                    && auth.player.as_deref()!=Some(*id)) else {continue;};
+                if ctrl.relationship_blocks_message(xuid) {continue;}
+                let Some(gamertag)=row.text("gamertag").map(str::trim).filter(|name|!name.is_empty()) else {continue;};
+                if !query.is_empty() && !gamertag.to_lowercase().contains(&query) {continue;}
+                matched+=1;
+                if picker_rows.len()>=100 {continue;}
+                let selected=view.selected.iter().any(|id|id==xuid);
+                let image=ctrl.peek_avatar(row.text("avatarUrl"));
+                picker_rows.push(crate::generated::PartyPickRow{
+                    xuid:xuid.into(),
+                    gamertag:gamertag.into(),
+                    initial:row_initial(gamertag).into(),
+                    avatar:image.clone().unwrap_or_default(),
+                    avatar_loaded:image.is_some(),
+                    online:row.bool_or("online",false),
+                    presence:t.t(if row.bool_or("online",false) {"ui.online_0d21bd5"} else {"ui.offline_a179478"}).into(),
+                    selected,
+                    enabled:selected||!view.at_limit,
+                    focus_id:16600+picker_rows.len() as i32,
+                });
+            }
+            picker_status=if matched==0 {
+                t.t(if query.is_empty(){"social.party_no_friends"}else{"social.party_no_results"})
+            } else if matched>100 {
+                t.t("social.party_friends_truncated")
+            } else {String::new()};
+        } else if let Some(problem)=social.problem.as_ref() {
+            picker_status=t.text(problem);
+        } else {
+            picker_status=t.t("ui.loading_ba3bbbe");
+        }
+    } else {
+        ui.set_social_party_pick_search_value(Default::default());
+        ui.set_social_party_pick_selected(Default::default());
+        ui.set_social_party_pick_invite(Default::default());
+        ui.set_social_party_pick_can_invite(false);
+    }
+    ui.set_social_party_pick_status(picker_status.into());
+    ui.set_social_party_pick_friends(sync_control_rows(
+        ui.get_social_party_pick_friends(),picker_rows,
+        |a,b| a.xuid==b.xuid && a.selected==b.selected && a.enabled==b.enabled && a.gamertag==b.gamertag,
+    ));
 
     // Read-only Party is available independently of the media owner.
     let party_available = ctrl.party_reads_available();
@@ -757,8 +836,7 @@ fn paint_social(ctrl: &mut Controller, ui: &App) {
     if party_available {
         push("party", t.t("social.party_dfa82f"), slint::Image::default(), 0);
     }
-    push("friends", t.t("social.people_7db208"), icons_global.get_people(), 1);
-    push("chats", t.t("social.chats_ef5b40"), icons_global.get_chat(), 2);
+    push("friends", t.t("social.social_f1b750"), icons_global.get_people(), 1);
     push("profile", t.t("social.your_xbox_profile_95979b"), icons_global.get_toast_info(), 3);
     ui.set_social_tabs(sync_control_rows(ui.get_social_tabs(),tabs,|a,b| a.key == b.key));
     ui.set_social_tab_icons(sync_model(ui.get_social_tab_icons(),icons));
@@ -835,16 +913,37 @@ fn paint_social(ctrl: &mut Controller, ui: &App) {
     } else {String::new()}.into());
     ui.set_social_profile_games(model(history));
 
-    // People list.
+    // The Friends stream is one list: conversations first by latest message,
+    // then contacts with no conversation in their existing order.
+    ui.set_social_stream_visible(merged);
+    let mut conversations = social.inbox.as_ref().map(|inbox| inbox.items("").iter().collect::<Vec<_>>()).unwrap_or_default();
+    let stamp = |row:&Json| row.child("lastMessage").and_then(|last|last.text("timestamp"))
+        .and_then(|stamp| chrono::DateTime::parse_from_rfc3339(stamp).ok());
+    if merged && !social.search.trim().is_empty() {
+        let query=social.search.trim().to_lowercase();
+        conversations.retain(|row| {
+            let peer=row.items("participants").first().and_then(Json::as_str);
+            let friend=social.friends.as_ref().and_then(|rows|rows.items("").iter().find(|r|r.text("xuid")==peer));
+            [row.text("gamertag"),friend.and_then(|r|r.text("gamertag")),
+                row.child("lastMessage").filter(|last|last.flag("hidden")!=Some(true)).and_then(|last|last.text("text"))]
+                .into_iter().flatten().any(|text|text.to_lowercase().contains(&query))
+        });
+    }
+    conversations.sort_by(|a,b| stamp(b).cmp(&stamp(a)));
+    conversations.truncate(40);
+    let covered = conversations.iter().filter(|row| row.text("type") == Some("OneToOne") && row.items("participants").len() == 1)
+        .filter_map(|row| row.items("participants")[0].as_str()).collect::<std::collections::HashSet<_>>();
     let mut people = Vec::new();
     let remote = !social.choosing_chat && social.search.trim().is_empty() && social.lists.list != crate::controller::people_controller::List::Friends;
     let shown_people = if remote { social.lists.rows.as_ref() } else if social.search.trim().is_empty() { social.friends.as_ref() } else { social.people.as_ref() };
     if let Some(friends) = shown_people {
-        for (index, friend) in friends.items("").iter().enumerate().take(if remote { 100 } else { 40 }) {
+        for (index, friend) in friends.items("").iter().filter(|row| !merged || !row.text("xuid").is_some_and(|id| covered.contains(id)))
+            .enumerate().take(if remote { 100 } else { 40 }) {
             let (gamertag, suffix) = crate::domain::util::split_gamertag(friend.text("gamertag").unwrap_or(""));
             let image = ctrl.peek_avatar(friend.text("avatarUrl"));
             people.push(crate::generated::SocialPerson {
                 xuid: friend.text("xuid").unwrap_or("").into(),
+                initial: row_initial(&gamertag).into(),
                 gamertag: gamertag.into(),
                 suffix: suffix.unwrap_or_default().into(),
                 presence: friend.text("presence").unwrap_or("").to_string().into(),
@@ -854,35 +953,44 @@ fn paint_social(ctrl: &mut Controller, ui: &App) {
                 reason: friend.text("reason").unwrap_or("").into(),
                 focus_id: 9600 + index as i32,
                 menu_id: 9700 + index as i32,
+                party_id: if merged && friend.text("xuid").is_some_and(|id|ctrl.can_prepare_friend_party_invite(id)) { 17800 + index as i32 } else { 0 },
             });
         }
     }
-    ui.set_social_people_count(people.len().to_string().into());
+    ui.set_social_people_count(if merged && people.is_empty() && !conversations.is_empty() { Default::default() } else { people.len().to_string().into() });
     ui.set_social_people(sync_control_rows(ui.get_social_people(),people,|a,b| a.xuid == b.xuid));
     ctrl.paint_incoming_invites(ui);
     ctrl.paint_runtime_invite_picker(ui);
 
     // Inbox.
     let mut inbox = Vec::new();
-    if let Some(conversations) = &social.inbox {
-        for (index, row) in conversations.items("").iter().enumerate().take(40) {
+    {
+        for (index, row) in conversations.into_iter().enumerate() {
             let peer=row.items("participants").first().and_then(Json::as_str);
+            let enabled = row.text("type") == Some("OneToOne") && row.items("participants").len() == 1
+                && peer.is_some_and(crate::core_social::xuid);
             let person=social.friends.as_ref().and_then(|friends|friends.items("").iter().find(|person|person.text("xuid")==peer));
             let image = ctrl.peek_avatar(person.and_then(|p|p.text("avatarUrl")).or_else(||row.text("avatarUrl")));
+            let gamertag = person.and_then(|p|p.text("gamertag")).or_else(||row.text("gamertag")).unwrap_or("");
             let preview = row.child("lastMessage").and_then(|message| message.text("text")).unwrap_or("").to_string();
             inbox.push(crate::generated::SocialConversation {
                 id: row.text("id").unwrap_or("").into(),
-                gamertag: person.and_then(|p|p.text("gamertag")).or_else(||row.text("gamertag")).unwrap_or("").into(),
+                peer: if enabled { peer.unwrap_or_default().into() } else { Default::default() },
+                gamertag: gamertag.into(),
+                initial: row_initial(gamertag).into(),
                 preview: preview.into(),
                 unread: row.bool_or("unread", false),
+                online: person.is_some_and(|p|p.bool_or("online",false)),
                 avatar: image.clone().unwrap_or_default(),
                 avatar_loaded: image.is_some(),
-                enabled: row.text("type")==Some("OneToOne")&&row.items("participants").len()==1,
+                enabled,
                 focus_id: 9800 + index as i32,
+                menu_id: if merged && enabled { 17900 + index as i32 } else { 0 },
+                party_id: if merged && enabled && peer.is_some_and(|id|ctrl.can_prepare_friend_party_invite(id)) { 17950 + index as i32 } else { 0 },
             });
         }
     }
-    ui.set_social_inbox(sync_control_rows(ui.get_social_inbox(),inbox,|a,b| a.id == b.id && a.enabled == b.enabled));
+    ui.set_social_inbox(sync_control_rows(ui.get_social_inbox(),inbox,|a,b| a.id == b.id && a.peer == b.peer && a.enabled == b.enabled));
 
     // Conversation view.
     let selected = social.selected.clone();
@@ -908,64 +1016,129 @@ fn paint_social(ctrl: &mut Controller, ui: &App) {
     ui.set_social_messages(chat_messages(social.conversation.as_ref(), ctrl.social_pending_text(), &t));
 
     // The read-only overview is retained when the media service is unavailable.
-    let party = &ctrl.party_reads;
-    let voice=ctrl.party_voice();
-    let phase=voice.and_then(|v|v.text("phase")).unwrap_or("idle");
-    let mic=voice.is_some_and(|v|v.bool_or("mic",false));
-    let retry=voice.is_some_and(|v|v.bool_or("retryLeave",false));
-    let actions=party_actions(ctrl,|id|ctrl.party_friend_name(id).or_else(||social.friends.as_ref().and_then(|rows|rows.items("").iter().find(|row|row.text("xuid")==Some(id)))
+    let party = ctrl.party_reads.clone();
+    let voice=ctrl.party_voice().cloned();
+    let recipients=ctrl.party_recipient_view();
+    let draft=ctrl.party_recipient_waits_for_connection();
+    let presentation = party_presentation(
+        &t, party_available, &party, voice.as_ref(), ctrl.party_leave_pending(),
+        draft || recipients.as_ref().is_some_and(|r| !r.selected.is_empty()), ctrl.party_invite_pending(),
+    );
+    let mut actions=party_actions(ctrl,|id|ctrl.party_friend_name(id).or_else(||social.friends.as_ref().and_then(|rows|rows.items("").iter().find(|row|row.text("xuid")==Some(id)))
         .and_then(|row|row.text("gamertag")).map(str::to_owned)));
-    ui.set_social_party_members_title(if actions.iter().any(|row|!row.member_name.is_empty()) {t.t("social.party_members_aaf4a3").into()} else {Default::default()});
-    let session=voice.and_then(|v|v.text("session")).unwrap_or("");
-    let same_session=ui.get_social_party_session().as_str()==session;
-    ui.set_social_party_actions(sync_control_rows(ui.get_social_party_actions(),actions,|a,b| same_session && a.key == b.key && a.label == b.label));
-    ui.set_social_party_session(session.into());
-    ui.set_social_party_error(voice.and_then(|v|v.text("error")).map(|s|t.text(s)).unwrap_or_default().into());
-    ui.set_social_party_status(match phase {
-        "connecting"=>t.t("native.connecting_to_xbox_party_bc6afaeea9"),
-        "connected"=>t.t("native.connected_to_xbox_party_7b0d960744"),
-        "leaving"=>t.t("native.leaving_xbox_party_37c48656a3"),
-        _=>t.t("social.party_dfa82f"),
-    }.into());
-    let mut voice_note=if voice.is_none() {
-        t.t("native.joining_parties_and_voice_chat_are_not_ava_a529117133")
-    } else if phase=="connected" && mic {
-        t.t("native.your_microphone_is_on_0a7dbf5df0")
-    } else if phase=="connected" {
-        t.t("native.your_microphone_is_off_43a4c483e5")
-    } else if !party.existing.is_empty() && matches!(phase,"idle"|"error") && !retry {
-        t.t("native.leaving_an_existing_party_also_disconnects_97f7b69a02")
-    } else {
-        t.t("native.voice_starts_with_your_microphone_off_9a35304418")
-    };
-    if ctrl.party_recipient_waits_for_connection() {
-        voice_note.push('\n');
-        voice_note.push_str(&t.t("native.connect_here_to_review_the_proposed_recipi_2b0bb76189"));
+    let mut member_avatars=std::collections::HashMap::new();
+    if let Some(rows)=social.friends.as_ref() {
+        for row in rows.items("") {
+            if let (Some(id),Some(url))=(row.text("xuid"),row.text("avatarUrl")) {
+                member_avatars.insert(id.to_owned(),url.to_owned());
+            }
+        }
     }
-    ui.set_social_party_voice_note(voice_note.into());
+    let own_avatar=auth.avatar.clone();
+    for row in actions.iter_mut().filter(|row|!row.member_name.is_empty()) {
+        let url=if row.member_xuid.is_empty(){own_avatar.as_deref()}else{member_avatars.get(row.member_xuid.as_str()).map(String::as_str)};
+        row.initial=row_initial(&row.member_name).into();
+        if let Some(image)=ctrl.peek_avatar(url) {
+            row.avatar=image;
+            row.avatar_loaded=true;
+        }
+    }
+    let mut control_actions=Vec::new();
+    for kind in ["mic", "audio", "leave"] {
+        if let Some(row)=actions.iter().find(|row|row.member_name.is_empty()&&(
+            row.control==kind || (kind=="leave" && row.control=="leave-local")
+        )) {
+            control_actions.push(row.clone());
+        }
+    }
+    // Keep distinct numbered labels for multiple parties; never collapse
+    // ambiguous targets into identical icons. Invitation names stay visible.
+    let mut plain_actions=Vec::new();
+    for row in actions.iter_mut().filter(|row|row.member_name.is_empty()&&row.control.is_empty()) {
+        if draft && (row.key == "start" || row.key.starts_with("connect-existing:")) {
+            row.key = format!("review:{}",row.key).into();
+            plain_actions.push(row.clone());
+            continue;
+        }
+        let kind=match row.key.as_str() {
+            "start" if party.current_active()==Some(0) => "start",
+            key if party.existing.len()==1 && key.starts_with("connect-existing:") => "connect",
+            key if party.existing.len()==1 && key.starts_with("leave-existing:") => "leave",
+            "start" => continue,
+            _ => {plain_actions.push(row.clone()); continue;}
+        };
+        let mut icon=row.clone();
+        icon.control=kind.into();
+        control_actions.push(icon);
+    }
+    if let Some(settings) = actions.iter().find(|row| row.control == "settings") {
+        let before_leave = control_actions.iter().position(|row| matches!(row.control.as_str(), "leave" | "leave-local")).unwrap_or(control_actions.len());
+        control_actions.insert(before_leave, settings.clone());
+    }
+    let roster_actions:Vec<_>=actions.iter().filter(|row|!row.member_name.is_empty()).cloned().collect();
+    let controls_visible=!control_actions.is_empty();
+    let mut strip=party_strip(
+        &t, party_available, &party, voice.as_ref(), &actions,
+        ctrl.party_leave_pending(), ctrl.party_start_batch_active(),
+        ctrl.party_start_status(),
+    );
+    if !merged {
+        strip.visible=false;
+        strip.offset=0.;
+    }
+    ui.set_social_party_controls_visible(controls_visible);
+    ui.set_social_party_strip_visible(strip.visible);
+    ui.set_social_party_strip_connected(strip.connected);
+    ui.set_social_party_strip_title(strip.title.into());
+    ui.set_social_party_strip_detail(strip.detail.into());
+    ui.set_social_party_strip_status(strip.status.into());
+    ui.set_social_party_strip_actions(sync_control_rows(
+        ui.get_social_party_strip_actions(), strip.actions,
+        |a,b| a.key == b.key && a.label == b.label && a.enabled == b.enabled && a.checked == b.checked
+            && a.control == b.control && a.accessible_label == b.accessible_label,
+    ));
+    ui.set_social_party_strip_offset(strip.offset);
+    ui.set_social_party_members_title(if actions.iter().any(|row|!row.member_name.is_empty()) {t.t("social.party_members_aaf4a3").into()} else {Default::default()});
+    let session=voice.as_ref().and_then(|v|v.text("session")).unwrap_or("");
+    let same_session=ui.get_social_party_session().as_str()==session;
+    ui.set_social_party_actions(sync_control_rows(ui.get_social_party_actions(),actions,|a,b| same_party_action(a,b,same_session)));
+    ui.set_social_party_control_actions(sync_control_rows(ui.get_social_party_control_actions(),control_actions,|a,b| same_party_action(a,b,same_session)));
+    ui.set_social_party_plain_actions(sync_control_rows(ui.get_social_party_plain_actions(),plain_actions,|a,b| same_party_action(a,b,same_session)));
+    ui.set_social_party_roster_actions(sync_control_rows(ui.get_social_party_roster_actions(),roster_actions,|a,b| same_party_action(a,b,same_session)));
+    ui.set_social_party_session(session.into());
+    ui.set_social_party_error(presentation.error.into());
+    ui.set_social_party_status(presentation.status.into());
+    ui.set_social_party_voice_note(if let Some(status)=ctrl.party_start_status() {
+        if presentation.notes.is_empty() {status} else {format!("{}\n{}", presentation.notes, status)}
+    } else {presentation.notes.clone()}.into());
     ui.set_social_party_refresh_label(t.t("offline.refresh").into());
     ui.set_social_party_refresh_ready(party_available && !party.loading());
-    ui.set_social_party_active_summary(if matches!(phase,"connecting"|"connected"|"leaving") || retry {
-        String::new()
-    } else if !party_available {
-        t.t("native.xbox_party_status_is_unavailable_426653a87e")
-    } else if party.failed[0] {
-        t.t("native.could_not_check_active_xbox_parties_66af580d2d")
-    } else {
-        match party.active {
-            Some(0) => t.t("native.no_active_xbox_party_on_this_account_15ae89407b"),
-            Some(_) => t.t("native.this_xbox_account_is_already_in_a_party_24239d692e"),
-            None => t.t("ui.loading_ba3bbbe"),
-        }
-    }.into());
-    let now = chrono::Utc::now().timestamp_millis() as f64;
-    let invitations: Vec<slint::SharedString> = party.invites.as_ref().filter(|_| party_available).into_iter()
+    ui.set_social_party_active_summary(presentation.membership.into());
+    let now = chrono::Utc::now().timestamp_millis();
+    let invitations: Vec<crate::generated::PartyAction> = party.invites.as_ref().filter(|_| party_available).into_iter()
         .flat_map(|rows| rows.items(""))
-        .filter(|row| row.number("expiresAt").is_some_and(|at| at > now))
-        .filter_map(|row| row.text("gamertag").map(Into::into))
+        .enumerate().filter(|(_, row)| party_invite_live(row, now))
+        .map(|(index,row)| {
+            let name = row.text("gamertag").filter(|s| !s.trim().is_empty()).map(str::to_owned).unwrap_or_else(|| format!("{} #{}",t.t("notifications.player"),index+1));
+            let mut item = crate::generated::PartyAction { label: name.into(), ..Default::default() };
+            if let Some(id) = row.text("selection").filter(|id| crate::core_party_service::valid_selection(id)) {
+                let key = format!("accept-invite:{id}");
+                if let Some(action) = ui.get_social_party_actions().iter().find(|a| a.key == key.as_str()) {
+                    item.key = action.key;
+                    item.focus_id = action.focus_id;
+                    item.enabled = action.enabled;
+                    item.accessible_label = action.accessible_label;
+                    item.dismiss_key = format!("dismiss-invite:{id}").into();
+                    item.dismiss_label = t.t("social.party_dismiss_local").into();
+                }
+            }
+            item
+        })
         .collect();
     ui.set_social_party_invitations_title(t.t("native.party_invitations_d98dc8cc73").into());
-    ui.set_social_party_invite_summary(if !party_available || party.failed[1] {
+    ui.set_social_party_invite_summary(if party_available && party.inbox_loading() && invitations.is_empty() {
+        t.t("ui.loading_ba3bbbe")
+    } else if !party_available || party.failed[1] {
         t.t("native.could_not_load_xbox_party_invitations_ff577df4ed")
     } else if party.invites.is_none() {
         t.t("ui.loading_ba3bbbe")
@@ -973,7 +1146,6 @@ fn paint_social(ctrl: &mut Controller, ui: &App) {
         t.t("native.no_active_party_invitations_816bbb2fae")
     } else { String::new() }.into());
     ui.set_social_party_invitations(model(invitations));
-    let recipients=ctrl.party_recipient_view();
     ui.set_social_party_recipient_open(recipients.is_some());
     ui.set_social_party_recipient_title(t.t("social.invite_an_xbox_friend_0f5ccf").into());
     ui.set_social_party_recipient_send(t.t("social.invite_1fd9ae").into());
@@ -997,54 +1169,388 @@ fn paint_social(ctrl: &mut Controller, ui: &App) {
     let _ = &snapshot;
 }
 
+pub(crate) struct PartyPresentation {
+    pub(crate) status: String,
+    pub(crate) membership: String,
+    pub(crate) notes: String,
+    pub(crate) error: String,
+}
+
+pub(crate) struct PartyStripView {
+    pub visible: bool,
+    pub connected: bool,
+    pub title: String,
+    pub detail: String,
+    pub status: String,
+    pub actions: Vec<crate::generated::PartyAction>,
+    pub offset: f32,
+}
+
+fn party_status_once(view: &mut PartyStripView, text: String) {
+    if view.status.is_empty() {
+        view.status = text;
+    }
+}
+
+fn party_player_count_text(t: &crate::i18n::Lang, count: usize) -> String {
+    if count == 1 {
+        t.t("social.party_player_one")
+    } else {
+        t.t_values("social.party_players", &[("count", &count.to_string())])
+    }
+}
+
+pub(crate) fn party_invite_live(row: &Json, now: i64) -> bool {
+    row.number("expiresAt").is_some_and(|end| end > now as f64)
+}
+
+fn same_party_action(a: &crate::generated::PartyAction, b: &crate::generated::PartyAction, same_session: bool) -> bool {
+    same_session
+        && a.key == b.key && a.label == b.label && a.enabled == b.enabled
+        && a.checked == b.checked && a.control == b.control
+        && a.speaking == b.speaking
+        && a.accessible_label == b.accessible_label
+        && a.member_name == b.member_name && a.member_detail == b.member_detail
+        && a.member_role == b.member_role && a.member_xuid == b.member_xuid
+        && a.avatar_loaded == b.avatar_loaded && a.initial == b.initial
+}
+
+fn party_strip(
+    t: &crate::i18n::Lang,
+    available: bool,
+    reads: &crate::controller::PartyReads,
+    voice: Option<&Json>,
+    actions: &[crate::generated::PartyAction],
+    leave_pending: bool,
+    batch_active: bool,
+    batch_status: Option<String>,
+) -> PartyStripView {
+    let mut view = PartyStripView {
+        visible: available,
+        connected: false,
+        title: String::new(),
+        detail: String::new(),
+        status: batch_status.unwrap_or_default(),
+        actions: Vec::new(),
+        offset: 0.,
+    };
+    if !available {
+        return view;
+    }
+    let phase = voice
+        .and_then(|value| value.text("phase"))
+        .unwrap_or("idle");
+    let retry = voice.is_some_and(|value| value.bool_or("retryLeave", false));
+    // A previous poll is not evidence while a fresh account read is pending.
+    let active = reads.current_active();
+    let open_party_count = voice.and_then(|value| {
+        value
+            .child("selfMember")
+            .filter(|row| matches!(row, Json::Object(_)))
+            .map(|_| 1 + value.items("peers").len())
+    });
+    let open_party_label = t.t("social.open_party");
+    let open_party_detail = open_party_count.map(|count| party_player_count_text(t, count));
+    let open_party = || crate::generated::PartyAction {
+        key: "open-party".into(),
+        label: open_party_label.clone().into(),
+        enabled: true,
+        focus_id: 9466,
+        accessible_label: match open_party_detail.as_ref() {
+            Some(detail) => format!("{open_party_label}, {detail}").into(),
+            None => open_party_label.clone().into(),
+        },
+        ..Default::default()
+    };
+    if voice.is_none() {
+        if active.is_none() {
+            view.detail = t.t(if reads.failed[0] {
+                "native.could_not_check_active_xbox_parties_66af580d2d"
+            } else {
+                "social.party_checking"
+            });
+        } else if active == Some(0) {
+            view.title = t.t("social.party_dfa82f");
+            view.detail = t.t("social.party_voice_unavailable");
+        } else {
+            view.title = t.t("social.party_in_party");
+            party_status_once(&mut view, t.t("social.party_voice_unavailable"));
+        }
+        if reads.failed[0] || active.is_some() {
+            view.actions.push(open_party());
+        }
+    } else if phase == "connecting" || phase == "leaving" || leave_pending {
+        view.title = if phase == "connecting" {
+            t.t("native.connecting_to_xbox_party_bc6afaeea9")
+        } else {
+            t.t("native.leaving_xbox_party_37c48656a3")
+        };
+    } else if retry {
+        view.title = t.t("social.party_voice_leave_unconfirmed");
+        view.actions.push(open_party());
+    } else if phase == "connected" {
+        view.connected = true;
+        view.title = open_party_label.clone();
+        view.detail = open_party_detail.clone().unwrap_or_default();
+        view.actions.push(open_party());
+        for row in actions.iter().filter(|row| matches!(row.key.as_str(), "mic-on" | "mic-off" | "audio-on" | "audio-off")) {
+            view.actions.push(row.clone());
+        }
+    } else if active.is_none() {
+        view.detail = t.t(if reads.failed[0] {
+            "native.could_not_check_active_xbox_parties_66af580d2d"
+        } else {
+            "social.party_checking"
+        });
+        if reads.failed[0] {
+            view.actions.push(open_party());
+        }
+    } else if active == Some(0) {
+        if !batch_active {
+            if let Some(start) = actions.iter().find(|row| row.key == "start") {
+                view.actions.push(start.clone());
+            }
+        }
+    } else {
+        view.title = t.t("social.party_in_party");
+        if !batch_active && reads.existing.len() == 1 {
+            if let Some(connect) = actions
+                .iter()
+                .find(|row| row.enabled && row.key.starts_with("connect-existing:"))
+            {
+                view.actions.push(connect.clone());
+            }
+        }
+        if view.actions.is_empty() {
+            view.actions.push(open_party());
+        }
+        if reads.existing.len() > 1 {
+            party_status_once(&mut view, t.t("social.party_multiple_active"));
+        }
+    }
+
+    if let Some(voice) = voice {
+        if view.status.is_empty() {
+            if let Some(error) = voice.text("error").filter(|text| !text.is_empty()) {
+                view.status = party_voice_error(t, error);
+            }
+        }
+    }
+
+    let mut height = if view.connected {
+        54.
+    } else if !view.title.is_empty() {
+        44.
+    } else if !view.actions.is_empty() {
+        40.
+    } else {
+        0.
+    };
+    if !view.connected && view.title.is_empty() && !view.detail.is_empty() {
+        height += 18.;
+    }
+    if !view.status.is_empty() {
+        height += 38.;
+    }
+    view.offset = if height > 0. { height + 10. } else { 0. };
+    view
+}
+
+fn party_voice_error(t: &crate::i18n::Lang, error: &str) -> String {
+    if error == crate::core_party_session::CURRENT_LEAVE_UNKNOWN {
+        return t.t("social.party_current_leave_unknown");
+    }
+    if error == crate::core_party_session::CREATE_UNKNOWN {
+        // Account membership cannot prove which attempt created the Party.
+        return t.t("social.party_create_unknown_here");
+    }
+    t.text(error)
+}
+
+/// Copy only. The current action tokens, account checks and Core remain authoritative.
+pub(crate) fn party_presentation(
+    t: &crate::i18n::Lang,
+    reads_available: bool,
+    reads: &crate::controller::PartyReads,
+    voice: Option<&Json>,
+    leave_pending: bool,
+    recipient_draft: bool,
+    invite_pending: bool,
+) -> PartyPresentation {
+    let voice = voice.filter(|_| reads_available);
+    let phase = voice.and_then(|v| v.text("phase"));
+    let leaving = voice.is_some() && (leave_pending || phase == Some("leaving"));
+    let retry = voice.is_some_and(|v| v.bool_or("retryLeave", false));
+    let connecting = phase == Some("connecting");
+    let connected = phase == Some("connected");
+    let local_voice_only = voice.is_some_and(|v| v.bool_or("localVoiceOnly", false));
+    let verified_connected = connected && voice.is_some_and(|v| match v.flag("membershipConfirmed") {
+        Some(confirmed) => confirmed && matches!(v.child("selfMember"), Some(Json::Object(_))),
+        None => !local_voice_only,
+    });
+    let ready_for_choice = matches!(phase, Some("idle" | "error")) && !leaving && !retry;
+    // The service reports account Party IDs, not which device is online.
+    let active = reads_available.then(|| reads.current_active()).flatten();
+    let in_party = active.is_some_and(|count| count > 0);
+    let has_existing_choice = in_party && !reads.existing.is_empty();
+    let status = if leaving && local_voice_only && !connected {
+        t.t("social.party_voice_disconnecting_here")
+    } else if leaving {
+        t.t("native.leaving_xbox_party_37c48656a3")
+    } else if retry {
+        t.t("social.party_voice_leave_unconfirmed")
+    } else if connecting {
+        t.t("native.connecting_to_xbox_party_bc6afaeea9")
+    } else if connected && !verified_connected {
+        t.t("social.party_dfa82f")
+    } else if verified_connected || in_party {
+        t.t("social.party_in_party")
+    } else if active == Some(0) {
+        t.t("social.party_not_in_party")
+    } else if reads_available && !reads.failed[0] && active.is_none() {
+        t.t("social.party_checking")
+    } else {
+        t.t("social.party_dfa82f")
+    };
+    let membership = if leaving || retry || connecting || verified_connected {
+        String::new()
+    } else if connected {
+        t.t("social.party_membership_unconfirmed")
+    } else if !reads_available {
+        t.t("native.xbox_party_status_is_unavailable_426653a87e")
+    } else if reads.failed[0] {
+        t.t("native.could_not_check_active_xbox_parties_66af580d2d")
+    } else {
+        String::new()
+    };
+    let mut notes = Vec::new();
+    if voice.is_none() {
+        notes.push(t.t("native.joining_parties_and_voice_chat_are_not_ava_a529117133"));
+    } else if !leaving && !retry {
+        if connected {
+            if invite_pending {
+                notes.push(t.t("social.party_invite_pending"));
+            } else if recipient_draft {
+                notes.push(t.t("social.party_invite_review"));
+            } else if let Some(sent) = voice.and_then(|v| v.flag("inviteResult")) {
+                notes.push(t.t(if sent {
+                    "native.xbox_accepted_the_invite_delivery_is_not_c_dd8ccf270d"
+                } else {
+                    "native.xbox_did_not_confirm_sending_the_party_inv_7c4b9a64f8"
+                }));
+            }
+        } else if ready_for_choice && in_party {
+            if has_existing_choice {
+                notes.push(t.t("native.leaving_an_existing_party_also_disconnects_97f7b69a02"));
+            }
+        }
+        if recipient_draft && (connecting || ready_for_choice) {
+            notes.push(t.t(if connecting {
+                "social.party_invite_connecting"
+            } else if has_existing_choice {
+                "social.party_invite_connect"
+            } else {
+                "social.party_voice_recipient_draft"
+            }));
+        }
+    }
+    PartyPresentation {
+        status,
+        membership,
+        notes: notes.join("\n"),
+        error: voice.and_then(|v| v.text("error")).map(|s| party_voice_error(t,s)).unwrap_or_default(),
+    }
+}
+
 pub(crate) fn party_actions(ctrl:&Controller, friend_name:impl Fn(&str)->Option<String>)->Vec<crate::generated::PartyAction>{
     let t=ctrl.lang();let party=&ctrl.party_reads;let voice=ctrl.party_voice();
     let phase=voice.and_then(|v|v.text("phase")).unwrap_or("idle");
     let mic=voice.is_some_and(|v|v.bool_or("mic",false));
     let retry=voice.is_some_and(|v|v.bool_or("retryLeave",false));
     let pending=ctrl.party_command_pending();
-    let audio_pending=pending||voice.is_some_and(|v|v.bool_or("controlPending",false));
+    let control_pending=voice.is_some_and(|v|v.bool_or("controlPending",false));
+    let audio_pending=pending||control_pending;
+    let mic_enabled=!pending && !control_pending;
+    let local_only=voice.is_some_and(|v|v.bool_or("localVoiceOnly",false));
     let mut actions=Vec::new();
-    let mut action=|key:&str,label:String,focus_id,enabled,member:Option<(String,String)>| {
+    fn push_action(actions:&mut Vec<crate::generated::PartyAction>,key:&str,label:String,focus_id:i32,enabled:bool,member:Option<(String,String)>)->usize {
         let (name,detail)=member.unwrap_or_default();
-        actions.push(crate::generated::PartyAction{key:key.into(),label:label.into(),focus_id,enabled,member_name:name.into(),member_detail:detail.into()});
-    };
+        actions.push(crate::generated::PartyAction{key:key.into(),label:label.clone().into(),focus_id,enabled,member_name:name.into(),member_detail:detail.into(),accessible_label:label.into(),..Default::default()});
+        actions.len()-1
+    }
     let detail=|row:&Json,status:String|if row.text("role")==Some("owner") {
         format!("{} · {status}",t.t("social.owner_4b1b8a"))
     }else{status};
     if let Some(voice)=voice {
         if retry || matches!(phase,"connected"|"connecting") {
-            action("leave",if retry {t.t("native.retry_leave_b5bff870b5")} else {t.t("native.leave_party_080aba5354")},9461,!ctrl.party_leave_pending(),None);
+            if retry {
+                let label=t.t("native.retry_leave_b5bff870b5");
+                let idx=push_action(&mut actions,"leave",label.clone(),9461,!ctrl.party_leave_pending(),None);
+                actions[idx].accessible_label=label.into();
+            } else if local_only && phase=="connecting" {
+                // Cancelling setup is not a request to leave a joined Party.
+                let label=t.t("ui.cancel_19766ed");
+                let idx=push_action(&mut actions,"leave",label.clone(),9461,!ctrl.party_leave_pending(),None);
+                actions[idx].accessible_label=label.into();
+                actions[idx].control="leave-local".into();
+            } else {
+                let label=t.t("native.leave_party_080aba5354");
+                let key=if local_only {"leave-current"} else {"leave"};
+                let idx=push_action(&mut actions,key,label.clone(),9461,!ctrl.party_leave_pending(),None);
+                actions[idx].accessible_label=label.into();
+                if phase=="connected" { actions[idx].control="leave".into(); }
+            }
         } else if matches!(phase,"idle"|"error") {
             if party.existing.is_empty() {
-                action("start",t.t("native.start_a_party_f2b92eef4f"),9460,party.active==Some(0)&&!pending&&!party.loading(),None);
-            } else {
+                push_action(&mut actions,"start",t.t("native.start_a_party_f2b92eef4f"),9460,party.active==Some(0)&&!pending&&!party.active_loading(),None);
+            } else if party.current_active().is_some_and(|count| count > 0) {
                 for (i,key) in party.existing.iter().enumerate() {
                     let i=i as i32;
                     let connect=t.t("social.connect_here_e56500");
                     let leave=t.t("native.leave_existing_party_6dcace7f49");
                     let suffix=if party.existing.len()>1 {format!(" ({})",i+1)}else{String::new()};
-                    action(&format!("connect-existing:{key}"),format!("{connect}{suffix}"),16200+2*i,!pending&&!party.loading(),None);
-                    action(&format!("leave-existing:{key}"),format!("{leave}{suffix}"),16201+2*i,!pending&&!party.loading(),None);
+                    push_action(&mut actions,&format!("connect-existing:{key}"),format!("{connect}{suffix}"),16200+2*i,!pending&&!party.active_loading(),None);
+                    push_action(&mut actions,&format!("leave-existing:{key}"),format!("{leave}{suffix}"),16201+2*i,!pending&&!party.loading(),None);
                 }
             }
         }
-        if matches!(phase,"idle"|"error") && !retry && party.active==Some(0) {
+        if matches!(phase,"idle"|"error"|"connected") {
+            let idx=push_action(&mut actions,"party-settings",t.t("social.party_input_settings"),9467,!ctrl.party_leave_pending(),None);
+            actions[idx].control="settings".into();
+        }
+        {
             if let Some(inbox)=party.invites.as_ref() {
-                let now=chrono::Utc::now().timestamp_millis() as f64;
+                let now=chrono::Utc::now().timestamp_millis();
                 for (index,invite) in inbox.items("").iter().take(100).enumerate() {
-                    let (Some(key),Some(name))=(invite.text("selection").filter(|key|crate::core_party_service::valid_selection(key)),invite.text("gamertag")) else{continue;};
-                    if !invite.number("expiresAt").is_some_and(|when|when>now){continue;}
-                    let join=t.t("native.join_party_from_18da5e7e16");
-                    action(&format!("accept-invite:{key}"),format!("{join} {name}"),16400+index as i32,!pending&&!party.loading(),None);
+                    let Some(key)=invite.text("selection").filter(|key|crate::core_party_service::valid_selection(key)) else{continue;};
+                    if !party_invite_live(invite, now){continue;}
+                    let can_join = matches!(phase,"idle"|"error") && !retry && party.active == Some(0) && !pending && !party.loading();
+                    let name=invite.text("gamertag").filter(|s| !s.trim().is_empty());
+                    let label=name.map(|s| t.t_values("social.party_invite_accept",&[("name",s)]))
+                        .unwrap_or_else(|| t.t_values("social.party_invite_accept",&[("name",&format!("{} #{}",t.t("notifications.player"),index+1))]));
+                    let accept=push_action(&mut actions,&format!("accept-invite:{key}"),label,16400+index as i32,can_join,None);
+                    actions[accept].control=if name.is_some(){"invite-accept"}else{"invite-unnamed"}.into();
+                    let dismiss=push_action(&mut actions,&format!("dismiss-invite:{key}"),t.t("social.party_dismiss_local"),16500+index as i32,true,None);
+                    actions[dismiss].control="invite-dismiss".into();
                 }
             }
         }
         if phase=="connected" {
-            action(if mic{"mic-off"}else{"mic-on"},if mic{t.t("social.microphone_disable")}else{t.t("social.microphone_enable")},9462,!audio_pending,None);
+            let idx=push_action(&mut actions,if mic{"mic-off"}else{"mic-on"},if mic{t.t("social.microphone_disable")}else{t.t("social.microphone_enable")},9462,mic_enabled,None);
+            actions[idx].control="mic".into();
+            actions[idx].checked=mic;
+            actions[idx].accessible_label=t.t("social.party_microphone_control").into();
+            if let Some(output)=voice.flag("output") {
+                let idx=push_action(&mut actions,if output{"audio-off"}else{"audio-on"},if output{t.t("social.party_audio_on")}else{t.t("social.party_audio_off")},9465,!audio_pending,None);
+                actions[idx].control="audio".into();
+                actions[idx].checked=output;
+                actions[idx].accessible_label=t.t("social.party_audio_control").into();
+            }
             if let Some(me)=voice.child("selfMember").filter(|row|matches!(row,Json::Object(_))) {
                 let status=if mic{t.t("social.microphone_on")}else{t.t("social.microphone_off")};
-                action("",String::new(),0,false,Some((t.t("social.party_you"),detail(me,status))));
+                let idx=push_action(&mut actions,"",String::new(),0,false,Some((t.t("social.party_you"),detail(me,status))));
+                actions[idx].speaking=mic && me.bool_or("speaking",false);
+                if me.text("role")==Some("owner") { actions[idx].member_role=t.t("social.owner_4b1b8a").into(); }
             }
             for (i,peer) in voice.items("peers").iter().take(128).enumerate() {
                 let Some(id)=peer.text("xuid").filter(|id|crate::core_social::xuid(id)) else {continue;};
@@ -1053,7 +1559,12 @@ pub(crate) fn party_actions(ctrl:&Controller, friend_name:impl Fn(&str)->Option<
                 let muted=peer.bool_or("muted",false);
                 let verb=if muted{t.t("native.unmute_ce4ee4efc5")}else{t.t("native.mute_8dd6857baf")};
                 let status=if muted{t.t("native.muted_for_you_14b81036ef")}else{t.t("native.not_muted_locally_8bf30c6c23")};
-                action(&format!("{}:{id}",if muted{"unmute"}else{"mute"}),verb,16000+i as i32,!audio_pending,Some((name,detail(peer,status))));
+                let idx=push_action(&mut actions,&format!("{}:{id}",if muted{"unmute"}else{"mute"}),verb,16000+i as i32,!audio_pending,Some((name.clone(),detail(peer,status))));
+                actions[idx].member_xuid=id.into();
+                actions[idx].speaking=!muted && voice.bool_or("output",false) && peer.bool_or("speaking",false);
+                actions[idx].checked=!muted;
+                if peer.text("role")==Some("owner") { actions[idx].member_role=t.t("social.owner_4b1b8a").into(); }
+                actions[idx].accessible_label=t.t_values("social.party_member_audio_control",&[("name",&name)]).into();
             }
         }
     }

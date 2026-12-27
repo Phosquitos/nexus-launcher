@@ -483,7 +483,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     Activation::ShowLauncher=>true,
                     Activation::OpenFriends(id) if *host_for_tick.connection.borrow()==Connection::Ready=>
                         host_for_tick.controller.borrow_mut().open_friends_for_invite(&ui,&host_for_tick.wire,id),
-                    Activation::OpenFriends(_)=>false,
+                    Activation::OpenParty(id) if *host_for_tick.connection.borrow()==Connection::Ready=>
+                        host_for_tick.controller.borrow_mut().open_party_for_notice(&ui,&host_for_tick.wire,id),
+                    Activation::OpenFriends(_) | Activation::OpenParty(_)=>false,
                 };
             }
         }
@@ -670,6 +672,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             controller.advance_game_notices(connected, launcher_foreground);
             if connected {
                 controller.notify_incoming_invites(|title,body|crate::platform::notify_game_invite(title,body).ok());
+                controller.notify_party_invites(launcher_visible, |title,body|crate::platform::notify_party_invite(title,body).ok());
             }
             controller.deliver_guide_problem(launcher_foreground, |title,body| {
                 let _=crate::platform::notify_desktop(title,body);
@@ -680,7 +683,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 controller.advance_library_search(&ui, &host_for_tick.wire);
                 controller.advance_installed_art_retry(&ui, &host_for_tick.wire);
                 controller.advance_global_search(&ui,&host_for_tick.wire);
+                controller.note_party_foreground(&ui, &host_for_tick.wire, launcher_foreground);
                 controller.advance_social_search(&ui,&host_for_tick.wire);
+                controller.advance_party_invite_poll(&ui,&host_for_tick.wire,launcher_visible);
                 controller.advance_notifications(&ui,&host_for_tick.wire,launcher_visible,launcher_foreground);
             }
         }
@@ -1102,7 +1107,7 @@ fn wire_host_callbacks(ui: &App, host: &Rc<Host>) {
 
 // Unlike pad polling, read actual compositor/window state even when no input
 // device has produced a frame. A missing native window cannot prove focus.
-fn notification_window_state(ui: &App) -> (bool, bool) {
+pub(crate) fn notification_window_state(ui: &App) -> (bool, bool) {
     use slint::winit_030::WinitWindowAccessor as _;
     if !ui.window().is_visible() || !VISIBILITY.with(|slot|slot.borrow().as_ref().is_none_or(|value|value.get())) {
         return (false, false);

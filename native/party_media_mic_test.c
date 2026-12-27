@@ -31,6 +31,63 @@ static void assert_samples(GstAppSink *output, gboolean expected_silence) {
     assert(FALSE);
 }
 
+struct race { int owner, when, added, started; };
+
+static GstBusSyncReply revoke_start(GstBus *bus, GstMessage *msg, gpointer data) {
+    (void)bus;
+    struct race *r = data;
+    if (GST_MESSAGE_TYPE(msg) == GST_MESSAGE_STATE_CHANGED &&
+        !strcmp(GST_OBJECT_NAME(GST_MESSAGE_SRC(msg)), "nexus-mic-source")) {
+        GstState old, next;
+        gst_message_parse_state_changed(msg, &old, &next, NULL);
+        if (old == GST_STATE_NULL && next == GST_STATE_READY) {
+            ++r->started;
+            if (r->when == 3) assert(!shutdown(r->owner, SHUT_RD));
+        }
+    }
+    return GST_BUS_PASS;
+}
+
+static void revoke_added(GstBin *bin, GstElement *el, gpointer data) {
+    (void)bin; (void)el;
+    struct race *r = data;
+    ++r->added;
+    if (r->when == 2) assert(!shutdown(r->owner, SHUT_RD));
+}
+
+static void admission(struct media *m, GstAppSink *sink) {
+    for (int i = 0; i < 5; ++i) {
+        int pair[2];
+        assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
+        assert(dup2(pair[1], STDIN_FILENO) == STDIN_FILENO);
+        close(pair[1]);
+        struct race r = {.owner = pair[0], .when = i};
+        gulong hook = g_signal_connect(m->pipeline, "element-added", G_CALLBACK(revoke_added), &r);
+        gst_bus_set_sync_handler(m->bus, revoke_start, &r, NULL);
+        m->mic_decided = FALSE;
+        m->can_send = TRUE;
+        const char *request = "{\"command\":\"initial-microphone\"}";
+        assert(send(pair[0], request, strlen(request), MSG_NOSIGNAL) == (ssize_t)strlen(request));
+        if (i == 1) assert(!shutdown(pair[0], SHUT_RD));
+        if (i == 4) close(pair[0]);
+        char queued[80];
+        assert(read(0, queued, sizeof(queued)) == (ssize_t)strlen(request));
+        assert(command(m, queued, strlen(request)));
+        assert(r.added == (i == 0 || i == 2 || i == 3));
+        assert(r.started == (i == 0 || i == 3));
+        assert((m->capture != NULL) == (i == 0));
+        assert_samples(sink, i != 0);
+        assert(microphone(m, FALSE));
+        assert(!command(m, queued, strlen(request)) && !m->capture);
+        assert_samples(sink, TRUE);
+        fprintf(stderr, "initial case=%d prepared=%d started=%d audible=%d replay=blocked\n", i, r.added, r.started, i == 0);
+        gst_bus_set_sync_handler(m->bus, NULL, NULL, NULL);
+        g_signal_handler_disconnect(m->pipeline, hook);
+        if (i != 4) close(pair[0]);
+    }
+    m->can_send = FALSE;
+}
+
 int main(void) {
     assert(gst_init_check(NULL, NULL, NULL));
     struct media m = { .active = TRUE, .tracks = g_ptr_array_new() };
@@ -48,7 +105,11 @@ int main(void) {
     assert(gst_element_get_state(m.pipeline, &state, NULL, GST_SECOND) != GST_STATE_CHANGE_FAILURE);
     assert(state == GST_STATE_PLAYING);
     g_object_set(m.selector, "active-pad", m.silence, NULL);
+    admission(&m, GST_APP_SINK(output));
     assert(!m.capture && !m.capture_pad);
+    assert(microphone(&m, TRUE));
+    assert(!m.capture && !m.capture_pad);
+    m.can_send = TRUE;
     assert(microphone(&m, TRUE));
     assert(m.capture && m.capture_pad);
     assert_samples(GST_APP_SINK(output), FALSE);

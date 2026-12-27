@@ -32,9 +32,6 @@ impl Controller {
         if game_inbox {
             self.advance_game_notice_sender(ui, wire);
         }
-        if !visible && !game_inbox {
-            return;
-        }
         if visible
             && self.implemented("check-game-updates")
             && self
@@ -64,48 +61,16 @@ impl Controller {
         }
         let auth_running =
             self.snapshot.child("auth").and_then(|v| v.flag("running")) == Some(true);
-        if focused
-            && self.social_open
-            && self.social.tab == "chats"
-            && !self.social.choosing_chat
-            && !self.notifications_open
-            && self.dialog.is_none()
-            && self.picker.is_none()
-            && !self.content.open
-            && !ui.get_shutdown_pending()
-            && !ui.get_booting()
-            && !auth_running
-            && self.notifications.account.is_some()
-            && self.social.identity == self.notifications.account
-        {
-            if let (Some(peer), Some(messages)) = (
-                self.social.selected.as_deref(),
-                self.social.conversation.as_ref(),
-            ) {
-                if self.notifications.viewed(peer, messages) {
-                    self.paint(ui);
-                }
-            }
-        }
-        if self.notifications.scope.is_some()
+        if self.remember_focused_conversation(ui, visible && focused) { self.paint(ui); }
+        if (visible || game_inbox) && self.notifications.scope.is_some()
             && !auth_running
             && !self.notifications.friends_attempted
             && self.implemented("xbox-social-friends")
         {
             self.notifications.friends_attempted = true;
-            if !self
-                .pending
-                .values()
-                .any(|value| value == "xbox-social-friends")
-            {
+            if !self.pending.values().any(|value| value == "xbox-social-friends") {
                 let owner = self.notifications.scope.clone().unwrap();
-                if let Ok(id) = self.send(
-                    ui,
-                    wire,
-                    "xbox-social-friends",
-                    vec![],
-                    "notification-friends",
-                ) {
+                if let Ok(id) = self.send(ui, wire, "xbox-social-friends", vec![], "notification-friends") {
                     self.notifications.friends_request = Some((id, owner));
                 }
             }
@@ -114,20 +79,12 @@ impl Controller {
             || !self.implemented("xbox-social-inbox")
             || auth_running
             || self.notifications.inbox_request.is_some()
-            || (game_inbox
-                && self
-                    .pending
-                    .values()
-                    .any(|method| method == "xbox-social-inbox"))
-            || self
-                .notifications
-                .next
-                .is_some_and(|next| Instant::now() < next)
+            || self.pending.values().any(|method| method == "xbox-social-inbox")
+            || self.notifications.next.is_some_and(|next| Instant::now() < next)
         {
             return;
         }
-        self.notifications.next =
-            Some(Instant::now() + inbox_delay(game_inbox, self.notifications.inbox_failures));
+        self.notifications.next = Some(Instant::now() + inbox_delay(game_inbox, self.notifications.inbox_failures));
         let owner = self.notifications.scope.clone().unwrap();
         match self.send(ui, wire, "xbox-social-inbox", vec![], "notification-inbox") {
             Ok(id) => {
@@ -140,6 +97,32 @@ impl Controller {
                 self.paint(ui);
             }
         }
+    }
+
+    fn remember_focused_conversation(&mut self, ui: &App, focused: bool) -> bool {
+        if focused
+            && self.social_open
+            && self.social.tab == "chats"
+            && !self.social.choosing_chat
+            && !self.notifications_open
+            && self.dialog.is_none()
+            && self.picker.is_none()
+            && self.menu.is_none()
+            && !self.content.open
+            && !ui.get_shutdown_pending()
+            && !ui.get_booting()
+            && self.snapshot.child("auth").and_then(|v| v.flag("running")) != Some(true)
+            && self.notifications.account.is_some()
+            && self.social.identity == self.notifications.account
+        {
+            if let (Some(peer), Some(messages)) = (
+                self.social.selected.as_deref(),
+                self.social.conversation.as_ref(),
+            ) {
+                return self.notifications.viewed(peer, messages);
+            }
+        }
+        false
     }
     fn set_notice_inbox_schedule(&mut self, in_game: bool, ok: bool) {
         let failures = if ok {
@@ -160,6 +143,17 @@ impl Controller {
         ok: bool,
         result: &Value,
     ) {
+        self.notification_response_with(ui,wire,id,label,ok,result,|title, body| {
+            // Normal priority only. The desktop owns DND; do not emit
+            // a replacement window or sound when the portal declines.
+            let _ = crate::platform::notify_desktop(title, body);
+        });
+    }
+
+    fn notification_response_with(
+        &mut self, ui:&App, wire:&Wire, id:&str, label:&str, ok:bool, result:&Value,
+        desktop:impl FnMut(&str,&str),
+    ) {
         self.notifications.sync(&self.snapshot);
         if !self.notifications.accept(id, label == "notification-inbox") {
             return;
@@ -168,12 +162,14 @@ impl Controller {
             self.set_notice_inbox_schedule(self.game_notice_inbox_due(), ok);
             self.notifications.failed = !ok;
             if ok {
-                self.receive_game_notice_inbox(id, result);
+                let (visible,focused)=crate::app::notification_window_state(ui);
+                self.remember_focused_conversation(ui,visible && focused);
+                self.offer_message_alerts(id, result, chrono::Utc::now(), desktop);
                 self.notifications.inbox = Some(Json::from_value(result));
                 if self.social.identity == self.notifications.account {
                     self.social.inbox = self.notifications.inbox.clone();
                 }
-                if self.implemented("xbox-social-friends")
+                if (visible || self.game_notice_inbox_due()) && self.implemented("xbox-social-friends")
                     && (!self.game_notice_inbox_due() || self.notifications.friends.is_none())
                     && self.notifications.friends_request.is_none()
                     && self
@@ -207,6 +203,61 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn normal_message_toast_uses_current_owned_poll_even_when_minimized() {
+        use slint::platform::software_renderer::{MinimalSoftwareWindow,RepaintBufferType};
+        struct TestPlatform(std::rc::Rc<MinimalSoftwareWindow>);
+        impl slint::platform::Platform for TestPlatform {
+            fn create_window_adapter(&self)->Result<std::rc::Rc<dyn slint::platform::WindowAdapter>,slint::PlatformError> { Ok(self.0.clone()) }
+        }
+        slint::platform::set_platform(Box::new(TestPlatform(MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer)))).unwrap();
+        let ui=App::new().unwrap();
+        let (wire,frames)=Wire::capturing_for_tests();
+        let mut c=Controller::new(crate::i18n::Lang::new("en"));
+        c.implemented=vec!["xbox-social-inbox".into(),"xbox-social-friends".into()];
+        let poll=|c:&mut Controller| {
+            c.notifications.next=Some(Instant::now());
+            c.advance_notifications(&ui,&wire,false,false);
+        };
+        poll(&mut c);
+        assert!(frames.try_recv().is_err(),"No hidden polling for a signed-out process");
+        c.apply_snapshot(&ui,&json!({"settings":{"firstRunCompleted":true},"auth":{"stored":true,"username":"fixture"}}));
+        c.notifications.sync(&c.snapshot);
+        let next=|c:&mut Controller| {
+            poll(c);
+            let frame=frames.try_recv().unwrap();
+            let request:Value=serde_json::from_slice(&frame[4..]).unwrap();
+            assert_eq!(request["method"],"xbox-social-inbox");
+            assert_eq!(request["args"],json!([]));
+            request["id"].as_str().unwrap().to_owned()
+        };
+        let rows=|id|json!([{"type":"OneToOne","unread":true,"participants":["42"],"gamertag":"Fixture friend",
+            "lastMessage":{"id":id,"sender":"42","mine":false,"hidden":false,"text":"Private fixture preview",
+                "timestamp":(chrono::Utc::now()+chrono::TimeDelta::seconds(1)).to_rfc3339()}}]);
+        let delivered=std::cell::Cell::new(0);
+        let sink=|title:&str,body:&str| {
+            assert_eq!(title,"New Xbox message");assert_eq!(body,"From Fixture friend");
+            delivered.set(delivered.get()+1);
+        };
+        let reply=|c:&mut Controller,id:&str,inbox:&Value| {
+            wire.complete_request(id);
+            c.pending.remove(id);
+            c.pending_labels.remove(id);
+            c.notification_response_with(&ui,&wire,id,"notification-inbox",true,inbox,&sink);
+        };
+        let first=next(&mut c);
+        c.notification_response_with(&ui,&wire,"wrong-reply","notification-inbox",true,&rows("ignored"),&sink);
+        assert!(c.notifications.inbox.is_none());
+        reply(&mut c,&first,&rows("baseline"));
+        assert_eq!(delivered.get(),0);
+        assert_eq!(c.notifications.items(&c.snapshot).len(),1,"The silent baseline still populates the bell");
+        assert!(c.notifications.next.unwrap()>Instant::now()+Duration::from_secs(50));
+        let second=next(&mut c);reply(&mut c,&second,&rows("new"));
+        let repeat=next(&mut c);reply(&mut c,&repeat,&rows("new"));
+        assert_eq!(delivered.get(),1);
+        assert!(frames.try_recv().is_err(),"A hidden inbox poll must not add friends reads or any wire writes");
+    }
+
     #[test]
     fn game_notice_poll_uses_freshness_and_backs_off_without_affecting_desktop() {
         assert_eq!(inbox_delay(true, 0), crate::core_social::INBOX_FRESHNESS);

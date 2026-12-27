@@ -485,6 +485,22 @@ mod tests {
     }
 
     #[test]
+    fn party_device_and_relay_errors_resolve_by_message() {
+        for (text, key) in [
+            ("The Party microphone disconnected. Check the input device and turn the microphone on again.",
+             "social.party_microphone_disconnected"),
+            ("Xbox returned an invalid Party relay answer.", "social.party_invalid_relay_answer"),
+        ] {
+            assert_eq!(catalogs().messages.exact.get(text).map(String::as_str), Some(key));
+            assert_eq!(message("xx-YY", text), text);
+            assert_ne!(message("cs", text), text);
+            for language in interface_languages() {
+                assert_eq!(message(language, text), t(language, key, &[]));
+            }
+        }
+    }
+
+    #[test]
     fn native_followup_steam_error_resolves_by_message() {
         let text = "No Steam profile found. Open Steam, sign in, then try again.";
         let key = "native.no_steam_profile_found_open_steam_sign_in_bcfba0d690";

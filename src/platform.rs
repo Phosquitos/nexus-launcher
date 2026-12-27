@@ -313,6 +313,10 @@ pub(crate) fn notify_game_invite(title:&str,body:&str)->Result<u64,String> {
     notifications().ok_or_else(||"The notification worker could not be started.".to_string())?.game_invite(title,body)
 }
 
+pub(crate) fn notify_party_invite(title:&str,body:&str)->Result<u64,String> {
+    notifications().ok_or_else(||"The notification worker could not be started.".to_string())?.party_invite(title,body)
+}
+
 pub(crate) fn take_notification_activations()->Vec<notifications::Activation> {
     NOTIFICATIONS.with(|slot|slot.borrow().as_ref().map(|worker|worker.take_activations())).unwrap_or_default()
 }

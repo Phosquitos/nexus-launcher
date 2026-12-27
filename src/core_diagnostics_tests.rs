@@ -229,6 +229,63 @@ fn diagnostics_login_failure_keeps_only_a_fixed_typed_outcome() {
 }
 
 #[test]
+fn diagnostics_party_events_share_capacity_without_reassigning_pending_operations() {
+    let journal = Journal::default();
+    journal.begin("private-id", "login", &["login"]);
+    for _ in 0..36 {
+        journal.party_allocation_failure(crate::core_party_service::AllocationFailure::Timeout);
+    }
+    assert_eq!(journal.operation("private-id"), Some(1));
+    journal.observe(&json!({"kind":"response", "id":"private-id", "ok":true}));
+    let view = journal.read();
+    let text = view["content"].as_str().unwrap();
+    assert_eq!(view["truncated"], true);
+    assert_eq!(text.matches("party-allocation: timeout").count(), 35);
+    assert!(text.ends_with("UTC op=1 login: ok"));
+    assert!(!text.contains("private-id"));
+}
+
+#[test]
+fn diagnostics_party_allocation_is_readable_as_fixed_codes_in_the_bounded_journal() {
+    use crate::core_party_service::AllocationFailure::*;
+    let journal = Journal::default();
+    for (category, expected) in [(Timeout, "timeout"), (RpcUnconfirmed, "rpc-unconfirmed"),
+        (ReplyTooLarge, "reply-too-large"), (ReplyJson, "reply-json"), (ReplyEnvelope, "reply-envelope"),
+        (ReplyDocument, "reply-document"), (ReplyMetadata, "reply-metadata"),
+        (ReplyTransportEmpty, "reply-transport-empty"), (ReplyTransportField, "reply-transport-field"),
+        (TargetMismatch, "target-mismatch"),
+        (SelfUnconfirmed, "self-unconfirmed")] {
+        journal.party_allocation_failure(category);
+        let view = journal.read();
+        let last = view["content"].as_str().unwrap().lines().last().unwrap();
+        assert_eq!(last.split_once(' ').unwrap().1, format!("party-allocation: {expected}"));
+        assert_eq!(view["sessionOnly"], true);
+    }
+    for _ in 0..36 { journal.party_allocation_failure(Timeout); }
+    let view = journal.read();
+    assert_eq!(view["truncated"], true);
+    assert_eq!(view["content"].as_str().unwrap().lines().count(), 37);
+}
+
+#[test]
+fn diagnostics_party_relay_answer_records_only_fixed_codes_in_the_session_ring() {
+    use crate::core_party_media::RelayAnswerRejection::*;
+    let journal = Journal::default();
+    for (category, expected) in [(Size, "size"), (Json, "json"), (Type, "type"), (Status, "status"),
+        (Description, "sdp"), (CandidateList, "candidate-list"), (Candidate, "candidate"), (CandidateRoute, "candidate-route")] {
+        journal.party_relay_answer_rejection(category);
+        let view = journal.read();
+        assert_eq!(view["content"].as_str().unwrap().lines().last().unwrap().split_once(' ').unwrap().1,
+            format!("party-relay-answer: {expected}"));
+        assert_eq!(view["sessionOnly"], true);
+    }
+    for _ in 0..36 { journal.party_relay_answer_rejection(Json); }
+    let view = journal.read();
+    assert_eq!(view["truncated"], true);
+    assert_eq!(view["content"].as_str().unwrap().lines().count(), 37);
+}
+
+#[test]
 fn diagnostics_ring_still_limits_nonroutine_results() {
     let journal = Journal::default();
     for i in 0..80 {

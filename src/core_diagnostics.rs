@@ -47,11 +47,14 @@ struct Records {
 }
 impl Records {
     fn push(&mut self, op: u64, event: String) {
+        self.push_row(format!("{} UTC op={op} {event}", Utc::now().format("%H:%M:%S")));
+    }
+    fn push_row(&mut self, row: String) {
         if self.rows.len() >= 36 {
             self.rows.pop_front();
             self.truncated = true;
         }
-        self.rows.push_back(format!("{} UTC op={op} {event}", Utc::now().format("%H:%M:%S")));
+        self.rows.push_back(row);
     }
 }
 #[derive(Clone, Default)]
@@ -155,6 +158,46 @@ impl Journal {
                 format!("{method}: failed")
             };
             records.push(pending.op, row);
+        }
+    }
+    // Same bounded, in-memory diagnostics as the allowlisted request outcomes.
+    // This entry point cannot accept SDK output, identifiers or error text.
+    pub(crate) fn party_allocation_failure(&self, category: crate::core_party_service::AllocationFailure) {
+        if let Ok(mut records) = self.0.lock() {
+            records.push_row(format!("{} party-allocation: {}", Utc::now().format("%H:%M:%S"), category.code()));
+        }
+    }
+    pub(crate) fn party_relay_answer_rejection(&self, category: crate::core_party_media::RelayAnswerRejection) {
+        if let Ok(mut records) = self.0.lock() {
+            records.push_row(format!("{} party-relay-answer: {}", Utc::now().format("%H:%M:%S"), category.code()));
+        }
+    }
+    pub(crate) fn party_voice_setup_failure(&self, category: crate::core_party_session::SetupDiagnostic) {
+        let (stage, family, confirmed) = category.codes();
+        if let Ok(mut records) = self.0.lock() {
+            records.push_row(format!("{} party-voice-setup: {stage} {family} {confirmed}", Utc::now().format("%H:%M:%S")));
+        }
+    }
+    pub(crate) fn party_tx(&self, summary: Option<[u8; 23]>) {
+        let status = summary.and_then(|data| {
+            let count = |at: usize| u32::from_le_bytes(data[at..at + 4].try_into().unwrap());
+            let (packets, active, observed, sent, bytes) = (count(1), count(7), count(11), count(15), count(19));
+            let direction = ["unknown", "inactive", "recvonly", "sendonly", "sendrecv"].get(data[5] as usize)?;
+            if data[0] == 0 && packets == 0 && active == 0 && observed == 0 && data[6] == 0 && sent == 0 && bytes == 0 {
+                return Some(format!("mic-off direction={direction}"));
+            }
+            if !(1..=3).contains(&data[0]) || data[5] < 3 || active > observed { return None; }
+            let input = match data[0] { 1 => "unobserved", 2 => "below-threshold", _ => "signal" };
+            let outbound = match data[6] {
+                0 if sent == 0 && bytes == 0 => "unknown".to_owned(),
+                1 | 2 if data[6] == 1 || sent > 0 => format!("{sent} outbound-bytes={bytes}"),
+                _ => return None,
+            };
+            let rr = if data[6] == 2 { "advanced" } else { "unknown" };
+            Some(format!("input={input} post-valve-rtp={packets} direction={direction} encoder-active={active}/{observed} outbound-rtp={outbound} rr={rr}"))
+        }).unwrap_or_else(|| "unavailable".to_owned());
+        if let Ok(mut records) = self.0.lock() {
+            records.push_row(format!("{} party-tx: {status}", Utc::now().format("%H:%M:%S")));
         }
     }
     pub fn read(&self) -> Value {

@@ -26,6 +26,7 @@ pub const MAX_PENDING: usize = 8;
 pub(crate) enum Activation {
     ShowLauncher,
     OpenFriends(u64),
+    OpenParty(u64),
 }
 
 impl Activation {
@@ -33,6 +34,7 @@ impl Activation {
         match self {
             Self::ShowLauncher => "show-launcher",
             Self::OpenFriends(_) => "open-friends",
+            Self::OpenParty(_) => "open-party",
         }
     }
 }
@@ -42,6 +44,7 @@ enum Kind {
     Normal,
     CloudWarning,
     GameInvite,
+    PartyInvite,
 }
 impl Kind {
     fn activation(self, id: u64) -> Option<Activation> {
@@ -49,6 +52,7 @@ impl Kind {
             Self::Normal => None,
             Self::CloudWarning => Some(Activation::ShowLauncher),
             Self::GameInvite => Some(Activation::OpenFriends(id)),
+            Self::PartyInvite => Some(Activation::OpenParty(id)),
         }
     }
 }
@@ -118,6 +122,10 @@ impl Notifications {
 
     pub(crate) fn game_invite(&self, title: &str, body: &str) -> Result<u64, String> {
         self.queue(title, body, Kind::GameInvite)
+    }
+
+    pub(crate) fn party_invite(&self, title: &str, body: &str) -> Result<u64, String> {
+        self.queue(title, body, Kind::PartyInvite)
     }
 
     pub(crate) fn take_activations(&self) -> Vec<Activation> {
@@ -271,6 +279,14 @@ async fn deliver(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn party_invitation_and_game_invitation_have_distinct_navigation_actions() {
+        assert_eq!(Kind::PartyInvite.activation(7), Some(Activation::OpenParty(7)));
+        assert_eq!(Kind::GameInvite.activation(7), Some(Activation::OpenFriends(7)));
+        assert_eq!(Activation::OpenParty(7).action(), "open-party");
+        assert_ne!(Activation::OpenParty(7).action(), Activation::OpenFriends(7).action());
+    }
 
     #[test]
     fn rejects_out_of_bounds_and_bounded_queue() {
