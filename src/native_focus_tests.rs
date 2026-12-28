@@ -3150,6 +3150,79 @@ fn compiled_social_merged_footer_keeps_selector_and_chat_paths() {
 }
 
 #[test]
+fn friend_pin_social_thread_intents_consume_expire_and_switch() {
+    use serde_json::json;
+    use slint::Model;
+    use crate::domain::json::Json;
+    let window=MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    let clock=Rc::new(Cell::new(Duration::ZERO));
+    slint::platform::set_platform(Box::new(ScenePlatform{window:window.clone(),clock:clock.clone()})).unwrap();
+    let ui=crate::generated::App::new().unwrap();
+    window.set_size(PhysicalSize::new(1280,900));ui.show().unwrap();
+    let mut c=Controller::new(crate::i18n::Lang::new("cs"));
+    let (wire,frames)=crate::wire::Wire::capturing_for_tests();
+    c.implemented.push(crate::core_game_invite::ACCEPT.into());
+    let now=chrono::Utc::now().timestamp_millis();
+    let notice="a".repeat(32);
+    let preview=json!({"noticeId":notice,"sender":"Lišák","avatarKey":crate::core_game_invite::preview_avatar_key("fixture",&notice,"88"),"until":now+30000,"expires":now+600000});
+    let mut snapshot=json!({"settings":{"firstRunCompleted":true,"interfaceLanguage":"cs"},"auth":{"stored":true,"username":"fixture"},
+        "games":[{"id":"demo","title":"Fixture Game"}],"gameOperation":{"id":"fixture-op","kind":"launch","status":"running","offline":false,"gameId":"demo","invitePreviews":[preview]}});
+    c.apply_snapshot(&ui,&snapshot);
+    c.social_open=true;c.social.identity=Some("fixture".into());c.social.tab="friends".into();
+    c.social.friends=Some(Json::from_value(&json!([{"xuid":"77","gamertag":"Klára","online":true,"presence":"Online"},
+        {"xuid":"22","gamertag":"ModrýBod","online":true,"presence":"Online"},{"xuid":"88","gamertag":"Lišák","online":true},
+        {"xuid":"99","gamertag":"Jirka","online":false,"presence":"Offline"}])));
+    c.social.inbox=Some(Json::from_value(&json!([{"id":"thread","type":"OneToOne","participants":["88"],"gamertag":"Lišák","lastMessage":{"text":"Ahoj"}}])));
+    snapshot["gameOperation"]["invitePreviews"]=json!([]);
+    c.apply_snapshot(&ui,&snapshot);c.paint(&ui);
+    let first=||ui.get_social_people().row_data(0).unwrap();
+    assert_eq!(first().xuid,"88");assert_eq!(first().conversation,"thread");assert!(first().pinned && first().invite.id.is_empty());
+    assert_eq!(ui.get_social_inbox().row_count(),0);assert_eq!(ui.get_social_people().row_count(),4);
+    assert_eq!(first().invite.detail,"Zve tě do hry Fixture Game");
+    c.social.search="Lišák".into();c.paint(&ui);assert_eq!(ui.get_social_inbox().row_count(),1);
+    c.social.search.clear();c.paint(&ui);
+    let intent=|c:&mut Controller,name:&str,id:&str,value:&str|c.intent(&ui,&wire,"fixture",&crate::domain::connection::Connection::Ready,name,id,value);
+    intent(&mut c,"social-open-inbox","thread","77");assert!(c.social.selected.is_none());
+    intent(&mut c,"social-open-inbox","other","88");assert!(c.social.selected.is_none());
+    intent(&mut c,"social-open-inbox","thread","88");assert_eq!(c.social.selected.as_deref(),Some("88"));
+    assert_eq!(c.social.tab,"chats");c.social.tab="friends".into();c.social.selected=None;c.paint(&ui);
+    assert!(frames.try_recv().is_err());
+    let live="12345678-1234-1234-1234-123456789abc";
+    snapshot["gameOperation"]["incomingInvites"]=json!([{"id":live,"senderXuid":"88","sender":"Lišák","noticeId":notice,"expires":now+600000}]);
+    c.apply_snapshot(&ui,&snapshot);assert!(first().pinned);assert_eq!(first().invite.id,live);
+    assert_eq!(ui.get_social_incoming_invites().row_count(),0);
+    let second="b".repeat(32);
+    snapshot["gameOperation"]["invitePreviews"]=json!([preview,{"noticeId":second,"sender":"Lišák","avatarKey":crate::core_game_invite::preview_avatar_key("fixture",&second,"88"),"until":now+30000,"expires":now+700000}]);
+    c.apply_snapshot(&ui,&snapshot);
+    intent(&mut c,"social-runtime-invite-accept",live,"wrong");assert_eq!(first().invite.id,live);
+    intent(&mut c,"social-runtime-invite-accept",live,"fixture-op");
+    assert!(first().pinned);assert_eq!(first().xuid,"88");assert!(first().invite.id.is_empty());
+    let frame=frames.try_recv().unwrap();let req:serde_json::Value=serde_json::from_slice(&frame[4..]).unwrap();
+    assert_eq!(req["args"],json!(["fixture-op","fixture",live]));
+    let id=req["id"].as_str().unwrap();wire.complete_request(id);
+    c.response(&ui,&wire,id,true,&json!({}),None);
+    assert!(!ui.get_social_invite_failure().is_empty());
+    c.apply_snapshot(&ui,&snapshot);assert!(first().invite.id.is_empty());
+    intent(&mut c,"social-runtime-invite-accept",live,"fixture-op");assert!(frames.try_recv().is_err());
+    snapshot["gameOperation"]["invitePreviews"]=json!([]);
+    c.expire_friend_invites(&ui,now+700001);assert_eq!(first().xuid,"77");assert_eq!(ui.get_social_inbox().row_count(),1);
+    snapshot["gameOperation"]["invitePreviews"]=json!([preview]);
+    c.apply_snapshot(&ui,&snapshot);assert!(!first().pinned);
+    let another="12345678-1234-1234-1234-123456789def";
+    snapshot["gameOperation"]["incomingInvites"]=json!([{"id":another,"senderXuid":"88","sender":"Lišák","noticeId":second,"expires":now+700000}]);
+    c.apply_snapshot(&ui,&snapshot);assert_eq!(first().invite.id,another);
+    intent(&mut c,"social-runtime-invite-accept",another,"fixture-op");assert!(!first().pinned);
+    let frame=frames.try_recv().unwrap();let req:serde_json::Value=serde_json::from_slice(&frame[4..]).unwrap();
+    let id=req["id"].as_str().unwrap();wire.complete_request(id);
+    c.response(&ui,&wire,id,false,&serde_json::Value::Null,Some(&json!({"code":"GAME_INVITE_UNAVAILABLE","message":"This invitation expired or was already accepted."})));
+    c.apply_snapshot(&ui,&snapshot);assert!(!first().pinned);assert!(!ui.get_social_invite_failure().is_empty());
+    intent(&mut c,"social-person-menu","77","");assert_eq!(c.social.profile_target,"77");assert_eq!(ui.get_social_tab(),"profile");
+    snapshot["auth"]["username"]=json!("other");snapshot["gameOperation"]["incomingInvites"]=json!([]);
+    c.apply_snapshot(&ui,&snapshot);assert!(c.friend_invitations(["88"].into_iter()).is_empty());
+    assert!(frames.try_recv().is_err());
+}
+
+#[test]
 fn compiled_runtime_invite_rows_activate_only_the_current_owned_game() {
     use serde_json::{json,Value};
     use slint::{Model,platform::{PointerEventButton,WindowEvent}};
@@ -3196,7 +3269,8 @@ fn compiled_runtime_invite_rows_activate_only_the_current_owned_game() {
     let read=||->Value{let bytes=requests.try_recv().expect("click did not emit IPC");serde_json::from_slice(&bytes[4..]).unwrap()};
     let respond=|request:&Value,ok:bool,result:&Value|{
         let id=request["id"].as_str().unwrap();wire.complete_request(id);
-        controller.borrow_mut().response(&ui,&wire,id,ok,result,None);
+        let refusal=json!({"code":"GAME_INVITE_UNAVAILABLE","message":"The game is not ready to accept an invitation."});
+        controller.borrow_mut().response(&ui,&wire,id,ok,result,(!ok).then_some(&refusal));
     };
     let mut sent=Vec::new();
     controller.borrow_mut().notify_incoming_invites(|title,body|{
@@ -3240,6 +3314,7 @@ fn compiled_runtime_invite_rows_activate_only_the_current_owned_game() {
     let rect=controller.borrow().registry.rect(first.focus_id).unwrap();
     crate::app::activate_scene_control(&ui,first.focus_id,rect);
     let from_chat=read(); assert_eq!(from_chat["method"],METHOD); assert_eq!(from_chat["args"],json!(["operation-one","player",FIRST]));
+    assert!(!ui.get_social_chat_invites().iter().any(|r|r.id==FIRST));
     ui.invoke_intent("social-runtime-chat-invite-accept".into(),FIRST.into(),"operation-one".into());
     assert!(requests.try_recv().is_err(),"pending invitation is shared with the Friends pane");
     respond(&from_chat,false,&Value::Null);
@@ -3254,6 +3329,7 @@ fn compiled_runtime_invite_rows_activate_only_the_current_owned_game() {
     ui.window().dispatch_event(WindowEvent::PointerPressed{position,button:PointerEventButton::Left});
     ui.window().dispatch_event(WindowEvent::PointerReleased{position,button:PointerEventButton::Left});
     let click=read();assert_eq!(click["method"],METHOD);assert_eq!(click["args"],json!(["operation-one","player",FIRST]));
+    assert!(!ui.get_social_incoming_invites().iter().any(|r|r.id==FIRST));
     ui.invoke_intent("social-runtime-invite-accept".into(),SECOND.into(),"operation-one".into());
     assert!(requests.try_recv().is_err(),"pending action must not replay or accept a different invite");
     frame();assert!(controller.borrow().registry.rect(first.focus_id).is_none());
@@ -3294,18 +3370,29 @@ fn compiled_runtime_invite_rows_activate_only_the_current_owned_game() {
     assert_eq!(preview["method"], crate::core_social::GAME_INBOX_PREVIEW);
     let mailbox = json!([
         {"senderXuid":"88","sender":"Ada","titleId":"123","title":"Fixture game","expires":expires},
+        {"senderXuid":"88","sender":"Ada","titleId":"123","title":"Preview only","expires":expires,"previewOnly":true},
         {"senderXuid":"99","sender":"Ben","titleId":"123","title":"Do not show in Ada's chat","expires":expires},
         {"senderXuid":"88","sender":"Ada","titleId":"456","title":"Expired game","expires":0}
     ]);
     respond(&preview, true, &mailbox); frame();
     let rows = ui.get_social_chat_invites();
-    assert_eq!(rows.row_count(), 1);
+    assert_eq!(rows.row_count(), 2);
     let preview_card = rows.row_data(0).unwrap();
+    assert!(preview_card.preview_hint.is_empty());
+    assert!(rows.row_data(1).unwrap().preview_hint.contains("live invite"));
     assert_eq!(preview_card.title, "Fixture game");
     assert!(preview_card.id.is_empty() && !preview_card.enabled);
     assert!(requests.try_recv().is_err(), "Reading a chat preview is not permission to start or join a game");
     fixture["gameOperation"]["status"] = "running".into();
     fixture["gameOperation"]["inviteInboxTitle"] = "123".into();
+    let live=fixture["gameOperation"]["incomingInvites"].take();
+    fixture["gameOperation"]["incomingInvites"]=json!([]);
+    apply(&fixture); frame();
+    let waiting=ui.get_social_chat_invites();
+    assert_eq!(waiting.row_count(),1);
+    let hint=waiting.row_data(0).unwrap();
+    assert!(hint.id.is_empty() && !hint.enabled && hint.preview_hint.contains("live invite"));
+    fixture["gameOperation"]["incomingInvites"]=live;
     apply(&fixture); frame();
     let active = ui.get_social_chat_invites();
     assert_eq!(active.row_count(), 1, "A verified running title replaces its mailbox preview");

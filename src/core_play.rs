@@ -911,7 +911,7 @@ impl Session {
     pub(crate) fn apply_invite_inbox(&self, operation: &str, player: &str, raw: Option<&Value>, auth: &Value) {
         if self.operation_id() != Some(operation) || self.finalizing || self.settled { return; }
         if let Some((_, bridge)) = self.invitation.as_ref().filter(|(owner, _)| owner.player == player && owner.current(auth)) {
-            bridge.apply_inbox(raw);
+            bridge.apply_inbox(raw, player);
         }
     }
     pub(crate) fn apply_invite_identity(
@@ -945,6 +945,9 @@ impl Session {
     pub(crate) fn accept_game_invite(&mut self, operation: &str, player: &str, invitation: &str, auth: &Value) -> io::Result<()> {
         self.owned_invitation(operation, player, auth)?.accept(invitation)
     }
+    pub(crate) fn finish_players(&mut self, operation:&str, player:&str, id:&str, selection:Option<&str>, auth:&Value)->io::Result<()> {
+        self.owned_invitation(operation,player,auth)?.finish_players(id,selection)
+    }
     pub(crate) fn game_invite_picker_action(&mut self, operation:&str, player:&str, invitation:&str, recipient:Option<&str>, auth:&Value)->io::Result<()> {
         self.owned_invitation(operation,player,auth)?.picker_action(invitation,recipient)
     }
@@ -976,8 +979,9 @@ impl Session {
         self.invitation.take();
     }
     pub(crate) fn projection(&self) -> Value {
+        let (live, previews) = self.invitation.as_ref().map(|(_, bridge)| bridge.invite_views()).unwrap_or_default();
         json!({"id":self.operation_id(),"requestId":self.request_id,"steamGameId":self.runtime.shared.as_ref().and_then(|(plan,_)|plan.steam.as_ref().map(|steam|steam.game_id())),"gameId":self.id,"kind":"launch","guideProcess":self.guide_process.filter(|_|!self.finalizing&&!self.settled).map(crate::guide_process::GuideProcess::value),"status":if self.finalizing{"finalizing"}else{"running"},"phase":if self.finalizing {if self.offline {"Finishing the offline game session..."} else {"Finishing the game session and cloud service..."}}
-            else if self.offline {"Running with offline license checks."} else {"Game session is active."},"offline":self.offline,"achievementNotices":self.can_show_achievements(),"runtimeRoot":self.runtime.path,"compatibilityDataPath":self.compat,"cloudSaveWarning":self.warning(),"cloudSaveWarningKind":self.diagnostics.diagnostics.status(),"cloudSaveReason":self.diagnostics.diagnostics.reason(),"cloudSaveErrorCode":self.diagnostics.diagnostics.error_code(),"cloudSession":self.cloud_session,"languageWarning":self.language_warning(),"inviteState":self.invite_state(),"inviteInboxTitle":self.invitation.as_ref().and_then(|(_,bridge)|bridge.inbox_title()),"incomingInvites":self.invitation.as_ref().map_or_else(Vec::new,|(_,bridge)|bridge.incoming()),"invitePickerRequests":self.invitation.as_ref().map_or_else(Vec::new,|(_,bridge)|bridge.picker_requests())})
+            else if self.offline {"Running with offline license checks."} else {"Game session is active."},"offline":self.offline,"achievementNotices":self.can_show_achievements(),"runtimeRoot":self.runtime.path,"compatibilityDataPath":self.compat,"cloudSaveWarning":self.warning(),"cloudSaveWarningKind":self.diagnostics.diagnostics.status(),"cloudSaveReason":self.diagnostics.diagnostics.reason(),"cloudSaveErrorCode":self.diagnostics.diagnostics.error_code(),"cloudSession":self.cloud_session,"languageWarning":self.language_warning(),"inviteState":self.invite_state(),"inviteInboxTitle":self.invitation.as_ref().and_then(|(_,bridge)|bridge.inbox_title()),"incomingInvites":live,"invitePreviews":previews,"invitePickerRequests":self.invitation.as_ref().map_or_else(Vec::new,|(_,bridge)|bridge.picker_requests())})
     }
     pub(crate) fn terminal_projection(&self, exit: ExitStatus) -> Value {
         let mut terminal = self.projection();

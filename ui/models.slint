@@ -296,7 +296,19 @@ export struct GalleryThumb {
     focus-id: int,
 }
 
+export struct RuntimeInviteRow {
+    id: string,
+    preview-hint: string,
+    title: string,
+    detail: string,
+    focus-id: int,
+    enabled: bool,
+}
+
 export struct SocialPerson {
+    invite: RuntimeInviteRow,
+    pinned: bool,
+    conversation: string,
     xuid: string,
     gamertag: string,
     initial: string,
@@ -399,14 +411,6 @@ export struct InviteRow {
     action: string,
     expired: bool,
     focus-id: int,
-}
-
-export struct RuntimeInviteRow {
-    id: string,
-    title: string,
-    detail: string,
-    focus-id: int,
-    enabled: bool,
 }
 
 export struct RuntimePickerRow {

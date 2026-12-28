@@ -26,8 +26,8 @@ fn guide_x11_local_displays_and_monitor_bounds() {
     };
     assert!(output.contains(-1, 100));
     assert!(!output.contains(0, 100));
-    assert_eq!(output.box_for(Side::Left, false), (-1256, 64, 328, 433));
-    assert_eq!(output.box_for(Side::Right, true), (-784, 64, 760, 433));
+    assert_eq!(output.box_at(Side::Left, false, Placement::default(), false), (-1256, 64, 328, 433));
+    assert_eq!(output.box_at(Side::Right, true, Placement::default(), false), (-784, 64, 760, 433));
     assert_eq!(
         Monitor {
             x: 0,
@@ -35,9 +35,25 @@ fn guide_x11_local_displays_and_monitor_bounds() {
             w: 380,
             h: 460
         }
-        .box_for(Side::Right, true),
+        .box_at(Side::Right, true, Placement::default(), false),
         (24, 24, 332, 412)
     );
+}
+
+#[test]
+fn guide_game_picker_x11_uses_monitor_origin_and_clamped_size() {
+    let p = Placement { edge: 82, top: 55 };
+    for side in [Side::Left, Side::Right] {
+        for (m, expected) in [
+            (Monitor { x: -1280, y: 40, w: 1280, h: 800 }, (-804, 223, 328, 433)),
+            (Monitor { x: 1920, y: -300, w: 2561, h: 1440 }, (3036, 203, 328, 433)),
+            (Monitor { x: 80, y: 90, w: 320, h: 400 }, (104, 114, 272, 352)),
+        ] {
+            let normal = m.box_at(side, false, p, false);
+            assert_eq!(m.box_at(side, false, p, true), expected);
+            assert_eq!(m.box_at(side, false, p, false), normal);
+        }
+    }
 }
 
 #[test]

@@ -667,9 +667,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             let connected = !host_for_tick.close_requested.get() && *host_for_tick.connection.borrow() == Connection::Ready;
             controller.advance_toast(&ui, std::time::Instant::now());
             controller.advance_guide_shortcut(&ui, connected);
+            controller.expire_friend_invites(&ui,chrono::Utc::now().timestamp_millis());
             controller.advance_guide(&ui, &host_for_tick.wire, connected);
             let (launcher_visible, launcher_foreground) = notification_window_state(&ui);
             controller.advance_game_notices(connected, launcher_foreground);
+            if connected && !launcher_foreground { controller.open_released_invitation(&ui); }
             if connected {
                 controller.notify_incoming_invites(|title,body|crate::platform::notify_game_invite(title,body).ok());
                 controller.notify_party_invites(launcher_visible, |title,body|crate::platform::notify_party_invite(title,body).ok());

@@ -112,6 +112,7 @@ struct PartyRecipient {
 
 pub(super) struct Guide {
     scope: Scope,
+    pub(super) picker_owned: bool,
     worker: Worker,
     panel: Panel,
     profile_visit: Option<profile::Visit>,
@@ -158,6 +159,7 @@ impl Guide {
     fn new(scope: Scope, worker: Worker, panel: Panel) -> Self {
         Self {
             scope,
+            picker_owned: false,
             worker,
             panel,
             profile_visit: None,
@@ -594,8 +596,45 @@ impl Controller {
             self.paint(ui);
             return;
         }
+        self.start_guide(ui, scope, false);
+    }
+    fn can_reveal_invite(&self, scope: &Scope) -> bool {
+        self.guide.as_ref().is_none_or(|g| {
+            &g.scope == scope && !g.worker.stopping() && !g.worker.finished() && !g.picker_owned
+                && g.panel.game_dialog.is_none() && g.inputs.is_none() && g.party_recipient.is_none()
+                && g.party_draft.is_none() && g.panel.recipient.visit == 0 && g.profile_visit.is_none()
+                && g.panel.chat.is_none() && g.send_request.is_none()
+                && g.directory.list == super::people_controller::List::Friends
+        })
+    }
+    fn reveal_invite(&mut self, ui: &App, token: i32) {
+        let Some(scope) = self.guide_scope().filter(|s| self.can_reveal_invite(s)) else { return };
+        if self.guide.is_none() { self.start_guide(ui, scope, false); }
+        let Some(g) = self.guide.as_mut() else { return };
+        if g.panel.inbox.open { g.hide_inbox(); }
+        g.panel.party.open = false;
+        g.panel.reveal_invite = token;
+        g.panel.reveal_epoch = g.panel.reveal_epoch.wrapping_add(1);
+        g.order_friends();
+        self.update_guide_incoming();
+        if let Some(g) = &self.guide { g.worker.show(g.panel.clone()); }
+    }
+    pub(super) fn open_picker_guide(&mut self, ui: &App) {
+        if self.guide.is_none() {
+            if let Some(scope) = self.guide_scope() {
+                self.start_guide(ui, scope, true);
+            }
+        }
+    }
+    fn start_guide(&mut self, ui: &App, scope: Scope, picker_owned: bool) {
         let lang = &self.lang;
         let panel = Panel {
+            // Map the game picker in its final position even before the first frame.
+            game_dialog: if picker_owned {
+                self.game_dialog(&self.recipient_options(), &Default::default())
+            } else {
+                None
+            },
             heading: lang.t("ui.friends_bd104d1"),
             close_label: lang.t("native.back_to_game_ed25d3fc83"),
             binding: match &self.guide_shortcut.status {
@@ -641,7 +680,9 @@ impl Controller {
             process,
         ) {
             Ok(worker) => {
-                self.guide = Some(Guide::new(scope, worker, panel));
+                let mut guide = Guide::new(scope, worker, panel);
+                guide.picker_owned = picker_owned;
+                self.guide = Some(guide);
             }
             Err(error) => {
                 eprintln!("[nexus-overlay] renderer could not start: {error}");
@@ -666,6 +707,7 @@ impl Controller {
             guide.party_error.clear();
             guide.panel.incoming.clear();
             guide.panel.outgoing.clear();
+            guide.panel.game_dialog = None;
             guide.panel.recipients.clear();
             guide.outgoing_tokens.clear();
             guide.panel.incoming_failure.clear();
@@ -913,8 +955,22 @@ impl Controller {
             .unwrap_or("unsupported-runtime")
     }
 
-    fn update_guide_incoming(&mut self) {
-        let rows = self
+    pub(super) fn update_guide_incoming(&mut self) {
+        let Some(g) = self.guide.as_ref().filter(|g|g.worker.mapped()) else {return};
+        let preferred = g.panel.reveal_invite;
+        let mut pins = self.friend_invitations_for(g.all_friends.iter().filter_map(|p|g.peers.get(&p.token))
+            .filter(|id|!g.relationship_blocked.contains(*id)).map(String::as_str), preferred);
+        let mut pinned = HashMap::new();
+        if !pins.is_empty() {
+            let target = g.all_friends.iter().find(|p| preferred > 0 && g.peers.get(&p.token)
+                .and_then(|id|pins.get(id)).is_some_and(|row|row.focus_id == preferred));
+            for person in target.into_iter().chain(&g.all_friends) {
+                let Some(row) = g.peers.get(&person.token).and_then(|id|pins.remove(id)) else {continue};
+                pinned.insert(person.token, IncomingInvite { token:row.focus_id, title:row.title.to_string(),detail:row.detail.to_string(),enabled:row.enabled });
+                if pinned.len() == 40 { break; }
+            }
+        }
+        let mut rows = self
             .incoming_invite_rows()
             .into_iter()
             .map(|offer| IncomingInvite {
@@ -924,13 +980,21 @@ impl Controller {
                 enabled: offer.enabled,
             })
             .collect::<Vec<_>>();
+        if preferred > 0 { rows.sort_by_key(|r| r.token != preferred); }
         let chat_rows = self.guide.as_ref()
             .and_then(|guide| guide.panel.chat.as_ref().and_then(|chat| guide.chat_peer(chat.token)))
             .map_or_else(Vec::new, |peer| self.invite_rows_for(Some(peer)))
             .into_iter().map(|row| IncomingInvite { token: row.focus_id, title: row.title.to_string(), detail: row.detail.to_string(), enabled: row.enabled }).collect::<Vec<_>>();
         let failure = self.incoming_invite_failure();
         if let Some(guide) = self.guide.as_mut().filter(|g| g.worker.mapped()) {
-            if guide.panel.incoming != rows || guide.panel.chat_incoming != chat_rows || guide.panel.incoming_failure != failure {
+            if !rows.iter().any(|r|r.token == preferred) { guide.panel.reveal_invite = 0; }
+            let changed = guide.panel.friend_invites != pinned;
+            if changed {
+                guide.panel.friend_invites = pinned;
+                guide.order_friends();
+                guide.sync_friend_avatars();
+            }
+            if changed || guide.panel.incoming != rows || guide.panel.chat_incoming != chat_rows || guide.panel.incoming_failure != failure {
                 guide.panel.incoming = rows;
                 guide.panel.chat_incoming = chat_rows;
                 guide.panel.incoming_failure = failure;
@@ -941,6 +1005,8 @@ impl Controller {
 
     fn update_guide_outgoing(&mut self) {
         let options = self.recipient_options();
+        let avatars = self.guide.iter().flat_map(|g| g.peers.iter()).map(|(&token,id)| (id.clone(),token)).collect();
+        let dialog = self.game_dialog(&options, &avatars);
         let rows = self.runtime_picker_rows(&options);
         let failure = self.runtime_picker_failure();
         let labels = if rows.is_empty() {
@@ -984,11 +1050,12 @@ impl Controller {
             })
             .collect::<Vec<_>>();
         guide.outgoing_tokens = tokens;
-        if guide.panel.outgoing != outgoing
+        if guide.panel.game_dialog != dialog || guide.panel.outgoing != outgoing
             || guide.panel.recipients != labels
             || guide.panel.outgoing_failure != failure
             || guide.panel.cancel_label != cancel_label
         {
+            guide.panel.game_dialog = dialog;
             guide.panel.outgoing = outgoing;
             guide.panel.recipients = labels;
             guide.panel.outgoing_failure = failure;
@@ -1326,6 +1393,17 @@ impl Controller {
     }
 
     fn guide_action(&mut self, ui: &App, wire: &Wire, action: Action) {
+        if let Some(dialog) = self.guide.as_ref().and_then(|g| g.panel.game_dialog.as_ref()) {
+            if self.guide_mapped() && dialog.enabled {
+                match action {
+                    Action::GameSearch(id, query) if id == dialog.id => self.dialog_query(&id, query),
+                    Action::GamePick(id, index) if id == dialog.id && (index == -1 || index == -2 && dialog.valid || dialog.people.iter().any(|r| r.0 == index)) => self.dialog_action(ui, wire, &id, index),
+                    _ => (),
+                }
+            }
+            return;
+        }
+        if matches!(action, Action::GameSearch(..) | Action::GamePick(..)) { return; }
         if self.guide.as_ref().is_some_and(|g| g.inputs.is_some()) && !matches!(action,Action::Party(_)) { return; }
         if self.guide_profile_party_action(ui, wire, &action)
             || self.guide_directory_action(&action)
@@ -1701,7 +1779,7 @@ impl Controller {
                 guide.all_friends = friends.people;
                 guide.peers = friends.peers;
                 guide.friend_avatar_urls = friends.avatar_urls;
-                guide.panel.people = guide.all_friends.iter().take(40).cloned().collect();
+                guide.order_friends();
                 guide.revoke_removed_profile();
                 guide.replace_recipient_friends(lang);
                 if !guide
@@ -1835,6 +1913,22 @@ impl Guide {
             return None;
         }
         self.friend_avatar_urls.get(peer).map(String::as_str)
+    }
+
+    fn order_friends(&mut self) {
+        let invited = |p:&&Person| self.panel.friend_invites.contains_key(&p.token);
+        let mut people: Vec<_> = self.all_friends.iter().filter(invited)
+            .chain(self.all_friends.iter().filter(|p| !invited(p))).take(40).cloned().collect();
+        if self.panel.reveal_invite > 0 {
+            if let Some(index) = people.iter().position(|p| self.panel.friend_invites.get(&p.token)
+                .is_some_and(|r|r.token == self.panel.reveal_invite)) { people[..=index].rotate_right(1); }
+        }
+        for token in [Some(self.panel.selected),self.panel.chat.as_ref().map(|c|c.token)].into_iter().flatten() {
+            if !people.iter().any(|p|p.token==token) {
+                if let Some(person)=self.all_friends.iter().find(|p|p.token==token) { people.push(person.clone()); }
+            }
+        }
+        self.panel.people = people;
     }
 
     /// The validated Friends source for one roster row, or `None` when the row
@@ -1995,6 +2089,113 @@ impl Guide {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn friend_pin_guide_full_roster_consumes_on_dispatch_only() {
+        use slint::{ComponentHandle,Model};
+        use slint::platform::software_renderer::{MinimalSoftwareWindow,RepaintBufferType};
+        struct TestPlatform(std::rc::Rc<MinimalSoftwareWindow>);
+        impl slint::platform::Platform for TestPlatform {
+            fn create_window_adapter(&self)->Result<std::rc::Rc<dyn slint::platform::WindowAdapter>,slint::PlatformError> { Ok(self.0.clone()) }
+        }
+        slint::platform::set_platform(Box::new(TestPlatform(MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer)))).unwrap();
+        let ui=App::new().unwrap();ui.show().unwrap();
+        let mut c=Controller::new(crate::i18n::Lang::new("en"));
+        let (wire,frames)=Wire::capturing_for_tests();
+        c.implemented.extend([FRIENDS.into(),crate::core_game_invite::ACCEPT.into()]);
+        c.guide_display.status=crate::native_overlay::DisplayCapability::Ready;
+        let now=chrono::Utc::now().timestamp_millis();
+        let key="a".repeat(32);
+        let preview=json!({"sender":"Same","noticeId":key,"until":now+30000,"expires":now+600000,
+            "avatarKey":crate::core_game_invite::preview_avatar_key("fixture",&key,"45")});
+        let mut data=json!({"settings":{"firstRunCompleted":true},"auth":{"stored":true,"username":"fixture"},
+            "games":[{"id":"demo","title":"Fixture"}],"gameOperation":{"kind":"launch","status":"running","id":"demo-run","gameId":"demo","offline":false,"invitePreviews":[preview]}});
+        c.apply_snapshot(&ui,&data);
+        c.social_open=true;c.social.tab="friends".into();c.social.identity=Some("fixture".into());
+        let rows: Vec<_>=(1..=45).map(|id|json!({"gamertag":"Same","xuid":id.to_string(),"online":id<45})).collect();
+        c.social.friends=Some(crate::domain::json::Json::from_value(&json!(rows)));
+        let mut guide=Guide::new(c.guide_scope().unwrap(),Worker::fixture_mapped(),Panel::default());
+        let projection=people_with_limit(&rows,&guide.peers,&mut guide.next_token,2000);
+        guide.peers=projection.peers;guide.all_friends=projection.people;
+        let selected=guide.all_friends[1].token;let first=guide.all_friends[0].token;let target=guide.all_friends[44].token;
+        guide.panel.selected=selected;guide.order_friends();c.guide=Some(guide);
+        c.update_guide_incoming();c.paint(&ui);
+        let panel=c.guide.as_ref().unwrap().panel.clone();
+        assert_eq!(panel.people[0].token,target);assert_eq!(panel.people[1].token,first);assert_eq!(panel.selected,selected);
+        let row=&panel.friend_invites[&target];assert_eq!(row.token,0);assert!(!row.enabled);
+        assert!(ui.get_social_people().row_data(0).unwrap().pinned);
+        c.guide_action(&ui,&wire,Action::AcceptIncoming(0));assert!(frames.try_recv().is_err());
+        let live="12345678-1234-1234-1234-123456789abc";
+        data["gameOperation"]["invitePreviews"]=json!([]);
+        data["gameOperation"]["incomingInvites"]=json!([{"id":live,"senderXuid":"45","sender":"Same","noticeId":key,"expires":now+600000}]);
+        c.apply_snapshot(&ui,&data);c.update_guide_incoming();
+        let token=c.guide.as_ref().unwrap().panel.friend_invites[&target].token;assert!(token>0);
+        let second="12345678-1234-1234-1234-123456789abd";
+        let original=data.clone();
+        data["gameOperation"]["incomingInvites"].as_array_mut().unwrap().push(json!({"id":second,"senderXuid":"45","sender":"Same","noticeId":"b".repeat(32),"expires":now+600000}));
+        c.apply_snapshot(&ui,&data);c.update_guide_incoming();
+        let second_token=c.invite_destination(second).unwrap().token;
+        assert_ne!(token,second_token);
+        c.reveal_invite(&ui,second_token);
+        let g=c.guide.as_ref().unwrap();assert!(g.worker.mapped());
+        assert_eq!(g.panel.friend_invites[&target].token,second_token);
+        assert_eq!(g.panel.incoming[0].token,second_token);assert_eq!(g.panel.people[0].token,target);
+        assert!(frames.try_recv().is_err());
+        c.reveal_invite(&ui,token);assert_eq!(c.guide.as_ref().unwrap().panel.friend_invites[&target].token,token);
+        data=original;c.apply_snapshot(&ui,&data);c.update_guide_incoming();
+        c.guide_action(&ui,&Wire::detached_for_tests(),Action::AcceptIncoming(token));
+        assert!(!ui.get_social_invite_failure().is_empty());
+        assert!(c.guide.as_ref().unwrap().panel.friend_invites[&target].enabled);
+        c.seed_invite_queue_for_test();assert!(c.game_notices.owns_invite(live));
+        for ok in [false,true] {
+            c.guide_action(&ui,&wire,Action::AcceptIncoming(token));
+            assert!(!c.game_notices.owns_invite(live));
+            assert!(c.guide.as_ref().unwrap().panel.friend_invites.is_empty());
+            assert!(ui.get_social_people().iter().all(|p|!p.pinned));
+            assert_eq!(c.guide.as_ref().unwrap().panel.people[0].token,first);
+            c.guide_action(&ui,&wire,Action::AcceptIncoming(token));
+            let frame=frames.try_recv().unwrap();let req:Value=serde_json::from_slice(&frame[4..]).unwrap();
+            assert_eq!(req["args"],json!(["demo-run","fixture",live]));
+            let id=req["id"].as_str().unwrap();wire.complete_request(id);
+            let refusal=json!({"code":"GAME_INVITE_UNAVAILABLE","message":"The game is not ready to accept an invitation."});
+            c.response(&ui,&wire,id,ok,&json!({"queued":ok}),(!ok).then_some(&refusal));
+            assert!(frames.try_recv().is_err());
+            assert_eq!(c.guide.as_ref().unwrap().panel.friend_invites.contains_key(&target),!ok);
+        }
+        data["gameOperation"]["incomingInvites"]=json!([]);data["gameOperation"]["invitePreviews"]=json!([preview]);
+        c.apply_snapshot(&ui,&data);c.update_guide_incoming();
+        assert!(c.guide.as_ref().unwrap().panel.friend_invites.is_empty());
+        c.guide_action(&ui,&wire,Action::AcceptIncoming(token));assert!(frames.try_recv().is_err());
+        let panel=&c.guide.as_ref().unwrap().panel;assert!(panel.friend_invites.is_empty());
+        assert_eq!(panel.people[0].token,first);assert_eq!(panel.selected,selected);
+        assert!(ui.get_social_people().iter().all(|p|!p.pinned));assert!(c.overlay_invites().is_empty());
+        assert!(frames.try_recv().is_err());
+
+        // Native Guide -> captured controller frame -> actual Core acceptance
+        // -> authenticated mailbox-v1 claim. No network service or game.
+        let b=crate::core_game_invite::Bridge::fixture_start(123).unwrap();
+        let hello=["hello-events","42","123"];let poll=["mailbox-v1","42","123","1","",""];
+        b.fixture_exchange(&hello);assert!(b.query_identity());b.identity(Some("42"));
+        assert_eq!(b.fixture_exchange(&hello).0,0);assert_eq!(b.fixture_exchange(&poll).0,0);
+        b.fixture_baseline("42","fixture");assert!(b.query_inbox());
+        let stamp=|ms|chrono::DateTime::from_timestamp_millis(ms).unwrap().to_rfc3339();
+        let handle="12345678-1234-1234-1234-123456789bbb";
+        let raw=json!({"recipient":"42","items":[{"id":"fixture","kind":"game","handleType":"mpsd","gameInvite":true,
+            "titleId":"123","sender":"45","gamertag":"Same","handle":handle,"timestamp":stamp(now-1000),"expiration":stamp(now+60000)}]});
+        b.apply_inbox(Some(&raw),"fixture");let (actions,notices)=b.invite_views();assert_eq!(actions.len(),1);
+        data["gameOperation"]["invitePreviews"]=json!(notices);data["gameOperation"]["incomingInvites"]=json!(actions);
+        c.apply_snapshot(&ui,&data);c.update_guide_incoming();
+        assert_eq!(ui.get_social_people().row_data(0).unwrap().invite.id,actions[0]["id"].as_str().unwrap());
+        assert!(c.game_notice_invites().is_empty());assert_eq!(c.overlay_invites()[0].0,notices[0]["noticeId"]);
+        let offer=c.guide.as_ref().unwrap().panel.friend_invites[&target].token;assert!(offer>0);
+        c.guide_action(&ui,&wire,Action::AcceptIncoming(offer));
+        assert!(c.guide.as_ref().unwrap().panel.friend_invites.is_empty());assert!(c.overlay_invites().is_empty());
+        let frame=frames.try_recv().unwrap();let req:Value=serde_json::from_slice(&frame[4..]).unwrap();
+        assert_eq!(req["args"],json!(["demo-run","fixture",actions[0]["id"]]));
+        b.accept(req["args"][2].as_str().unwrap()).unwrap();let msg=b.fixture_exchange(&poll).1;
+        assert_eq!(msg[2],format!("ms-xbl-multiplayer://inviteHandleAccept?handle={handle}&invitedXuid=42&senderXuid=45"));
+        assert!(b.fixture_exchange(&poll).1.is_empty());c.stop_guide();
+    }
 
     #[test]
     #[ignore = "run with the synthetic Windows SDK fixture in a network namespace"]
@@ -2194,6 +2395,123 @@ mod tests {
             let id=invite["id"].as_str().unwrap(); wire.complete_request(id);
             c.response(&ui,&wire,id,false,&Value::Null,None); c.update_guide_party();
             assert!(c.guide.as_ref().unwrap().panel.party.detail.contains("Xbox Party request unavailable"));
+        }
+    }
+
+    #[test]
+    fn game_invite_overlay_opens_once_and_player_selection_never_sends() {
+        use crate::core_game_invite::{CHOOSE, CANCEL, PLAYERS};
+        use slint::platform::{software_renderer::{MinimalSoftwareWindow, RepaintBufferType}, Platform, PlatformError, WindowAdapter};
+        use std::rc::Rc;
+        struct Offscreen(Rc<MinimalSoftwareWindow>);
+        impl Platform for Offscreen {
+            fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> { Ok(self.0.clone()) }
+        }
+        slint::platform::set_platform(Box::new(Offscreen(MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer)))).unwrap();
+        let ui = App::new().unwrap();
+        const ID: &str = "11223344-1234-1234-1234-123456789abc";
+        for (generic, mapped, cancel, many) in [(false,false,false,false),(true,false,false,false),(false,true,true,false),(true,true,true,false),(false,false,false,true),(false,true,true,true)] {
+            let (wire, requests) = Wire::capturing_for_tests();
+            let next = |step: &str| -> Value { serde_json::from_slice(&requests.try_recv().unwrap_or_else(|_| panic!("missing {step}, generic={generic}, cancel={cancel}"))[4..]).unwrap() };
+            let mut c = Controller::new(crate::i18n::Lang::new("en"));
+            c.guide_display.status = crate::native_overlay::DisplayCapability::Ready;
+            c.implemented.extend([FRIENDS, CHOOSE, CANCEL, PLAYERS, INVITE].map(str::to_owned));
+            let row = if generic { json!({"id":ID,"phase":"players","min":2,"max":2,"prompt":"Choose a team","allowed":["81","82"],"initial":["82"]}) } else { json!({"id":ID,"phase":"choosing","many":many}) };
+            let mut snapshot = json!({"settings":{"firstRunCompleted":true},"auth":{"stored":true,"username":"store","player":"player"},
+                "gameOperation":{"id":"fixture-op","gameId":"fixture-game","kind":"launch","status":"running","offline":false,"inviteState":"sending","invitePickerRequests":[row]}});
+            c.apply_snapshot(&ui,&snapshot);
+            let start = |c: &mut Controller,_:&App| {
+                let mut guide = Guide::new(c.guide_scope().unwrap(),Worker::fixture_mapped(),Panel::default());
+                guide.picker_owned = !mapped;
+                c.guide = Some(guide);
+            };
+            if mapped { start(&mut c,&ui); }
+            assert!(!c.advance_picker_with(&ui,&wire,|c,ui| { assert!(!mapped); start(c,ui); }));
+            assert!(c.guide_mapped() && !c.social_open);
+            c.apply_snapshot(&ui,&snapshot);
+            assert!(!c.advance_picker_with(&ui,&wire,|_,_|panic!("reopened")));
+            let req = next("friends");
+            assert_eq!(req["method"],FRIENDS);
+            let id = req["id"].as_str().unwrap();
+            wire.complete_request(id);
+            c.response(&ui,&wire,id,true,&json!([{"xuid":"81","gamertag":"Ada"},{"xuid":"82","gamertag":"Ben"},{"xuid":"83","gamertag":"Una"}]),None);
+            c.update_guide_outgoing();
+            let d = c.guide.as_ref().unwrap().panel.game_dialog.as_ref().unwrap();
+            assert_eq!(d.people.len(),if generic {2} else {3});
+            assert!(!d.valid);
+            assert_eq!(d.people[1].2,generic);
+            c.guide_action(&ui,&wire,Action::GamePick(ID.into(),-2));
+            c.guide_action(&ui,&wire,Action::GamePick("stale".into(),0));
+            c.guide_action(&ui,&wire,Action::GameSearch(ID.into(),"ad".into()));
+            c.update_guide_outgoing();
+            assert_eq!(c.guide.as_ref().unwrap().panel.game_dialog.as_ref().unwrap().people.len(),1);
+            c.guide_action(&ui,&wire,Action::GamePick(ID.into(),0));
+            c.update_guide_outgoing();
+            assert!(c.guide.as_ref().unwrap().panel.game_dialog.as_ref().unwrap().valid);
+            if many {
+                c.guide_action(&ui,&wire,Action::GameSearch(ID.into(),"ben".into()));
+                c.update_guide_outgoing();
+                let d=c.guide.as_ref().unwrap().panel.game_dialog.as_ref().unwrap();
+                assert_eq!(d.people[0].0,1);
+                c.guide_action(&ui,&wire,Action::GamePick(ID.into(),1));
+                c.guide_action(&ui,&wire,Action::GameSearch(ID.into(),String::new()));
+                for _ in 0..2 { c.guide_action(&ui,&wire,Action::GamePick(ID.into(),2)); }
+                c.apply_snapshot(&ui,&snapshot);
+                c.update_guide_outgoing();
+                let d=c.guide.as_ref().unwrap().panel.game_dialog.as_ref().unwrap();
+                assert!(d.people[0].2 && d.people[1].2 && !d.people[2].2 && d.valid && d.subtitle.contains("2 selected"));
+            }
+            assert!(requests.try_recv().is_err());
+            for _ in 0..2 { c.guide_action(&ui,&wire,Action::GamePick(ID.into(),if cancel {-1} else {-2})); }
+            let req=next("submit");
+            assert_eq!(req["method"],if generic {PLAYERS} else if cancel {CANCEL} else {CHOOSE});
+            assert_eq!(req["args"][2],ID);
+            assert_eq!(req["args"][3],if cancel { Value::Null } else if generic { json!("82,81") } else if many { json!("81,82") } else { json!("81") });
+            assert!(requests.try_recv().is_err());
+            let id = req["id"].as_str().unwrap();
+            wire.complete_request(id);
+            c.response(&ui,&wire,id,true,&json!({"phase":if generic {"finished"} else if cancel {"cancelled"} else {"sending"}}),None);
+            assert!(!c.advance_runtime_invite_picker(&ui,&wire));
+            assert_eq!(c.guide_open(), mapped);
+            if many && !cancel {
+                snapshot["gameOperation"]["invitePickerRequests"][0]=json!({"id":ID,"phase":"failed","many":true,"accepted":1,"attempted":2,"total":2});
+                c.apply_snapshot(&ui,&snapshot);
+                assert!(c.runtime_picker_rows(&[])[0].phase.contains("1 of 2"));
+            }
+            snapshot["gameOperation"]["status"]="ended".into();
+            c.apply_snapshot(&ui,&snapshot);
+            c.check_guide_scope();
+            assert!(!c.guide_open());
+        }
+        // A map in progress must not raise the desktop. Once it fails there
+        // is exactly one fallback, not an automatic launch loop.
+        for generic in [false,true] {
+            let (wire,requests) = Wire::capturing_for_tests();
+            let mut c = Controller::new(crate::i18n::Lang::new("en"));
+            c.guide_display.status = crate::native_overlay::DisplayCapability::Ready;
+            c.implemented.extend([FRIENDS, CHOOSE, CANCEL, PLAYERS, INVITE].map(str::to_owned));
+            let snapshot = json!({"settings":{"firstRunCompleted":true},"auth":{"stored":true,"username":"store","player":"player"},
+                "gameOperation":{"id":"fixture-op","gameId":"fixture-game","kind":"launch","status":"running","offline":false,
+                    "invitePickerRequests":[{"id":ID,"phase":if generic {"players"} else {"choosing"},"min":1,"max":1,"allowed":["81"],"initial":[]}]}});
+            c.apply_snapshot(&ui,&snapshot);
+            assert!(!c.advance_picker_with(&ui,&wire,|c,_| {
+                let mut guide=Guide::new(c.guide_scope().unwrap(),Worker::fixture_opening(0),Panel::default());
+                guide.picker_owned=true;
+                c.guide=Some(guide);
+            }));
+            assert!(!c.advance_picker_with(&ui,&wire,|_,_|panic!("reopened")));
+            assert!(!c.social_open && requests.try_recv().is_err());
+            c.stop_guide();
+            c.guide.take();
+            assert_eq!(c.advance_picker_with(&ui,&wire,|_,_|panic!("retried failed map")), !generic);
+            assert_eq!(c.social_open,!generic);
+            if generic {
+                let req: Value=serde_json::from_slice(&requests.try_recv().unwrap()[4..]).unwrap();
+                assert_eq!(req["method"],PLAYERS);
+                assert!(req["args"][3].is_null());
+                assert!(requests.try_recv().is_err());
+            }
+            assert!(!c.advance_picker_with(&ui,&wire,|_,_|panic!("retry loop")));
         }
     }
 
@@ -4003,14 +4321,14 @@ mod tests {
         assert_eq!(panel.outgoing.len(), 2);
         assert_eq!(panel.recipients.last().unwrap(), "Fixture picker friend");
         let first = panel.outgoing[0].token;
-        let second = panel.outgoing[1].token;
+        assert_ne!(first, panel.outgoing[1].token);
         queue(&controller, Action::StageOutgoing(first, "Foreign".into()));
         queue(&controller, Action::SubmitOutgoing(first, true));
         controller.advance_guide(&ui, &wire, true);
         assert!(requests.try_recv().is_err());
         queue(
             &controller,
-            Action::StageOutgoing(first, "Fixture picker friend".into()),
+            Action::GamePick(OUT.into(), 0),
         );
         controller.advance_guide(&ui, &wire, true);
         assert!(requests.try_recv().is_err());
@@ -4018,8 +4336,8 @@ mod tests {
             controller.runtime_picker_rows(&controller.recipient_options())[0].recipient,
             "Fixture picker friend"
         );
-        queue(&controller, Action::SubmitOutgoing(first, true));
-        queue(&controller, Action::SubmitOutgoing(second, false));
+        queue(&controller, Action::GamePick(OUT.into(), -2));
+        queue(&controller, Action::GamePick(CANCELLED.into(), -1));
         controller.advance_guide(&ui, &wire, true);
         let req = next_request();
         assert_eq!(req["method"], crate::core_game_invite::CHOOSE);
@@ -4034,7 +4352,7 @@ mod tests {
         controller.response(&ui, &wire, id, true, &json!({"phase":"sending"}), None);
         controller.advance_guide(&ui, &wire, true);
         assert!(!controller.guide.as_ref().unwrap().panel.outgoing[0].choosing);
-        queue(&controller, Action::SubmitOutgoing(second, false));
+        queue(&controller, Action::GamePick(CANCELLED.into(), -1));
         controller.advance_guide(&ui, &wire, true);
         let req = next_request();
         assert_eq!(req["method"], crate::core_game_invite::CANCEL);
@@ -4105,7 +4423,7 @@ mod tests {
         assert!(controller.incoming_invite_rows().iter().all(|r| !r.enabled));
         let request = accepted["id"].as_str().unwrap();
         wire.complete_request(request);
-        controller.response(&ui, &wire, request, false, &Value::Null, None);
+        controller.response(&ui, &wire, request, false, &Value::Null, Some(&json!({"code":"GAME_INVITE_UNAVAILABLE","message":"The game is not ready to accept an invitation."})));
         controller.advance_guide(&ui, &wire, true);
         assert!(!controller
             .guide
