@@ -1,6 +1,6 @@
 //! System-triggered, read-only previews scoped to the current owned game and Xbox account.
 use super::{Controller, Scope, Value};
-use super::super::game_invite_controller::InviteNoticeReceipt;
+use super::super::game_invite_controller::{InviteDestination,InviteNoticeReceipt};
 use crate::domain::json::{Fields, Json};
 use crate::native_overlay::{AvatarPixels, Notice, NoticeKind, NoticeWorker};
 use crate::{generated::App, wire::Wire};
@@ -33,6 +33,11 @@ enum Key {
     Achievement(AchievementKey),
 }
 impl Key {
+    fn passive_invite(&self) -> bool {
+        // Only the passive channel uses a 32-digit digest, never an offer GUID.
+        matches!(self, Self::Incoming(id) if id.len() == 32)
+    }
+
     fn achievement(&self) -> Option<&AchievementKey> {
         match self {
             Self::Achievement(key) => Some(key),
@@ -55,6 +60,7 @@ pub(crate) struct GameNotices {
     since: Option<DateTime<Utc>>,
     inbox_request: Option<String>,
     seen: HashSet<Key>,
+    seen_previews: HashSet<Key>,
     sender_names: HashMap<String, String>,
     sender_avatars: HashMap<String, String>,
     avatar_wait: Option<(Key, Instant)>,
@@ -64,6 +70,8 @@ pub(crate) struct GameNotices {
     worker: Option<NoticeWorker>,
     // Keep this with the worker even if its game scope has already ended.
     invite_receipt: Option<InviteNoticeReceipt>,
+    destination: Option<(Scope,InviteDestination)>,
+    released: Option<(Scope,InviteDestination,String)>,
     party_receipt: Option<super::super::party_notice_controller::Key>,
     showing: Option<Key>,
     show: bool,
@@ -74,10 +82,13 @@ impl GameNotices {
             worker.stop();
         }
         self.showing = None;
+        self.destination = None;
+        self.released = None;
         self.since = owner.as_ref().map(|_| Utc::now());
         self.owner = owner;
         self.inbox_request = None;
         self.seen.clear();
+        self.seen_previews.clear();
         self.sender_names.clear();
         self.sender_avatars.clear();
         self.avatar_wait = None;
@@ -85,6 +96,9 @@ impl GameNotices {
         self.sender_request = None;
         self.queued.clear();
         self.show = false;
+    }
+    pub(in crate::controller) fn presenting_preview(&self, key: &str) -> bool {
+        self.invite_receipt.as_ref().is_some_and(|receipt| receipt.key == key)
     }
     pub(crate) fn owns_invite(&self, id: &str) -> bool {
         let same = |key: &Key| matches!(key, Key::Incoming(current) if current == id);
@@ -96,9 +110,22 @@ impl GameNotices {
             || (self.show && self.queued.iter().any(|(key, _)| matches!(key, Key::Party(current) if current == id)))
     }
     fn record(&mut self, key: Key, notice: Notice) {
+        // Previews occupy only idle space at the tail. Even an undisplayed
+        // preview must not consume the history or priority of an actual offer.
+        if key.passive_invite() {
+            if self.seen_previews.len() < 256 && self.seen_previews.insert(key.clone()) {
+                if self.show && self.queued.len() < MAX_QUEUE {
+                    self.queued.push_back((key, notice));
+                }
+            }
+            return;
+        }
         // Party notices own their own bounded, account-scoped history.
         if (!matches!(&key, Key::Party(_)) && (self.seen.len() >= MAX_SEEN || !self.seen.insert(key.clone()))) || !self.show {
             return;
+        }
+        if self.queued.len() >= MAX_QUEUE && self.queued.back().is_some_and(|(key, _)| key.passive_invite()) {
+            self.queued.pop_back();
         }
         if self.queued.len() >= MAX_QUEUE {
             // An invitation is the most important card. An achievement follows
@@ -134,7 +161,7 @@ impl GameNotices {
             let index = self
                 .queued
                 .iter()
-                .position(|(_, row)| row.kind != NoticeKind::Invitation)
+                .position(|(key, row)| key.passive_invite() || row.kind != NoticeKind::Invitation)
                 .unwrap_or(self.queued.len());
             self.queued.insert(index, (key, notice));
         } else if matches!(notice.kind, NoticeKind::Achievement { .. }) {
@@ -142,11 +169,12 @@ impl GameNotices {
             let index = self
                 .queued
                 .iter()
-                .position(|(_, row)| row.kind == NoticeKind::Message)
+                .position(|(key, row)| key.passive_invite() || row.kind == NoticeKind::Message)
                 .unwrap_or(self.queued.len());
             self.queued.insert(index, (key, notice));
         } else {
-            self.queued.push_back((key, notice));
+            let index = self.queued.iter().position(|(key, _)| key.passive_invite()).unwrap_or(self.queued.len());
+            self.queued.insert(index, (key, notice));
         }
     }
 }
@@ -359,6 +387,7 @@ impl Controller {
     fn notice_peer<'a>(&'a self, key: &'a Key) -> Option<&'a str> {
         match key {
             Key::Message { peer, .. } => Some(peer),
+            Key::Incoming(_) if key.passive_invite() => None,
             Key::Incoming(id) => self.game_invite_sender_peer(id),
             Key::Party(id) => self.party_notices.sender(id),
             Key::Achievement(_) => None,
@@ -527,7 +556,62 @@ impl Controller {
         launcher_visible || owner(&self.snapshot).is_some()
     }
 
+    pub(in crate::controller) fn prune_invite_notices(&mut self) {
+        let invites = self.overlay_invites();
+        self.retain_invite_notices(&invites);
+    }
+
+    fn retain_invite_notices(&mut self, invites: &[(String,String)]) {
+        self.game_notices.queued.retain(|(key, _)| {
+            let stale = matches!(key,Key::Incoming(id) if !invites.iter().any(|(current,_)| current == id));
+            !stale
+        });
+    }
+
+    #[cfg(test)]
+    pub(in crate::controller) fn seed_invite_queue_for_test(&mut self) {
+        self.game_notices.show = true;
+        self.queue_invite_notices();
+    }
+
+    fn queue_invite_notices(&mut self) {
+        // Unlike the desktop action, this overlay offers no Join shortcut.
+        let invites = self.overlay_invites();
+        self.retain_invite_notices(&invites);
+        for (id, sender) in invites {
+            let title = display_name(&sender)
+                .unwrap_or_else(|| self.lang.t("notifications.player"));
+            let Some(game) = super::super::game_invite_controller::game_title(&self.snapshot) else { continue };
+            let body = self.lang.t_values("native.invited_you_to_play_game_e88d19b520", &[("game", &game)]);
+            self.game_notices.record(
+                Key::Incoming(id),
+                Notice {
+                    kind: NoticeKind::Invitation,
+                    title,
+                    body,
+                    avatar: None,
+                },
+            );
+        }
+    }
+
+    fn notice_destination(&self,key:&Key)->Option<(Scope,InviteDestination)> {
+        let Key::Incoming(id)=key else {return None};
+        let scope=self.guide_scope()?;
+        if self.game_notices.owner.as_ref()!=Some(&scope) || !self.can_reveal_invite(&scope) {return None;}
+        Some((scope,self.invite_destination(id)?))
+    }
+
+    pub(crate) fn open_released_invitation(&mut self,ui:&App) {
+        let Some((scope,dest,id))=self.game_notices.released.take() else {return};
+        let token=dest.token;
+        if self.game_notices.show && self.notice_destination(&Key::Incoming(id))==Some((scope,dest)) {
+            self.reveal_invite(ui,token);
+        }
+    }
+
     pub(crate) fn advance_game_notices(&mut self, connected: bool, launcher_foreground: bool) {
+        self.game_notices.released=None;
         self.sync_party_notice_scope();
         self.remember_presented_game_invite();
         let next = (connected && self.companion_note.is_empty())
@@ -549,19 +633,28 @@ impl Controller {
                 worker.stop();
             }
         }
-        if self
-            .game_notices
-            .worker
-            .as_ref()
-            .is_some_and(NoticeWorker::finished)
+        if let Some(original)=self.game_notices.destination.as_ref() {
+            if self.game_notices.showing.as_ref().and_then(|k|self.notice_destination(k)).as_ref()!=Some(original) {
+                if let Some(worker)=&self.game_notices.worker {worker.stop();}
+                self.game_notices.destination=None;
+            }
+        }
+        if self.game_notices.worker.as_ref().is_some_and(NoticeWorker::finished)
         {
             self.remember_presented_game_invite();
             self.game_notices.invite_receipt = None;
             self.finish_party_overlay_notice(false);
             let worker = self.game_notices.worker.take().unwrap();
-            self.game_notices.showing = None;
+            let clicked=worker.clicked();
+            let destination=self.game_notices.destination.take();
+            let showing=self.game_notices.showing.take();
             if let Err(error) = worker.reap() {
                 eprintln!("[nexus-game-notice] {error}");
+            } else if clicked && self.game_notices.show {
+                if let (Some((scope,dest)),Some(Key::Incoming(id)))=(destination,showing) {
+                    self.game_notices.released=Some((scope,dest,id));
+                    return;
+                }
             }
         }
         if !supported || self.game_notices.owner.is_none() {
@@ -582,26 +675,7 @@ impl Controller {
         if matches!(self.game_notices.showing.as_ref(), Some(Key::Party(id)) if !self.party_notices.current(id, now, wall)) {
             if let Some(worker) = &self.game_notices.worker { worker.stop(); }
         }
-        // Reuse the same authoritative, live invite rows that feed the Guide.
-        let invites = self.game_notice_invites();
-        self.game_notices.queued.retain(|(key, _)| {
-            !matches!(key,Key::Incoming(id) if !invites.iter().any(|(current,_)| current == id))
-        });
-        for (id, sender) in invites {
-            let title = display_name(&sender)
-                .unwrap_or_else(|| self.lang.t("notifications.player"));
-            let Some(game) = super::super::game_invite_controller::game_title(&self.snapshot) else { continue };
-            let body = self.lang.t_values("native.invited_you_to_play_game_e88d19b520", &[("game", &game)]);
-            self.game_notices.record(
-                Key::Incoming(id),
-                Notice {
-                    kind: NoticeKind::Invitation,
-                    title,
-                    body,
-                    avatar: None,
-                },
-            );
-        }
+        self.queue_invite_notices();
         if self.game_notices.show {
             for id in self.party_notices.pending(true, now, wall) {
                 if self.game_notices.owns_party_invite(&id) { continue; }
@@ -641,8 +715,10 @@ impl Controller {
                     .child("gameOperation")
                     .and_then(|op| op.child("guideProcess"))
                     .and_then(crate::guide_process::GuideProcess::from_json);
-                match NoticeWorker::start(notice, self.guide_display.status, process) {
+                let destination=self.notice_destination(&key);
+                match NoticeWorker::start_card(notice, self.guide_display.status, process,destination.is_some()) {
                     Ok(worker) => {
+                        self.game_notices.destination=destination;
                         self.game_notices.invite_receipt = match &key {
                             Key::Incoming(id) => self.game_invite_notice_receipt(id),
                             _ => None,
@@ -681,6 +757,41 @@ mod tests {
         c.game_notices.reset(owner(&c.snapshot));
         c.game_notices.show = true;
         c
+    }
+    #[test]
+    fn notice_click_mailbox_only_current_bound_unique_destination() {
+        let mut c=fixture(); c.has_snapshot=true;
+        c.implemented.extend([crate::core_game_invite::ACCEPT.into(),super::super::FRIENDS.into()]);
+        let now=Utc::now().timestamp_millis();
+        let id="a".repeat(32); let key=Key::Incoming(id.clone());
+        let guid="12345678-1234-1234-1234-123456789abc";
+        let binding=crate::core_game_invite::preview_avatar_key("fixture-player",&id,"123");
+        let mut state=game("fixture-store","first");
+        state["gameOperation"]["invitePreviews"]=json!([{"noticeId":id,"sender":"Same","avatarKey":binding,"until":now+30000,"expires":now+600000}]);
+        let sync=|c:&mut Controller,s:&Value| { c.snapshot=Json::from_value(s);c.game_invites.sync(&c.snapshot); };
+        sync(&mut c,&state);assert!(c.notice_destination(&key).is_none());
+        let row=json!({"id":guid,"mailbox":true,"noticeId":id,"avatarKey":binding,"sender":"Same","expires":now+600000});
+        state["gameOperation"]["incomingInvites"]=json!([row]);sync(&mut c,&state);
+        let original=c.notice_destination(&key).unwrap();
+        assert!(c.notice_destination(&Key::Message{peer:"123".into(),id:id.clone()}).is_none());
+        let receipt=c.game_invite_notice_receipt(&id).unwrap();c.remember_game_invite_notice(receipt);
+        assert!(c.overlay_invites().is_empty());assert_eq!(c.notice_destination(&key).as_ref(),Some(&original));
+        for case in ["duplicate","expired","mismatch","operation","account","missing"] {
+            let mut changed=state.clone();let op=&mut changed["gameOperation"];
+            match case {
+                "duplicate"=>op["incomingInvites"]=json!([row,row]),
+                "expired"=>op["incomingInvites"][0]["expires"]=json!(now-1),
+                "mismatch"=>op["invitePreviews"][0]["avatarKey"]=json!("b".repeat(32)),
+                "operation"=>op["id"]=json!("second"),
+                "account"=>changed["auth"]["player"]=json!("other"),
+                _=>op["incomingInvites"]=json!([]),
+            }
+            sync(&mut c,&changed);assert!(c.notice_destination(&key).is_none(),"{case}");sync(&mut c,&state);
+        }
+        state["gameOperation"]["invitePreviews"]=json!([]);
+        state["gameOperation"]["incomingInvites"]=json!([{"id":guid,"noticeId":id,"sender":"Same","senderXuid":"123","expires":now+600000}]);
+        sync(&mut c,&state);assert_eq!(c.notice_destination(&key),Some(original));
+        c.game_notices.reset(None);assert!(c.notice_destination(&key).is_none());
     }
     #[test]
     fn invitation_avatar_matches_only_the_current_sender() {
@@ -877,6 +988,123 @@ mod tests {
         assert_eq!(preview("\t A\n B \r C ", 10), "A B C");
         assert_eq!(preview("Červená louka", 7), "Červená…");
         assert!(preview(&"č".repeat(4096), 180).chars().count() <= 181);
+    }
+
+    fn preview_priority(count: usize, last_slot: bool, hidden: bool) {
+        let mut c = fixture();
+        let wall = Utc::now().timestamp_millis();
+        let mut state = game("fixture-store", "first");
+        state["games"] = json!([{"id":"fixture","title":"Inert game"}]);
+        state["partyVoice"] = json!({"phase":"idle","session":"4"});
+        c.has_snapshot = true;
+        c.implemented.extend(crate::core_party::METHODS.iter().copied().chain([
+            crate::core_social::PARTY_ACTIVE, crate::core_social::PARTY_INVITES, crate::core_game_invite::ACCEPT,
+        ]).map(str::to_owned));
+        let previews = (0..count).map(|i|json!({"noticeId":format!("{i:032x}"),"sender":"Friend","until":wall+30000,"expires":wall+600000})).collect::<Vec<_>>();
+        state["gameOperation"]["invitePreviews"] = json!(previews);
+        c.snapshot = Json::from_value(&state);
+        c.game_invites.sync(&c.snapshot);
+        c.observe_party_invites(Some(&[]));
+        c.observe_party_invites(Some(&[json!({"selection":"a".repeat(64),"expiresAt":wall+60000})]));
+        let party = c.party_notices.pending(true, Instant::now(), wall).pop().unwrap();
+        let initial = if last_slot { MAX_SEEN - 1 } else { 0 };
+        c.game_notices.seen.extend((0..initial).map(|i| Key::Message { peer:"fixture".into(), id:i.to_string() }));
+        // Simulate a busy worker: accumulate two ticks without draining the queue.
+        c.game_notices.show = !hidden;
+        c.queue_invite_notices();
+        c.game_notices.show = true;
+        let live = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+        // A dropped preview must not suppress a live offer with that same hash.
+        let key = if count > MAX_QUEUE { format!("{MAX_QUEUE:032x}") } else { "f".repeat(32) };
+        state["gameOperation"]["incomingInvites"] = json!([{"id":live,"noticeId":key,"sender":"Friend","expires":wall+600000}]);
+        c.snapshot = Json::from_value(&state);
+        c.game_invites.sync(&c.snapshot);
+        c.queue_invite_notices();
+        c.game_notices.record(Key::Party(party.clone()), Notice {
+            kind: NoticeKind::Invitation, title:"Party".into(), body:"Fixture".into(), avatar:None,
+        });
+        assert!(c.game_notices.owns_invite(live));
+        assert!(c.game_notices.owns_party_invite(&party));
+        assert_eq!(c.game_notices.queued[0].0, Key::Incoming(live.into()));
+        assert_eq!(c.game_notices.queued[1].0, Key::Party(party));
+        assert_eq!(c.game_notices.seen.len(), initial + 1);
+        assert!(c.game_notices.queued.len() <= MAX_QUEUE);
+        c.notify_incoming_invites(|_, _| panic!("real invite lost the native route"));
+        c.notify_party_invites(false, |_, _| panic!("party lost the native route"));
+    }
+
+    #[test] fn game_notice_invite_partial_priority() { preview_priority(2, false, false); }
+    #[test] fn game_notice_invite_full_priority() { preview_priority(MAX_QUEUE, false, false); }
+    #[test] fn game_notice_invite_hidden_budget() { preview_priority(1, true, true); }
+    #[test] fn game_notice_invite_full_budget() { preview_priority(MAX_QUEUE + 1, true, false); }
+
+    #[test]
+    fn game_notice_invite_preview_history_is_bounded_and_reset_separately() {
+        let mut c = fixture();
+        for i in 0..300 {
+            c.game_notices.record(Key::Incoming(format!("{i:032x}")), Notice {
+                kind: NoticeKind::Invitation, title:"Preview".into(), body:"Fixture".into(), avatar:None,
+            });
+        }
+        assert_eq!(c.game_notices.seen_previews.len(), 256);
+        assert!(c.game_notices.seen.is_empty());
+        assert_eq!(c.game_notices.queued.len(), MAX_QUEUE);
+        let mut enqueue = |key, kind| c.game_notices.record(key, Notice {
+            kind, title:"Fixture".into(), body:"Fixture".into(), avatar:None,
+        });
+        enqueue(Key::Message { peer:"fixture".into(), id:"message".into() }, NoticeKind::Message);
+        enqueue(Key::Achievement(AchievementKey { operation:"op".into(), game:"game".into(), player:"player".into(), id:"award".into() }),
+            NoticeKind::Achievement { score:Some(10), header:"Fixture".into() });
+        enqueue(Key::Incoming("live".into()), NoticeKind::Invitation);
+        assert!(matches!(c.game_notices.queued[0].0, Key::Incoming(ref id) if id == "live"));
+        assert!(matches!(c.game_notices.queued[1].0, Key::Achievement(_)));
+        assert!(matches!(c.game_notices.queued[2].0, Key::Message { .. }));
+        assert!(c.game_notices.queued[3].0.passive_invite());
+        c.game_notices.reset(None);
+        assert!(c.game_notices.seen_previews.is_empty());
+    }
+
+    #[test]
+    fn game_notice_invite_passive_preview_upgrades_before_during_and_after_display() {
+        let key = "0123456789abcdef0123456789abcdef";
+        let id = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+        for stage in ["queued", "drawing", "presented", "withdrawn"] {
+            let mut c = fixture();
+            c.implemented.push(crate::core_game_invite::ACCEPT.into());
+            let mut state = game("fixture-store", "first");
+            state["games"] = json!([{"id":"fixture","title":"Inert game"}]);
+            let now = Utc::now().timestamp_millis();
+            state["gameOperation"]["invitePreviews"] = json!([{"noticeId":key,"sender":"Friend","until":now+30000,"expires":now+600000}]);
+            c.snapshot = Json::from_value(&state);
+            c.game_invites.sync(&c.snapshot);
+            c.queue_invite_notices(); c.queue_invite_notices();
+            assert_eq!(c.game_notices.queued.len(), 1);
+            assert!(c.game_notices.owns_invite(key));
+            assert!(c.incoming_invite_rows().is_empty());
+            c.notify_incoming_invites(|_, _| panic!("preview has no desktop action"));
+            if matches!(stage, "drawing" | "presented") {
+                c.game_notices.queued.clear();
+                let receipt = c.game_invite_notice_receipt(key).unwrap();
+                if stage == "drawing" { c.game_notices.invite_receipt = Some(receipt); }
+                else { c.remember_game_invite_notice(receipt); }
+            }
+            state["gameOperation"]["invitePreviews"] = json!([]);
+            if stage != "withdrawn" {
+                state["gameOperation"]["incomingInvites"] = json!([{"id":id,"noticeId":key,"sender":"Friend","expires":now+600000}]);
+            }
+            c.snapshot = Json::from_value(&state);
+            c.game_invites.sync(&c.snapshot);
+            c.queue_invite_notices();
+            assert!(!c.game_notices.owns_invite(key));
+            assert_eq!(c.incoming_invite_rows().len(), usize::from(stage != "withdrawn"));
+            assert_eq!(c.game_notices.owns_invite(id), stage == "queued");
+            c.notify_incoming_invites(|_, _| panic!("no duplicate"));
+            if stage == "drawing" {
+                c.game_notices.invite_receipt = None; // worker failed before presentation
+                c.queue_invite_notices();
+                assert!(c.game_notices.owns_invite(id));
+            }
+        }
     }
 
     #[test]

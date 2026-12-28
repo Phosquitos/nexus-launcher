@@ -44,7 +44,12 @@ pub(super) fn targets(ui:&App)->HashSet<i32>{
              ids.insert(9472);
          }
      }
-    if !detail && ui.get_social_signed_in(){ids.extend(ui.get_social_incoming_invites().iter().filter(|row|row.enabled).map(|row|row.focus_id));}
+    if !detail && ui.get_social_signed_in(){
+        ids.extend(ui.get_social_incoming_invites().iter().filter(|row|row.enabled).map(|row|row.focus_id));
+        for person in ui.get_social_people().iter().filter(|p|p.pinned) {
+            if person.invite.enabled { ids.insert(person.invite.focus_id); }
+        }
+    }
     if !detail&&ui.get_social_signed_in(){for row in ui.get_social_runtime_outgoing().iter().filter(|r|r.choosing){
         if ui.get_pad()&&row.can_choose{ids.insert(row.select_id);}if row.can_send{ids.insert(row.send_id);}if row.enabled{ids.insert(row.cancel_id);}
     }}

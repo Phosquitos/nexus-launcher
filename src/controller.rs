@@ -1681,7 +1681,7 @@ impl Controller {
     fn known_channel(method:&str)->bool{
         crate::domain::wire::INVOKE_CHANNELS.contains(&method)
         || crate::core_saved_players::METHODS.contains(&method)
-        || matches!(method, crate::core_catalog::ARTWORK | crate::core_social::GAME_INBOX_PREVIEW)
+        || matches!(method, crate::core_catalog::ARTWORK | crate::core_social::GAME_INBOX_PREVIEW | crate::core_game_invite::PLAYERS)
          || matches!(method,"shutdown"|crate::domain::wire::FINISH_LOCAL_SETUP|crate::domain::wire::CANCEL_LOGIN|crate::domain::wire::SET_SIGNIN_BROWSER|crate::domain::wire::SET_STORE_MARKET|crate::domain::wire::SET_LIBRARY_FILTERS|crate::domain::wire::ACKNOWLEDGE_CLOUD_WARNING|crate::domain::wire::CREDENTIAL_PROVIDER_STATUS|GAME_FOLDER|SAVE_FOLDER|DOWNLOAD_FOLDER|RUNTIME_FOLDER|BACKEND_FOLDER|EXPORT_FOLDER_SHORTCUT|EXPORT_DETAIL_SHORTCUT|EXPORT_APPLICATION_SHORTCUT|EXPORT_DESKTOP_SHORTCUT|EXPORT_STEAM_SHORTCUT)
         || matches!(method,"xbox-social-profile"|crate::core_saved_accounts::READ|crate::core::GAME_REMOVAL_PREVIEW|crate::core::GAME_DELETE_FILES)
         || matches!(method,crate::core_save_import::PREVIEW|crate::core_save_import::APPLY|crate::core_save_import::DISMISS|crate::core_save_import::CANCEL)
@@ -1983,7 +1983,7 @@ impl Controller {
         if matches!(label.as_str(), chat_window_controller::READ | chat_window_controller::SEND) { self.pop_chat_reply(ui, wire, &label, id, ok, result); return; }
         if label == people_controller::LABEL { self.people_list_reply(ui, id, ok, result); return; }
         if label == people_controller::REQUEST_DECISION_LABEL { self.incoming_decision_reply(ui,wire,id,ok,result); return; }
-        if label == "runtime-invite-accept" { self.incoming_invite_reply(ui, id, ok, result); return; }
+        if label == "runtime-invite-accept" { self.incoming_invite_reply(ui, id, ok, result, error); return; }
         if label == party_invitation_controller::REPLY {self.party_recipients_reply(ui,id,ok,result);return;}
         if label == runtime_invite_controller::LABEL {self.runtime_picker_reply(ui,id,ok,result);return;}
         if label == runtime_invite_controller::FRIENDS_LABEL {self.runtime_picker_friends_reply(ui,id,ok,result);return;}
@@ -7035,7 +7035,9 @@ impl Controller {
             || auth.running || identity.is_none() || self.social.identity.as_deref() != identity
             || !crate::core_social::xuid(peer)
             || !(self.social.tab == "chats" || (self.social.tab == "friends" && ui.get_social_stream_visible())) { return false; }
-        ui.get_social_inbox().iter().any(|row| row.enabled && row.id == id && row.peer == peer)
+        (ui.get_social_inbox().iter().any(|row| row.enabled && row.id == id && row.peer == peer)
+            || (self.social.tab == "friends" && !id.is_empty() && ui.get_social_people().iter().any(|row|
+                row.pinned && row.conversation == id && row.xuid == peer)))
             && self.social.inbox.as_ref().is_some_and(|rows| rows.items("").iter().any(|row|
                 row.text("id") == Some(id) && row.text("type") == Some("OneToOne")
                 && matches!(row.items("participants"), [only] if only.as_str() == Some(peer))))

@@ -15,7 +15,7 @@ use subtle::ConstantTimeEq;
 
 #[path = "core_game_invite_incoming.rs"]
 mod incoming;
-pub(crate) use incoming::{mailbox_previews, valid_id, RecentAccepts};
+pub(crate) use incoming::{mailbox_previews, preview_avatar_key, valid_id, RecentAccepts};
 use incoming::{wall_millis, Incoming};
 #[path = "core_game_invite_picker.rs"]
 mod picker;
@@ -27,6 +27,7 @@ pub(crate) const SEND: &str = "xbox-game-invite-send";
 pub(crate) const ACCEPT: &str = "game-invite-accept";
 pub(crate) const CHOOSE: &str = "game-invite-choose";
 pub(crate) const CANCEL: &str = "game-invite-cancel";
+pub(crate) const PLAYERS: &str = "game-player-picker-finish-v1";
 const OK: u32 = 0;
 const PENDING: u32 = 0x8000_000a;
 const DENIED: u32 = 0x8007_0005;
@@ -150,7 +151,9 @@ impl State {
             "closed"
         } else if self.uncertain {
             "unconfirmed"
-        } else if self.invite.is_some() || self.outcome.is_some() {
+        } else if self.invite.is_some() || self.outcome.is_some() || self.picker.pending(now) {
+            // Both the UI and queue() use this gate. A game-owned selection
+            // must not race a second, session-less direct Activity request.
             "sending"
         } else if self.xuid.is_none() && Self::alive(self.last_probe, now) {
             if self.identity_in_flight || now >= self.identity_check_after {
@@ -263,11 +266,21 @@ impl State {
                 }
                 self.last_authenticated = Some(now);
                 if *op == "hello-events" {
+                    if !State::alive(self.last_verified, now) { self.incoming.pause_previews(); }
                     self.last_verified = Some(now);
                     self.other_player = false;
                 }
                 answer(OK)
             }
+            ["mailbox-v1", receiver, title, ready @ ("0"|"1"), ack, status]
+                if State::alive(self.last_verified,now) && self.xuid.as_deref()==Some(*receiver) && self.title==*title => {
+                if !((ack.is_empty() && status.is_empty()) || (valid_id(ack) && matches!(*status,"entered"|"none"|"unknown"))) {
+                    return answer(INVALID);
+                }
+                let Some(wall)=wall_millis() else { return answer(DENIED) };
+                (OK,self.incoming.poll_claim(*ready=="1",ack,status,receiver,now,wall))
+            }
+            ["mailbox-v1", ..] => answer(DENIED),
             ["events", cursor] if State::alive(self.last_verified, now) => {
                 let Some(cursor) = decimal::<u64>(cursor, 20) else {
                     return answer(INVALID);
@@ -302,7 +315,7 @@ impl State {
                     ],
                 )
             }
-            [op @ ("present-activity" | "present"), args @ ..]
+            [op @ ("present-activity" | "present" | "present-players-v1" | "present-many-v1" | "present-activity-many-v1"), args @ ..]
                 if Self::alive(self.last_authenticated, now) =>
             {
                 let collision = self.invite.as_ref().is_some_and(|invite| {
@@ -315,16 +328,28 @@ impl State {
                     INVALID
                 })
             }
+            [op @ ("selection-players-v1" | "cancel-players-v1"), id] if self.last_authenticated.is_some() => {
+                self.picker.poll_players(id, *op == "cancel-players-v1")
+            }
+            ["present-players-v1" | "selection-players-v1" | "cancel-players-v1", ..] => answer(DENIED),
             ["selection", id] if self.last_authenticated.is_some() => self.picker.selection(id),
-            ["cancel", id] if self.last_authenticated.is_some() => {
-                answer(if self.picker.cancel(id, true, now) {
+            ["selection-many-v1", id] if self.last_authenticated.is_some() => self.picker.poll(id,true,now),
+            ["complete-many-v1", id, hr, accepted, attempted] if self.last_authenticated.is_some() => {
+                let (Some(hr),Some(accepted),Some(attempted))=(decimal(hr,10),decimal(accepted,10),decimal(attempted,10)) else { return answer(INVALID) };
+                answer(if self.picker.complete_many(id,hr,accepted,attempted,now) {OK} else {INVALID})
+            }
+            [op @ ("cancel" | "cancel-many-v1"), id] if self.last_authenticated.is_some() => {
+                answer(if self.picker.runtime_cancel(id, *op == "cancel-many-v1", now) {
                     OK
                 } else {
                     INVALID
                 })
             }
-            ["present-activity" | "present" | "selection" | "cancel", ..] => answer(DENIED),
+            ["present-activity" | "present" | "selection" | "cancel" | "present-many-v1" | "present-activity-many-v1" | "selection-many-v1" | "cancel-many-v1" | "complete-many-v1", ..] => answer(DENIED),
             ["notify", args @ ..] if Self::alive(self.last_authenticated, now) => {
+                if let (Some(receiver),Some(wall))=(self.xuid.as_deref(),wall_millis()) {
+                    if self.incoming.claimed_notification(args,receiver,now,wall) { return answer(1); } // S_FALSE, no pending callback
+                }
                 let accepted = self
                     .xuid
                     .as_deref()
@@ -657,16 +682,18 @@ impl Bridge {
             true
         })
     }
-    pub(crate) fn apply_inbox(&self, raw: Option<&Value>) {
+    pub(crate) fn apply_inbox(&self, raw: Option<&Value>, player: &str) {
         if let Ok(mut state) = self.state.lock() {
             if !std::mem::take(&mut state.inbox_pending) { return; }
             let now = Instant::now();
             state.inbox_after = now + Duration::from_secs(30);
-            let (Some(raw), Some(wall)) = (raw, wall_millis()) else { return };
-            if state.stopped || !State::alive(state.last_verified, now) { return; }
+            let Some(raw) = raw else { return state.incoming.pause_previews() };
+            let Some(wall) = wall_millis() else { return state.incoming.pause_previews() };
+            if state.stopped || !State::alive(state.last_verified, now) { return state.incoming.pause_previews(); }
             let State { xuid, title, incoming, .. } = &mut *state;
             let Some(receiver) = xuid.as_deref() else { return };
             incoming.expire(now);
+            incoming.observe_previews(raw, receiver, player, now, wall);
             incoming.offer_activity_inbox(raw, receiver, title, now, wall);
         }
     }
@@ -674,16 +701,20 @@ impl Bridge {
         let state = self.state.lock().ok()?;
         (!state.stopped && State::alive(state.last_verified, Instant::now())).then(|| state.title.clone())
     }
-    pub(crate) fn incoming(&self) -> Vec<Value> {
+    #[cfg(test)]
+    pub(crate) fn incoming(&self) -> Vec<Value> { self.invite_views().0 }
+    pub(crate) fn invite_views(&self) -> (Vec<Value>, Vec<Value>) {
         self.state.lock().map_or_else(
-            |_| Vec::new(),
+            |_| Default::default(),
             |mut state| {
                 let now = Instant::now();
                 state.incoming.expire(now);
                 if state.stopped || !State::alive(state.last_verified, now) {
-                    return Vec::new();
+                    return Default::default();
                 }
-                state.incoming.project()
+                let mut rows = state.incoming.project();
+                if let Some(wall)=wall_millis() { state.incoming.claim_views(&mut rows,now,wall); }
+                (rows, state.incoming.preview_notices())
             },
         )
     }
@@ -696,6 +727,10 @@ impl Bridge {
         state.incoming.expire(now);
         if state.stopped || !State::alive(state.last_verified, now) {
             return Err(invalid("The game is not ready to accept an invitation."));
+        }
+        if let (Some(receiver),Some(wall))=(state.xuid.clone(),wall_millis()) {
+            if state.incoming.claim_busy(id,now,wall) { return Err(invalid("The game is not ready to accept an invitation.")); }
+            if state.incoming.confirm_claim(id,&receiver,now,wall) { return Ok(()); }
         }
         let State {
             incoming,
@@ -718,6 +753,16 @@ impl Bridge {
                 state.picker.project()
             },
         )
+    }
+    pub(crate) fn finish_players(&self, id: &str, selection: Option<&str>) -> io::Result<()> {
+        let mut state = self.state.lock().map_err(|_| invalid("Player picker closed."))?;
+        let now = Instant::now();
+        state.picker.prune(now);
+        if !state.stopped && state.last_authenticated.is_some() && state.picker.finish_players(id, selection, now) {
+            Ok(())
+        } else {
+            Err(invalid("Invalid player selection."))
+        }
     }
     pub(crate) fn picker_action(&self, id: &str, recipient: Option<&str>) -> io::Result<()> {
         let mut state = self
@@ -774,6 +819,10 @@ impl Bridge {
     pub(crate) fn fixture_start(title: u32) -> io::Result<Self> {
         Self::start_with_presence(title, None)
     }
+    pub(crate) fn fixture_baseline(&self, receiver:&str,player:&str) {
+        self.state.lock().unwrap().incoming.observe_previews(&serde_json::json!({"recipient":receiver,"items":[]}),receiver,player,
+            Instant::now()-Duration::from_secs(30),wall_millis().unwrap()-30000);
+    }
 
     pub(crate) fn fixture_exchange(&self, words: &[&str]) -> (u32, Vec<String>) {
         fixture_exchange(self.port, &self.secret, words).unwrap()
@@ -815,6 +864,61 @@ fn fixture_exchange(port: u16, secret: &str, words: &[&str]) -> io::Result<(u32,
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn mailbox_v1_loopback_requires_receiver_and_preserves_live_and_outbound() {
+        const HANDLE:&str="12345678-1234-1234-1234-123456789abc";
+        const ID:&str="11111111-2222-3333-4444-555555555555";
+        let poll=["mailbox-v1","42","123","1","",""];
+        for mode in ["legacy","pending","normal","before","during","removed","revoked","conflict","lost"] {
+            let b=Bridge::fixture_start(123).unwrap();
+            assert_eq!(b.fixture_exchange(&poll).0,DENIED);
+            assert_eq!(b.fixture_exchange(&["hello-events","42","123"]).0,PENDING);
+            assert!(b.query_identity()); b.identity(Some("42"));
+            assert_eq!(b.fixture_exchange(&["hello-events","42","123"]).0,OK);
+            assert_eq!(b.fixture_exchange(&["mailbox-v1","43","123","1","",""]).0,DENIED);
+            assert_eq!(b.fixture_exchange(&["mailbox-v1","42","124","1","",""]).0,DENIED);
+            if mode!="legacy" {
+                let mut probe=poll;if mode=="pending"{probe[3]="0";}
+                assert_eq!(b.fixture_exchange(&probe),(OK,vec![]));
+            }
+            let wall=wall_millis().unwrap();
+            let stamp=|ms|chrono::DateTime::from_timestamp_millis(ms as i64).unwrap().to_rfc3339();
+            let raw=json!({"recipient":"42","items":[{"id":"fixture","kind":"game","handleType":"mpsd","gameInvite":true,
+                "titleId":"123","sender":"88","gamertag":"A friend","handle":HANDLE,"timestamp":stamp(wall-1000),
+                "activationInfo":"not-context","expiration":stamp(wall+60000)}]});
+            b.state.lock().unwrap().incoming.observe_previews(&json!({"recipient":"42","items":[]}),"42","fixture",Instant::now()-Duration::from_secs(30),wall-30000);
+            assert!(b.query_inbox());b.apply_inbox(Some(&raw),"fixture");
+            let (rows,preview)=b.invite_views();assert_eq!(preview.len(),1);
+            assert!(b.accept(preview[0]["noticeId"].as_str().unwrap()).is_err());
+            if matches!(mode,"legacy"|"pending") {assert!(rows.is_empty());continue;}
+            assert_eq!(rows.len(),1);let id=rows[0]["id"].as_str().unwrap();
+            assert_eq!(rows[0]["avatarKey"],preview[0]["avatarKey"]);assert_eq!(rows[0]["noticeId"],preview[0]["noticeId"]);
+            assert!(rows[0].get("senderXuid").is_none());assert!(!rows[0].to_string().contains(HANDLE));
+            assert_eq!(b.fixture_exchange(&poll),(OK,vec![]));
+            let base=format!("ms-xbl-multiplayer://inviteHandleAccept?handle={HANDLE}&invitedXuid=42&senderXuid=88");
+            let live=format!("{}&context=full%20value",base.replace(HANDLE,&HANDLE.to_ascii_uppercase()));
+            let end=(wall+59000).to_string();let notify=["notify",ID,&live,"A friend",&end];
+            if mode=="before" {
+                assert_eq!(b.fixture_exchange(&notify).0,OK);assert_eq!(b.incoming()[0]["id"],id);
+                b.accept(id).unwrap();assert_eq!(b.fixture_exchange(&["events","0"]).1[2],live);
+                assert_eq!(b.fixture_exchange(&poll),(OK,vec![]));continue;
+            }
+            b.queue("89").unwrap();b.accept(id).unwrap();assert!(b.accept(id).is_err());assert!(b.incoming().is_empty());
+            if mode=="during" {assert_eq!(b.fixture_exchange(&notify).0,1);}
+            if mode=="conflict" {assert_eq!(b.fixture_exchange(&["notify",ID,&live.replace("senderXuid=88","senderXuid=89"),"Other",&end]).0,1);}
+            if mode=="removed" {assert_eq!(b.fixture_exchange(&["mailbox-v1","42","123","0","",""]),(OK,vec![]));}
+            if mode=="revoked" {assert_eq!(b.fixture_exchange(&["hello-events","43","123"]).0,DENIED);assert_eq!(b.fixture_exchange(&poll).0,DENIED);continue;}
+            let (hr,out)=b.fixture_exchange(&["events","0"]);assert_eq!(hr,OK);assert_eq!(&out[..2],["1","activity"]);
+            assert_eq!(b.fixture_exchange(&["complete",&out[2],"0"]).0,OK);assert_eq!(b.outcome(),Some(Outcome::Sent));
+            let (hr,msg)=b.fixture_exchange(&poll);assert_eq!(hr,OK);
+            if matches!(mode,"removed"|"conflict") {assert!(msg.is_empty());continue;}
+            assert_eq!(msg,["mailbox-v1",id,if mode=="during"{&live}else{&base},"3000"]);
+            assert_eq!(b.fixture_exchange(&poll),(OK,vec![]));assert_eq!(b.fixture_exchange(&notify).0,1);
+            if mode!="lost" {assert_eq!(b.fixture_exchange(&["mailbox-v1","42","123","1",id,"entered"]),(OK,vec![]));}
+            assert_eq!(b.fixture_exchange(&["events","1"]).0,PENDING);assert!(b.incoming().is_empty());
+        }
+    }
     #[test]
     fn title_presence_loopback_uses_only_the_owned_title_and_independently_verified_player() {
         let (publisher, actions) = presence::Publisher::fixture();
@@ -1101,6 +1205,56 @@ mod tests {
     }
 
     #[test]
+    fn game_invite_player_picker_is_selection_only_and_bound_to_the_caller() {
+        const ID: &str = "11223344-1234-1234-1234-123456789abc";
+        const OTHER: &str = "11223344-1234-1234-1234-123456789abd";
+        let bridge = Bridge::start(123, None).unwrap();
+        let request = ["present-players-v1", ID, "Choose players", "1", "3", "61,62,63", "62"];
+        assert_eq!(bridge.fixture_exchange(&request).0, DENIED);
+        assert_eq!(bridge.fixture_exchange(&["hello", "42", "123"]).0, PENDING);
+        assert!(bridge.query_identity());
+        bridge.identity(Some("42"));
+        assert_eq!(bridge.fixture_exchange(&["hello-events", "42", "123"]).0, OK);
+        for (index, bad) in [(2,"\u{7f}"),(3,"4"),(4,"0"),(5,"61,61"),(5,"061,62"),(5,""),(6,"62,62"),(6,"64")] {
+            let mut invalid = request;
+            invalid[index] = bad;
+            assert_eq!(bridge.fixture_exchange(&invalid).0, INVALID);
+        }
+        assert_eq!(bridge.fixture_exchange(&request).0, OK);
+        assert_eq!(bridge.fixture_exchange(&["present-activity", ID]).0, INVALID);
+        assert_eq!(bridge.fixture_exchange(&["selection", ID]).0, INVALID);
+        assert_eq!(bridge.fixture_exchange(&["cancel", ID]).0, INVALID);
+        assert_eq!(bridge.fixture_exchange(&["selection-players-v1", ID]).0, PENDING);
+        assert_eq!(bridge.fixture_exchange(&["selection-players-v1", OTHER]).0, INVALID);
+        assert!(bridge.picker_action(ID, Some("62")).is_err());
+        assert!(bridge.finish_players(OTHER, Some("62")).is_err());
+        for bad in ["", "61,61", "62,99", " 61"] { assert!(bridge.finish_players(ID, Some(bad)).is_err()); }
+        bridge.finish_players(ID, Some("63,61")).unwrap();
+        assert!(bridge.finish_players(ID, Some("62")).is_err());
+        assert_eq!(bridge.fixture_exchange(&["selection-players-v1", ID]), (OK, vec!["63,61".into()]));
+        assert_eq!(bridge.fixture_exchange(&["selection-players-v1", ID]).0, INVALID);
+        assert_eq!(bridge.fixture_exchange(&["events", "0"]).0, PENDING);
+        let mut empty = request;
+        empty[3] = "0";
+        assert_eq!(bridge.fixture_exchange(&empty).0, OK);
+        bridge.finish_players(ID, Some("")).unwrap();
+        assert_eq!(bridge.fixture_exchange(&["selection-players-v1", ID]), (OK, vec![String::new()]));
+        assert_eq!(bridge.fixture_exchange(&request).0, OK);
+        bridge.finish_players(ID, None).unwrap();
+        assert_eq!(bridge.fixture_exchange(&["selection-players-v1", ID]), (ABORT, vec![]));
+        assert_eq!(bridge.fixture_exchange(&request).0, OK);
+        assert_eq!(bridge.fixture_exchange(&["cancel-players-v1", ID]).0, OK);
+        assert_eq!(bridge.fixture_exchange(&request).0, OK);
+        bridge.state.lock().unwrap().picker.prune(Instant::now() + Duration::from_secs(181));
+        assert_eq!(bridge.fixture_exchange(&["selection-players-v1", ID]), (ABORT, vec![]));
+        assert_eq!(bridge.fixture_exchange(&request).0, OK);
+        assert_eq!(bridge.fixture_exchange(&["hello", "43", "123"]).0, DENIED);
+        assert!(bridge.picker_requests().is_empty());
+        assert!(bridge.finish_players(ID, Some("62")).is_err());
+        assert_eq!(bridge.fixture_exchange(&["selection-players-v1", ID]).0, DENIED);
+    }
+
+    #[test]
     fn game_invite_picker_loopback_returns_only_an_explicit_choice() {
         const FIRST: &str = "12345678-1234-1234-1234-123456789abc";
         const SECOND: &str = "12345678-1234-1234-1234-123456789abd";
@@ -1200,14 +1354,21 @@ mod tests {
         assert!(!json!(bridge.picker_requests())
             .to_string()
             .contains("private-session"));
+        assert_eq!(bridge.fixture_exchange(&["hello-events", "42", "123"]).0, OK);
+        assert_eq!(bridge.view(), "sending");
+        assert!(bridge.state.lock().unwrap().queue("82", THIRD.into(), Instant::now()).is_err());
         bridge.picker_action(SECOND, None).unwrap();
+        assert_eq!(bridge.view(), "ready");
         assert_eq!(
             bridge.fixture_exchange(&["selection", SECOND]),
             (ABORT, vec![])
         );
         assert_eq!(bridge.fixture_exchange(&["present-activity", THIRD]).0, OK);
         bridge.picker_action(THIRD, Some("82")).unwrap();
+        assert_eq!(bridge.view(), "sending");
+        assert!(bridge.state.lock().unwrap().queue("82", SECOND.into(), Instant::now()).is_err());
         assert_eq!(bridge.fixture_exchange(&["cancel", THIRD]).0, OK);
+        assert_eq!(bridge.view(), "ready");
         assert_eq!(
             bridge.fixture_exchange(&["selection", THIRD]),
             (ABORT, vec![])
@@ -1216,6 +1377,52 @@ mod tests {
         assert!(bridge.picker_requests().is_empty());
         assert!(bridge.picker_action(THIRD, Some("81")).is_err());
         eprintln!("[picker-loopback] hello-only=true exact-selection=true sent-only-on-complete=true dual-cancel=true redaction=true distinct-from-direct-send=true");
+    }
+
+    #[test]
+    fn game_invite_many_is_one_shot_scoped_and_reports_partial_outcomes() {
+        const ID:&str="11223344-1234-1234-1234-123456789abc";
+        for op in ["present-many-v1","present-activity-many-v1","present-activity"] {
+            let bridge=Bridge::start(123,None).unwrap();
+            let mut present=vec![op,ID];
+            if op=="present-many-v1" { present.extend([ID,"lobby","actual","",""]); }
+            let call=|args:&[&str]| bridge.fixture_exchange(args).0;
+            assert_eq!(call(&present),DENIED);
+            assert_eq!(call(&["hello","42","123"]),PENDING);
+            assert!(bridge.query_identity()); bridge.identity(Some("42"));
+            assert_eq!(call(&["hello","42","123"]),OK);
+            assert_eq!(call(&present),OK);
+            for bad in ["","41,41","41,42","41,", "041,43","41,18446744073709551616"] { assert!(bridge.picker_action(ID,Some(bad)).is_err()); }
+            let large=(100000..102000).map(|n|n.to_string()).collect::<Vec<_>>().join(",");
+            assert!(bridge.picker_action(ID,Some(&large)).is_err());
+            if op=="present-activity" {
+                assert!(bridge.picker_action(ID,Some("41,43")).is_err());
+                assert_eq!(call(&["selection-many-v1",ID]),INVALID);
+                bridge.picker_action(ID,Some("41")).unwrap();
+                assert_eq!(bridge.fixture_exchange(&["selection",ID]),(OK,vec!["41".into()]));
+                continue;
+            }
+            assert_eq!(call(&["selection",ID]),INVALID);
+            assert_eq!(call(&["cancel",ID]),INVALID);
+            assert_eq!(call(&["selection-many-v1",ID]),PENDING);
+            bridge.picker_action(ID,Some("41,43")).unwrap();
+            assert!(bridge.picker_action(ID,Some("41")).is_err());
+            assert_eq!(bridge.fixture_exchange(&["selection-many-v1",ID]),(OK,vec!["41,43".into()]));
+            assert_eq!(call(&["selection-many-v1",ID]),ABORT);
+            assert_eq!(call(&["cancel-many-v1",ID]),INVALID);
+            assert_eq!(call(&["complete",ID,"0"]),INVALID);
+            let complete=|hr:&str,a:&str,n:&str|call(&["complete-many-v1",ID,hr,a,n]);
+            assert_eq!(complete("0","1","2"),INVALID);
+            assert_eq!(complete("0","2","3"),INVALID);
+            if op=="present-many-v1" { assert_eq!(complete("2147500037","1","2"),OK); }
+            else { assert_eq!(complete("2147500037","1","2"),INVALID); assert_eq!(complete("0","2","2"),OK); }
+            assert_eq!(complete("0","2","2"),INVALID);
+            let other="11223344-1234-1234-1234-123456789abd";
+            present[1]=other;
+            assert_eq!(call(&present),OK);
+            bridge.picker_action(other,None).unwrap();
+            assert_eq!(call(&["selection-many-v1",other]),ABORT);
+        }
     }
 
     #[test]

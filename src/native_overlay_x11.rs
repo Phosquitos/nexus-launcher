@@ -103,21 +103,20 @@ impl Monitor {
     fn contains(self, x: i32, y: i32) -> bool {
         x >= self.x && y >= self.y && x < self.x + self.w as i32 && y < self.y + self.h as i32
     }
-    fn box_for(self, side: Side, chat: bool) -> (i16, i16, u16, u16) {
-        self.box_at(side, chat, Placement::default())
-    }
-    fn box_at(self, side: Side, chat: bool, desired: Placement) -> (i16, i16, u16, u16) {
+    fn box_at(self, side: Side, chat: bool, desired: Placement, centered: bool) -> (i16, i16, u16, u16) {
         let outer_w = (self.w.saturating_sub(48)).max(1);
         let outer_h = (self.h.saturating_sub(48)).max(1);
         let w = outer_w.min(if chat { CHAT_WIDTH } else { WIDTH }) as i32;
         let h = outer_h.min(HEIGHT) as i32;
         let p = desired.clamped((self.w, self.h), (w as u32, h as u32));
-        let x = if side == Side::Left {
+        let x = if centered {
+            self.x + (self.w as i32 - w) / 2
+        } else if side == Side::Left {
             self.x + p.edge
         } else {
             self.x + self.w as i32 - w - p.edge
         };
-        let y = self.y + p.top;
+        let y = self.y + if centered { (self.h as i32 - h) / 2 } else { p.top };
         (
             x.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
             y.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
@@ -380,6 +379,32 @@ impl Drop for Host<'_> {
     }
 }
 
+fn card_event(card:&mut super::notice::CardPointer,id:u32,event:Event) {
+    match event {
+        Event::ButtonPress(e) | Event::ButtonRelease(e) if e.event==id && e.detail==1 && e.response_type & 0x80 == 0 => {
+            card.motion(e.event_x.into(),e.event_y.into());
+            card.button(e.response_type == xproto::BUTTON_PRESS_EVENT);
+        }
+        Event::MotionNotify(e) if e.event==id && e.response_type & 0x80 == 0 => card.motion(e.event_x.into(),e.event_y.into()),
+        Event::LeaveNotify(e) if e.event==id => card.leave(),
+        _ => {}
+    }
+}
+
+#[test]
+fn notice_click_x11_own_window_primary_paired_only() {
+    for (event,detail,extra,x,ok) in [(7,1,0,50,true),(8,1,0,50,false),(7,2,0,50,false),(7,1,128,50,false),(7,1,0,2,false)] {
+        let mut card=super::notice::CardPointer::default();card.size=Some((380,100));
+        let control=super::notice::NoticeControl::default();
+        card_event(&mut card,7,Event::ButtonPress(xproto::ButtonPressEvent{
+            response_type:xproto::BUTTON_PRESS_EVENT|extra,event,detail,event_x:x,event_y:42,..Default::default()}));
+        assert!(!card.done(&control,false));
+        card_event(&mut card,7,Event::ButtonRelease(xproto::ButtonReleaseEvent{
+            response_type:xproto::BUTTON_RELEASE_EVENT,event:7,detail:1,event_x:50,event_y:42,..Default::default()}));
+        assert_eq!(card.done(&control,false),ok);
+    }
+}
+
 pub(super) fn run_notice(
     control: &super::notice::NoticeControl,
     notice: &super::Notice,
@@ -448,7 +473,10 @@ pub(super) fn run_notice(
         &xproto::CreateWindowAux::new()
             .override_redirect(1)
             .background_pixel(background)
-            .event_mask(xproto::EventMask::EXPOSURE),
+            .event_mask(if control.interactive {
+                use xproto::EventMask as Mask;
+                Mask::EXPOSURE | Mask::BUTTON_PRESS | Mask::BUTTON_RELEASE | Mask::POINTER_MOTION | Mask::LEAVE_WINDOW
+            } else {xproto::EventMask::EXPOSURE}),
     )?
     .check()?;
     let host = Host {
@@ -475,7 +503,7 @@ pub(super) fn run_notice(
         name,
     )?
     .check()?;
-    // The Bounding shape is the visible card; Input is explicitly empty.
+    // No input before a visible frame, or at any time for passive notices.
     c.shape_rectangles(
         shape::SO::SET,
         shape::SK::INPUT,
@@ -496,19 +524,31 @@ pub(super) fn run_notice(
             c.map_window(id)?.check()?;
             host.draw(&pixels, w as u16, h as u16)?;
             c.get_window_attributes(id)?.reply()?;
+            let mut card=super::notice::CardPointer::default();
+            if control.interactive && !control.stopped() {
+                card.size=Some((w,h));
+                let rects=super::notice::card_region((w,h)).map(|(x,y,width,height)|xproto::Rectangle {
+                    x:x as i16,y:y as i16,width:width as u16,height:height as u16
+                }).collect::<Vec<_>>();
+                c.shape_rectangles(shape::SO::SET,shape::SK::INPUT,xproto::ClipOrdering::UNSORTED,id,0,0,&rects)?.check()?;
+            }
             control.shown();
             let mut _audio: Option<super::notification_audio::Playback> = None;
             if control.claim_audio() {
                 _audio = super::notification_audio::play();
             }
             let expiry = super::notice::notice_deadline();
-            while !control.stopped() && Instant::now() < expiry {
+            loop {
                 while let Some(event) = c.poll_for_event()? {
-                    if matches!(event,Event::Expose(e) if e.window==id && e.count==0) {
-                        host.draw(&pixels, w as u16, h as u16)?;
+                    match event {
+                        Event::Expose(e) if e.window==id && e.count==0 => host.draw(&pixels,w as u16,h as u16)?,
+                        other if control.interactive => card_event(&mut card,id,other),
+                        _ => {}
                     }
+                    if card.done(control, Instant::now() >= expiry) { break; }
                 }
-                std::thread::sleep(Duration::from_millis(30));
+                if card.done(control, Instant::now() >= expiry) { break; }
+                std::thread::sleep(Duration::from_millis(if control.interactive {8} else {30}));
             }
         }
         Shape::Pulse => {
@@ -648,14 +688,14 @@ pub(super) fn run(
         close,
         compose,
     } = scene(mail, side)?;
-    if mail
-        .lock()
-        .map_err(|_| "Overlay owner unavailable")?
-        .stopped
-    {
-        return Ok(());
-    }
-    let (x, y, w, h) = output.box_for(side, false);
+    let mut centered = {
+        let state = mail.lock().map_err(|_| "Overlay owner unavailable")?;
+        if state.stopped {
+            return Ok(());
+        }
+        super::game_picker(state.update.as_ref())
+    };
+    let (x, y, w, h) = output.box_at(side, false, Placement::default(), centered);
     let id = c.generate_id()?;
     let gc = c.generate_id()?;
     let previous_focus = c.get_input_focus()?.reply()?.focus;
@@ -744,6 +784,7 @@ pub(super) fn run(
                     .and_then(|p| p.chat.as_ref())
                     .map(|chat| chat.token)
                 || panel.recipient.visit != previous.as_ref().map_or(0, |p| p.recipient.visit)
+                || panel.game_dialog.as_ref().map(|d| &d.id) != previous.as_ref().and_then(|p| p.game_dialog.as_ref().map(|d| &d.id))
             {
                 compose.set(false);
                 typing = false;
@@ -753,8 +794,8 @@ pub(super) fn run(
         }
         let chat = previous
             .as_ref()
-            .is_some_and(|p| p.chat.is_some() && !p.party.open && p.profile.is_none() && p.party.input_note.is_none());
-        let recipient = previous.as_ref().is_some_and(|p| p.recipient.visit > 0);
+            .is_some_and(|p| p.game_dialog.is_none() && p.chat.is_some() && !p.party.open && p.profile.is_none() && p.party.input_note.is_none());
+        let recipient = previous.as_ref().is_some_and(|p| p.recipient.visit > 0 || p.game_dialog.is_some());
         let can_compose = (chat || recipient) && focused && keymap.is_some();
         if !can_compose {
             typing = false;
@@ -769,9 +810,14 @@ pub(super) fn run(
                 view.invoke_focus_compose();
             }
         }
-        if chat != was_chat {
+        let picker = super::game_picker(previous.as_ref());
+        if chat != was_chat || centered != picker {
+            if centered != picker {
+                drag = None;
+                centered = picker;
+            }
             was_chat = chat;
-            let (x, y, w, h) = output.box_at(side, chat, placement);
+            let (x, y, w, h) = output.box_at(side, chat, placement, centered);
             c.configure_window(
                 id,
                 &xproto::ConfigureWindowAux::new()
@@ -836,7 +882,7 @@ pub(super) fn run(
                             .clamped((output.w, output.h), (size.0.into(), size.1.into()));
                         if next != placement {
                             placement = next;
-                            let (x, y, _, _) = output.box_at(side, chat, placement);
+                            let (x, y, _, _) = output.box_at(side, chat, placement, centered);
                             c.configure_window(
                                 id,
                                 &xproto::ConfigureWindowAux::new()
@@ -856,7 +902,7 @@ pub(super) fn run(
                 }
                 Event::ButtonPress(e) if e.event == id && e.response_type & 0x80 == 0 => {
                     let pos = LogicalPosition::new(e.event_x as f32, e.event_y as f32);
-                    if e.detail == 1 && drag_zone(u32::from(size.0), pos) {
+                    if !centered && e.detail == 1 && drag_zone(u32::from(size.0), pos) {
                         drag = Some((
                             e.root_x.into(),
                             e.root_y.into(),

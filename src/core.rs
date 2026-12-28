@@ -674,7 +674,7 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
     methods.extend(crate::core_xbox::METHODS.iter().copied());
     methods.extend(crate::core_social::METHODS.iter().copied());
     if party_supported {methods.extend(crate::core_party::METHODS.iter().copied());}
-    methods.extend([crate::core_game_invite::SEND,crate::core_game_invite::ACCEPT,crate::core_game_invite::CHOOSE,crate::core_game_invite::CANCEL]);
+    methods.extend([crate::core_game_invite::SEND,crate::core_game_invite::ACCEPT,crate::core_game_invite::CHOOSE,crate::core_game_invite::CANCEL,crate::core_game_invite::PLAYERS]);
     methods.extend(["check-game-updates","stop-game-update-check","game-update-preview"]);
     methods.extend([crate::domain::wire::SAVE_FOLDER,crate::domain::wire::RUNTIME_FOLDER,crate::domain::wire::BACKEND_FOLDER,crate::domain::wire::SET_SIGNIN_BROWSER,crate::core_logout::METHOD,crate::core_saved_accounts::READ,crate::core_saved_accounts::USE,crate::core_saved_accounts::FORGET]);
     data["savedPlayersSupported"]=crate::core_saved_players::available(profile).into();
@@ -2252,6 +2252,19 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
             match result {
                 Ok(())=>send(json!({"v":wire::VERSION,"kind":"response","id":id,"ok":true,"result":{"queued":true}}))?,
                 Err(error)=>send(json!({"v":wire::VERSION,"kind":"response","id":id,"ok":false,"error":{"code":"GAME_INVITE_UNAVAILABLE","message":error.to_string(),"retryable":false}}))?,
+            }
+            continue;
+        }
+        if method==Some(crate::core_game_invite::PLAYERS) {
+            let result=(||->io::Result<()> {
+                let args=args.filter(|a|main_request && a.len()==4).ok_or_else(||invalid("Invalid player selection."))?;
+                let (Some(operation),Some(player),Some(request))=(args[0].as_str(),args[1].as_str(),args[2].as_str()) else{return Err(invalid("Invalid player selection."));};
+                let selection=match &args[3] { Value::Null=>None, Value::String(s)=>Some(s.as_str()), _=>return Err(invalid("Invalid player selection.")) };
+                play.as_mut().ok_or_else(||invalid("No game is running."))?.finish_players(operation,player,request,selection,&data["auth"])
+            })();
+            match result {
+                Ok(())=>send(json!({"v":wire::VERSION,"kind":"response","id":id,"ok":true,"result":{"phase":"finished"}}))?,
+                Err(_)=>send(json!({"v":wire::VERSION,"kind":"response","id":id,"ok":false,"error":{"code":"PLAYER_PICKER_UNAVAILABLE","message":"Player selection unavailable.","retryable":false}}))?,
             }
             continue;
         }
