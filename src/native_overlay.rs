@@ -45,6 +45,8 @@ pub(crate) fn x11_display_name() -> Option<String> {
 mod notice;
 #[path = "native_overlay_achievement_audio.rs"]
 mod achievement_audio;
+#[path = "native_overlay_notification_audio.rs"]
+mod notification_audio;
 pub(crate) use notice::{Notice, NoticeKind, NoticeWorker};
 
 const WIDTH: u32 = 328;
@@ -104,10 +106,10 @@ impl Placement {
     }
 }
 fn drag_zone(width: u32, position: LogicalPosition) -> bool {
-    let bar = 344.0f32.min(width.saturating_sub(8) as f32);
+    let bar = 320.0f32.min(width.saturating_sub(8) as f32);
     let x = position.x - (width as f32 - bar) / 2.;
     // Matches the isolated logo/grip, not the tabs or Close.
-    x >= 3. && x < (if bar >= 285. { 72. } else { 42. }) && (4.0..46.0).contains(&position.y)
+    x >= 3. && x < 42. && (6.0..59.0).contains(&position.y)
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -119,15 +121,36 @@ pub(crate) struct Message {
 }
 // Decoded pixels are thread-safe; Slint images belong to their own renderer.
 #[derive(Clone, Debug)]
-pub(crate) struct AvatarPixels(Arc<slint::SharedPixelBuffer<slint::Rgba8Pixel>>);
+pub(crate) struct AvatarPixels(Arc<AvatarData>);
+
+#[derive(Debug)]
+struct AvatarData {
+    original: slint::SharedPixelBuffer<slint::Rgba8Pixel>,
+    portraits: [std::sync::OnceLock<slint::SharedPixelBuffer<slint::Rgba8Pixel>>; 5],
+}
 
 impl AvatarPixels {
     pub(crate) fn from_image(image: &slint::Image) -> Option<Self> {
-        image.to_rgba8().map(|pixels| Self(Arc::new(pixels)))
+        image.to_rgba8().map(|original| Self(Arc::new(AvatarData { original, portraits: Default::default() })))
     }
 
     fn image(&self) -> slint::Image {
-        slint::Image::from_rgba8(self.0.as_ref().clone())
+        slint::Image::from_rgba8(self.0.original.clone())
+    }
+
+    // Software rendering samples large portraits unevenly. Cache each visible
+    // size with its source so speaking updates never resample the whole roster.
+    fn portrait(&self, size: u32) -> slint::Image {
+        let source = &self.0.original;
+        if !(32..=36).contains(&size) || source.width() != source.height() || source.width() <= size {
+            return self.image();
+        }
+        let pixels = self.0.portraits[(size - 32) as usize].get_or_init(|| {
+            let Some(input) = image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(source.width(), source.height(), source.as_bytes()) else { return source.clone() };
+            let small = image::imageops::thumbnail(&input, size, size);
+            slint::SharedPixelBuffer::clone_from_slice(small.as_raw(), size, size)
+        });
+        slint::Image::from_rgba8(pixels.clone())
     }
 }
 
@@ -140,6 +163,7 @@ impl Eq for AvatarPixels {}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Chat {
+    pub visit: u64,
     pub token: i32,
     pub name: String,
     pub presence: String,
@@ -208,12 +232,15 @@ pub(crate) struct InboxPanel {
     pub status: String,
     pub retry: bool,
     pub retry_label: String,
+    pub unread_label: String,
+    pub unread_hint: bool,
     pub rows: Vec<InboxRow>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct InboxRow {
     pub token: i32,
     pub name: String,
+    pub time: String,
     pub preview: String,
     pub unread: bool,
 }
@@ -285,12 +312,17 @@ pub(crate) struct Panel {
     // stable token. Only cached pixels live here; the validated source URL
     // stays in the controller so a changed or revoked source cannot paint.
     pub friend_pictures: std::collections::HashMap<i32, AvatarPixels>,
+    pub inbox_pictures: std::collections::HashMap<i32, AvatarPixels>,
     pub selected: i32,
     pub chat_available: bool,
     pub chat: Option<Chat>,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PartyPanel {
+    pub dock: bool,
+    pub invitations_title: String,
+    pub input_title: String,
+    pub input_note: Option<String>,
     pub available: bool,
     pub open: bool,
     pub title: String,
@@ -301,10 +333,18 @@ pub(crate) struct PartyPanel {
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PartyButton {
+    pub is_self: bool,
+    pub control: String,
+    pub checked: bool,
+    pub speaking: bool,
+    pub picture: Option<AvatarPixels>,
+    pub inviter: String,
+    pub dismiss: Option<(i32, String)>,
     pub token: i32,
     pub label: String,
     pub enabled: bool,
     pub member_name: String,
+    pub member_role: String,
     pub member_detail: String,
 }
 
@@ -347,24 +387,71 @@ slint::slint! {
     struct OutgoingRow { token: int, title: string, phase: string, choosing: bool, can-choose: bool, can-send: bool, can-cancel: bool, recipient: string, send-label: string }
     struct FriendRow { token: int, name: string, presence: string, online: bool, initials: string, tint: color, picture: image, picture-loaded: bool }
     struct RelationshipRow {token:int,label:string}
-    struct PartyRow {token:int,label:string,enabled:bool,member-name:string,member-detail:string}
-    struct ConversationRow { token:int, name:string, preview:string, unread:bool }
+    struct PartyRow {token:int,label:string,enabled:bool,member-name:string,member-detail:string,member-role:string,control:string,checked:bool,speaking:bool,portrait:FriendRow,dismiss:int,dismiss-label:string}
+    struct ConversationRow { token:int, name:string, preview:string,time:string, unread:bool, portrait:FriendRow }
     struct IncomingRow { token: int, title: string, detail: string, enabled: bool }
-    struct ChatRow { author: string, message: string, time: string, mine: bool, offset: length, row-height: length }
+    struct ChatRow { author: string, message: string, time: string, mine: bool }
     component BarButton inherits Rectangle {
         in property <string> label;
         in property <bool> tab: false;
+        in property <bool> compact-action: false;
         out property <length> label-width: measurement.preferred-width + 14px;
-        out property <bool> label-fits: measurement.preferred-width <= caption.width;
+        out property <bool> label-fits: measurement.preferred-width <= (root.tab ? 84px : caption.width);
         measurement := Text { visible: false; text: root.label; font-size: 13px; font-weight: 600; }
         in property <bool> enabled: true;
         in property <bool> active;
         in property <bool> neutral;
         callback clicked;
-        border-radius: 3px;
-        background: !root.enabled ? #2c2e2c : root.active ? (hit.has-hover ? #3c8030 : #326c29) : root.neutral && !hit.has-hover ? transparent : hit.has-hover ? #454b43 : #383c37;
-        caption := Text { x: 4px; width: parent.width - 8px; height: parent.height; text: root.label; wrap: root.tab ? char-wrap : no-wrap; color: root.enabled ? #f2f4f0 : #b2b8b0; font-size: 13px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; overflow: root.tab ? clip : elide; }
-        hit := TouchArea { enabled: root.enabled; clicked => { root.clicked(); } }
+        in property <image> icon;
+        in property <bool> has-icon: false;
+        in property <bool> chosen: false;
+        in property <int> target: 0;
+        in property <bool> show-label: !root.tab || root.chosen;
+        accessible-role: button; accessible-label: root.label; accessible-enabled: root.enabled;
+        accessible-action-default => { if root.enabled { root.clicked(); } }
+        border-radius: 9px;
+        background: !root.enabled && !root.neutral ? #2c3036 : root.active && root.enabled ? (hit.has-hover ? #00a85a : #008746) : root.neutral && !hit.has-hover && !root.chosen ? transparent : hit.has-hover ? #484e58 : #303640;
+        if root.has-icon: Image {
+            x:root.show-label ? (root.compact-action ? 6px : 9px) : (parent.width - self.width)/2; y:(parent.height - self.height)/2;
+            width:root.tab ? 19px : root.compact-action ? 16px : 18px; height:self.width; source:root.icon;
+            colorize: !root.enabled ? #939ba5 : root.chosen ? #00cc6a : root.tab ? #b4b8bf : #f5f5f5;
+        }
+        caption := Text { visible:root.show-label; x:root.tab ? 34px : (root.has-icon ? (root.compact-action ? 23px : 29px) : 4px); width:max(1px,parent.width - self.x - 2px);
+            height:parent.height; text:root.label; color:root.enabled ? #f5f5f5 : #b4b8bf; font-size:root.compact-action ? 12px : 13px; font-weight:600;
+            horizontal-alignment:root.tab ? left : center; vertical-alignment:center; overflow:elide;
+        }
+        hit := TouchArea { enabled: root.enabled; private property <int> pressed-target;
+            pointer-event(ev) => { if ev.kind == PointerEventKind.down { self.pressed-target = root.target; } }
+            clicked => { if self.pressed-target == root.target { root.clicked(); } }
+        }
+    }
+    component VoiceButton inherits Rectangle {
+        in property <PartyRow> action;
+        callback trigger(int);
+        in property <bool> compact: false;
+        private property <string> kind: action.control;
+        accessible-role: button; accessible-label: action.label; accessible-enabled: action.enabled;
+        accessible-action-default => { if action.enabled { root.trigger(action.token); } }
+        private property <bool> flat: root.compact && kind != "invite-accept" && kind != "invite-dismiss";
+        border-radius: 9px; border-width: root.flat ? 0px : 1px; border-color: hit.has-hover ? #a0bb98 : #434950;
+        background: kind == "mic" && action.checked ? (hit.has-hover ? #00a85a : #008746) : hit.has-hover ? #484e58 : root.flat ? transparent : #25292f;
+        opacity: action.enabled ? 1 : 0.55;
+        Image {
+            x:(parent.width - self.width)/2; y:(parent.height - self.height)/2; width:root.compact ? 17px : 20px; height:self.width; colorize:root.kind == "refresh" || (root.action.member-name != "" && !root.action.checked) ? #b4b8bf : #f5f5f5;
+            source: root.kind == "mic" ? (root.action.checked ? @image-url("../assets/icons/microphone.svg") : @image-url("../assets/icons/microphone-off.svg"))
+                : root.kind == "audio" || root.action.member-name != "" ? (root.action.checked ? @image-url("../assets/icons/volume-2.svg") : @image-url("../assets/icons/volume-x.svg"))
+                : root.kind == "settings" ? @image-url("../assets/icons/cog.svg")
+                : root.kind == "choose" ? @image-url("../assets/icons/plus.svg")
+                : root.kind == "refresh" ? @image-url("../assets/icons/refresh-cw.svg")
+                : root.kind == "invite-accept" ? @image-url("../assets/icons/check.svg")
+                : root.kind == "invite-dismiss" ? @image-url("../assets/icons/x.svg")
+                : root.kind == "leave" ? @image-url("../assets/icons/quit.svg")
+                : @image-url("../assets/icons/plus.svg");
+        }
+        hit := TouchArea { enabled: root.action.enabled; private property <int> down;
+            pointer-event(ev) => { if ev.kind == PointerEventKind.down { self.down = root.action.token; } }
+            clicked => { if self.down == root.action.token { root.trigger(root.action.token); } }
+        }
     }
     component Avatar inherits Rectangle {
         in property <string> initials;
@@ -372,19 +459,40 @@ slint::slint! {
         in property <bool> online;
         in property <image> picture;
         in property <bool> picture-loaded;
-        border-radius: self.width / 2; background: root.tint;
+        in property <bool> presence: true;
+        in property <bool> speaking;
+        border-radius: self.width / 2; background: root.picture-loaded ? transparent : root.tint;
         if !root.picture-loaded: Text { text: root.initials; color: #f4f6f1; font-size: 12px; font-weight: 600; overflow: elide; horizontal-alignment: center; vertical-alignment: center; }
-        if root.picture-loaded: Image { width: parent.width; height: parent.height; source: root.picture; image-fit: contain; }
-        Rectangle { x: parent.width - 9px; y: parent.height - 9px; width: 10px; height: 10px; border-radius: 5px; border-width: 2px; border-color: #252725; background: root.online ? #91d85d : #8b9189; }
+        if root.picture-loaded: Rectangle { width:parent.width; height:parent.height; clip:true; border-radius:self.width/2;
+            Image { width: parent.width; height: parent.height; source: root.picture; image-fit: cover; }
+        }
+        if root.presence: Rectangle { x: parent.width - 11px; y: parent.height - 11px; width: 12px; height: 12px; border-radius: 6px; border-width: 2px; border-color: #24262a; background: root.online ? #00cc6a : #939ba5; }
+        if root.speaking: Rectangle { x:-4px; y:-4px; width:parent.width + 8px; height:parent.height + 8px; border-radius:self.width/2; border-width:2px; border-color:#00cc6a; }
     }
     export component GuideView inherits Window {
         background: transparent;
+        default-font-family: "Noto Sans";
+        in property <bool> dock;
+        in property <[PartyRow]> dock-actions;
+        in property <[PartyRow]> header-actions;
+        in property <PartyRow> local-member;
+        in property <string> invitations-title;
+        in property <bool> inputs-open;
+        in property <string> input-title;
+        in property <string> input-note;
+        in property <bool> unread;
+        in property <int> unread-count;
+        in property <string> unread-label;
+        in property <int> member-count;
+        in property <PartyRow> refresh-action;
+        private property <length> dock-height: root.dock ? 67px : 0px;
         in property <image> brand;
         in property <bool> party-available;
         in property <bool> party-open;
         in property <string> party-title;
         in property <string> party-status;
         in property <string> party-detail;
+        in property <bool> review-recipient;
         in property <[PartyRow]> party-actions;
         in property <string> party-members-title;
         callback show-party(bool);
@@ -465,7 +573,6 @@ slint::slint! {
         in property <image> peer-picture;
         in property <bool> peer-picture-loaded;
         in property <[ChatRow]> messages;
-        in property <length> message-height;
         in property <string> status;
         in property <bool> sending;
         in property <bool> can-compose;
@@ -501,10 +608,9 @@ slint::slint! {
         in property <string> party-picker-title;
         private property <bool> can-search-xbox: root.recipient-search-available && !root.recipient-party-picker;
         out property <float> friends-tab-center: (bar.x + friends-tab.x + friends-tab.width / 2) / 1px;
-        out property <float> messages-tab-center: (bar.x + messages-tab.x + messages-tab.width / 2) / 1px;
         out property <float> party-tab-center: (bar.x + party-tab.x + party-tab.width / 2) / 1px;
         // The layout can give up its preferred padding without wrapping any glyphs.
-        out property <bool> tabs-fit-without-wrapping: friends-tab.label-fits && messages-tab.label-fits && (!root.party-available || party-tab.label-fits);
+        out property <bool> tabs-fit-without-wrapping: friends-tab.label-fits && (!root.party-available || party-tab.label-fits);
         in property <string> recipient-profile-title;
         callback cancel-new-chat(int);
         callback edit-recipient(int, string);
@@ -518,104 +624,163 @@ slint::slint! {
         callback submit-outgoing(int, bool);
         callback send(int, string);
         public function focus-compose() { if root.recipient-visit > 0 { recipient-input.focus(); } else { input.focus(); } }
-        public function scroll-end() { history.content-y = min(0px, history.height - history.content-height); }
+        // The repeater can finish wrapping after the initial model update.
+        // Stay anchored through layout changes until the reader scrolls up.
+        private property <bool> follow-chat: true;
+        // Keep the latest message in view even with several invitations
+        // after it. The rest remain reachable by scrolling down.
+        private property <length> history-end: root.messages.length == 0 ? 0px
+            : min(0px, history.height - bubbles.y - bubbles.height - (root.chat-incoming.length > 0 && history.height >= 168px ? 72px : 0px));
+        out property <length> history-gap: history.content-y - root.history-end;
+        out property <length> history-offset: history.content-y;
+        changed history-end => { if root.follow-chat { history.content-y = root.history-end; } }
+        public function scroll-end() { root.follow-chat = true; history.content-y = root.history-end; }
         private property <length> pane-w: root.chat-open && root.width >= 560px ? clamp(root.width * 0.425, 236px, 320px) : root.width - 8px;
         private property <bool> pair: root.chat-open && root.width >= 560px;
         private property <bool> show-people: root.recipient-visit == 0 && !root.profile-open && !root.party-open && !root.inbox-open && (!root.chat-open || root.pair);
         private property <bool> show-inbox: root.inbox-open && root.recipient-visit == 0 && !root.profile-open && !root.party-open && (!root.chat-open || root.pair);
         private property <length> chat-x: root.pair && !root.roster-right ? root.pane-w + 16px : 4px;
         private property <length> chat-w: root.pair ? root.width - root.pane-w - 20px : root.width - 8px;
-        private property <length> panel-y: 58px;
+        private property <length> panel-y: 59px;
         private property <length> outgoing-height: root.outgoing.length * 126px + (root.outgoing-failure == "" ? 0px : 36px);
         private property <length> incoming-height: (root.incoming.length > 0 || root.incoming-failure != "" || root.outgoing.length > 0 || root.outgoing-failure != "" ? 24px : 0px) + root.incoming.length * 50px + (root.incoming-failure == "" ? 0px : 40px);
 
+        // A single card shares its header and voice strip across both panes.
+        frame := Rectangle {
+            x:4px; y:6px; width:root.width - 8px; height:root.height - 13px;
+            border-radius:12px; border-color:#44484f; border-width:1px; background:#24262a;
+            Rectangle { x:1px; y:1px; width:parent.width - 2px; height:52px; border-radius:11px; background:#1a1b1e; }
+            Rectangle { x:1px; y:32px; width:parent.width - 2px; height:21px; background:#1a1b1e; }
+            if root.pair: Rectangle { x:root.roster-right ? root.chat-w + 6px : root.pane-w + 6px; y:53px; width:1px; height:parent.height - 54px - root.dock-height; background:#3d4147; }
+        }
         bar := Rectangle {
-            x: (root.width - self.width) / 2; y: 4px; width: min(344px, root.width - 8px); height: 42px;
-            border-radius: 4px; border-width: 1px; border-color: #484b47; background: #191b19;
-            property <length> grip-w: self.width >= 285px ? 72px : 42px;
-            property <length> tab-room: max(0px,self.width - self.grip-w - 51px);
-            property <length> ideal: friends-tab.label-width + messages-tab.label-width + (root.party-available ? party-tab.label-width : 0px);
-            property <length> spare: max(0px,self.tab-room - self.ideal)/(root.party-available ? 3 : 2);
-            property <float> squeeze: self.ideal > 0px ? min(1,self.tab-room/self.ideal) : 1;
-            Image { x: 8px; y: 10px; width: 22px; height: 22px; source: root.brand; }
-            Text { visible: bar.grip-w >= 70px; x: 33px; y: 0px; width: bar.grip-w - self.x; height: parent.height; text: "Nexus"; font-size: 12px; font-weight: 650; color: #f0f1ee; vertical-alignment: center; }
-            friends-tab := BarButton { x: bar.grip-w; y: 4px; width: self.label-width * bar.squeeze + bar.spare; height: 33px; label: root.heading; neutral: true; tab: true; clicked => { if root.profile-open { root.close-profile(); } else if root.recipient-visit > 0 { root.cancel-new-chat(root.recipient-visit); } else if root.party-open { root.show-party(false); } else if root.inbox-open { root.show-friends(); } else if root.chat-open { root.close-chat(); } } }
-            messages-tab := BarButton { x: friends-tab.x + friends-tab.width; y: 4px; width: self.label-width * bar.squeeze + bar.spare; height: 33px; label: root.chat-label; neutral: true; tab: true; enabled: root.recipient-visit == 0 && !root.profile-open && (!root.party-open || root.inbox-available) && root.chat-available && (root.inbox-available || root.chat-open || root.selected > 0); clicked => { if root.inbox-available && (root.party-open || !root.chat-open) { root.open-inbox(); } else if !root.chat-open { root.open-chat(root.selected); } } }
-            party-tab := BarButton { visible: root.party-available; x: messages-tab.x + messages-tab.width; y: 4px; width: self.label-width * bar.squeeze + bar.spare; height: 33px; label: root.party-title; neutral: true; tab: true; enabled: root.recipient-visit == 0 && !root.profile-open; clicked => { root.show-party(!root.party-open); } }
-            Rectangle { x: (root.party-open ? party-tab.x : (root.chat-open || root.inbox-open) ? messages-tab.x : friends-tab.x) + 3px; y: 38px; width: max(0px,(root.party-open ? party-tab.width : (root.chat-open || root.inbox-open) ? messages-tab.width : friends-tab.width)-6px); height: 2px; background: #91d35b; }
-            Rectangle { x: parent.width - 48px; y: 3px; width: 43px; height: 35px; border-radius: 3px; background: exit-hit.has-hover ? #3a4038 : transparent;
-                accessible-label: root.close-label; accessible-role: button;
-                Text { width: parent.width; height: root.binding == "" ? 35px : 24px; text: "×"; color: #eff1ed; font-size: 20px; horizontal-alignment: center; vertical-alignment: center; }
-                Text { visible: root.binding != ""; x: 2px; y: 22px; width: parent.width - 4px; height: 13px; text: root.binding; color: #c1c8be; font-size: 10px; horizontal-alignment: center; overflow: elide; }
+            x:(root.width - self.width)/2; y:6px; width:min(320px, frame.width); height:53px;
+            property <length> tab-width: (self.width - 114px) / 2;
+            Image { x:12px; y:13px; width:26px; height:26px; source:root.brand; }
+            party-tab := BarButton {
+                visible: root.party-available; x:49px; y:9px; width:bar.tab-width; height:34px; show-label:true;
+                label:root.party-title; neutral:true; tab:true; chosen:root.party-open; has-icon:true; icon:@image-url("../assets/icons/headphones.svg");
+                enabled: !root.inputs-open && root.recipient-visit == 0 && !root.profile-open;
+                clicked => { root.show-party(!root.party-open); }
+            }
+            friends-tab := BarButton {
+                x:root.party-available ? party-tab.x + party-tab.width + 8px : (bar.width - self.width)/2; y:9px; width:bar.tab-width; height:34px; show-label:true;
+                label:root.heading; neutral:true; tab:true; chosen:!root.party-open; enabled:!root.inputs-open && !root.sending;
+                has-icon:true; icon:@image-url("../assets/icons/users.svg");
+                clicked => { if root.profile-open { root.close-profile(); } else if root.recipient-visit > 0 { root.cancel-new-chat(root.recipient-visit); } else if root.party-open { root.show-party(false); } else if root.inbox-open { root.show-friends(); } else if root.chat-open { root.close-chat(); } }
+            }
+            if root.unread && root.party-open: Rectangle { x:friends-tab.x + friends-tab.width - 8px; y:11px; width:7px; height:7px; border-radius:4px; background:#00cc6a; }
+            Rectangle { x:parent.width - 44px; y:6px; width:39px; height:39px; border-radius:8px; background:exit-hit.has-hover ? #30343a : transparent;
+                accessible-label:root.close-label; accessible-description:root.binding; accessible-role:button;
+                accessible-action-default => { root.dismiss(); }
+                Image { x:11px; y:11px; width:17px; height:17px; source:@image-url("../assets/icons/x.svg"); colorize:#b4b8bf; }
+                if exit-hit.has-hover: Text { y:26px; width:parent.width; height:13px; text:root.binding; color:#b4b8bf; font-size:10px; horizontal-alignment:center; overflow:elide; }
                 exit-hit := TouchArea { clicked => { root.dismiss(); } }
             }
         }
 
-        if root.party-open && root.recipient-visit == 0: Rectangle {
-            x: 4px; y: root.panel-y; width: root.width - 8px; height: root.height - root.panel-y - 4px;
-            border-radius: 4px; border-width: 1px; border-color: #4c514b; background: #252725;
+        if (root.party-open || root.inputs-open) && root.recipient-visit == 0: Rectangle {
+            x: root.pair && root.roster-right && !root.party-open ? root.width - root.pane-w - 4px : 4px;
+            y:root.panel-y; width:root.party-open ? root.width - 8px : root.pane-w; height:root.height - root.panel-y - 7px;
+             clip:true;
             Flickable {
-                x: 12px; y: 12px; width: parent.width - 24px; height: parent.height - 24px;
-                content-width: self.width; content-height: party-body.preferred-height;
+                x:14px; y:6px; width:parent.width - 28px; height:max(1px,parent.height - 10px - root.dock-height);
+                content-width:self.width; content-height:max(self.height,party-body.preferred-height);
                 party-body := VerticalLayout {
-                    width: parent.width; height: self.preferred-height; spacing: 8px;
-                    Text { text: root.party-status; color: #f0f2ef; font-size: 16px; font-weight: 600; wrap: word-wrap; }
-                    if root.party-detail != "": Text { text: root.party-detail; color: #c4cbc1; font-size: 13px; wrap: word-wrap; }
+                    x:0px; y:0px; width:parent.width; height:self.preferred-height; spacing:7px;
+                    HorizontalLayout {
+                        spacing:3px; height:34px;
+                        Text { text:root.inputs-open ? root.input-title : root.party-title; color:#f5f5f5; font-size:18px; font-weight:700; vertical-alignment:center; overflow:elide; horizontal-stretch:1; }
+                        if !root.inputs-open && root.party-status != root.party-title: Text {
+                            text:root.party-status; color:#b4b8bf; font-size:12px; font-weight:500; vertical-alignment:center; horizontal-alignment:right; overflow:elide; max-width:parent.width * 0.55;
+                        }
+                        for action in root.header-actions: VoiceButton { action:action; width:28px; height:32px; compact:true; trigger(token) => { root.party-action(token); } }
+                    }
+                    if root.inputs-open: Text { text:root.input-note; color:#b4b8bf; font-size:13px; wrap:word-wrap; }
                     for row[i] in root.party-actions: VerticalLayout {
-                        spacing: 6px;
-                        if row.member-name == "": BarButton {
-                            label: row.label; enabled: row.enabled; height: 36px;
+                        spacing:7px;
+                        if row.member-name == "" && row.control != "invite-accept": BarButton {
+                            label:row.label; enabled:row.enabled; height:36px; chosen:row.checked; target:row.token;
+                            active:row.control == "start" || row.control == "connect" || row.control == "send-friend";
+                            has-icon: row.checked || row.control == "back";
+                            icon: row.checked ? @image-url("../assets/icons/check.svg") : @image-url("../assets/icons/arrow-left.svg");
                             clicked => { root.party-action(row.token); }
                         }
-                        if row.member-name != "" && (i == 0 || root.party-actions[i - 1].member-name == ""): Text { text: root.party-members-title; color: #f0f2ef; font-size: 15px; font-weight: 600; }
-                        if row.member-name != "": HorizontalLayout {
-                            min-height: 40px; spacing: 6px;
-                            VerticalLayout {
-                                alignment: center; horizontal-stretch: 1;
-                                Text { text: row.member-name; color: #f0f2ef; font-size: 14px; overflow: elide; }
-                                Text { text: row.member-detail; color: #c4cbc1; font-size: 11px; wrap: word-wrap; }
-                            }
-                            if row.label != "": BarButton {
-                                label: row.label; enabled: row.enabled; height: 32px; width: 92px;
-                                accessible-role: button; accessible-label: row.label + ": " + row.member-name;
-                                clicked => { root.party-action(row.token); }
-                            }
+                        if !root.inputs-open && root.party-detail != "" && row.control == "send-friend": Text { text:root.party-detail; color:#b4b8bf; font-size:13px; wrap:word-wrap; }
+                        if row.member-name != "" && (i == 0 || root.party-actions[i - 1].member-name == ""): Rectangle {
+                            height:24px;
+                            Text { x:0px; width:parent.width - 28px; height:24px; text:root.party-members-title + "  ·  " + root.member-count; color:#b4b8bf; font-size:13px; font-weight:600; vertical-alignment:center; overflow:elide; }
+                            if root.refresh-action.control == "refresh": VoiceButton { x:parent.width - 25px; y:-3px; width:28px; height:30px; compact:true; action:root.refresh-action; trigger(token) => { root.party-action(token); } }
+                        }
+                        if row.control == "invite-accept" && (i == 0 || root.party-actions[i - 1].control != "invite-accept"): Rectangle {
+                            height:24px;
+                            Rectangle { y:-2px; height:1px; width:parent.width; background:#3d4147; }
+                            Text { x:0px; y:2px; width:parent.width; height:24px; text:root.invitations-title; color:#b4b8bf; font-size:13px; font-weight:600; vertical-alignment:center; overflow:elide; }
+                        }
+                        if row.member-name != "" || row.control == "invite-accept": Rectangle {
+                            property <bool> offer:row.control == "invite-accept";
+                            height:self.offer ? 32px : 42px;
+                            accessible-role:text; accessible-label:row.portrait.name + " " + row.member-detail;
+                            Avatar { x:parent.offer ? 0px : 5px; y:parent.offer ? 0px : 5px; width:parent.offer ? 32px : 34px; height:self.width; initials:row.portrait.initials; tint:row.portrait.tint; picture:row.portrait.picture; picture-loaded:row.portrait.picture-loaded; presence:false; speaking:row.speaking; }
+                            Text { x:parent.offer ? 44px : 51px; y:row.member-role == "" ? 0px : 1px; width:parent.width - (row.dismiss > 0 ? 126px : 93px); height:row.member-role == "" ? parent.height : 21px; text:row.portrait.name; vertical-alignment:center; color:#f5f5f5; font-weight:650; font-size:14px; overflow:elide; }
+                            Text { x:51px; y:22px; width:parent.width - 93px; height:19px; text:row.member-role; color:#b4b8bf; font-size:12px; overflow:elide; }
+                            if row.label != "": VoiceButton { x:parent.width - (row.dismiss > 0 ? 74px : 35px); y:parent.offer ? 0px : 5px; width:32px; height:32px; compact:true; action:row; accessible-label:row.label + " " + row.portrait.name; trigger(token) => { root.party-action(token); } }
+                            if row.dismiss > 0: VoiceButton { x:parent.width - 32px; y:0px; width:32px; height:32px; compact:true; action:{token:row.dismiss,label:row.dismiss-label,control:"invite-dismiss",enabled:true}; accessible-label:row.dismiss-label + " " + row.portrait.name; trigger(token) => { root.party-action(token); } }
                         }
                     }
+                    if !root.inputs-open && !root.review-recipient && root.party-detail != "": Text { text:root.party-detail; color:#b4b8bf; font-size:13px; wrap:word-wrap; }
                 }
             }
         }
         Rectangle {
             x: root.pair && root.roster-right ? root.width - root.pane-w - 4px : 4px; y: root.panel-y;
-            width: root.pane-w; height: root.height - root.panel-y - 4px;
-            visible: root.show-people; border-radius: 4px; border-width: 1px; border-color: #4c514b; background: #252725; clip: true;
-            Rectangle { x: 1px; y: 1px; width: parent.width - 2px; height: 40px; background: #1b1d1b;
-                 Text { x: 13px; width: parent.width - 26px; height: parent.height; text: root.heading; color: #f0f2ef; font-size: 15px; font-weight: 600; vertical-alignment: center; overflow: elide; }
-            }
+            width: root.pane-w; height: root.height - root.panel-y - 7px - root.dock-height;
+            property <length> footer-height: root.invite-reason == "" ? 4px : (self.height >= 300px && self.search ? 60px : 43px);
+            visible: root.show-people && !root.inputs-open;  clip: true;
+            property <bool> search: root.recipient-search-available && !root.chat-open;
+            property <bool> chats: root.inbox-available && root.chat-available && !root.chat-open && !root.alternate-people;
+            property <bool> tools: self.search || self.chats;
+            property <bool> notice:root.alternate-people || root.visible-people.length == 0 || !root.chat-available;
             if root.directory-available: ComboBox {
-                x: 13px; y: 46px; width: parent.width - (root.alternate-people ? 104px : 26px); height: 29px;
-                model: root.directory-labels; current-index <=> root.directory-index; enabled: !root.chat-open;
+                x:14px; y:7px; width:parent.width - (root.alternate-people ? 73px : 155px); height:31px;
+                model:root.directory-labels; current-index <=> root.directory-index; enabled:!root.chat-open;
                 selected(value) => { root.choose-directory(self.current-index); }
             }
-            if root.alternate-people: BarButton { x: parent.width - 86px; y: 46px; width: 73px; height: 29px;
-                label: root.directory-refresh-label; enabled: root.directory-refresh; clicked => { root.refresh-directory(); } }
-            if root.recipient-search-available && !root.chat-open: BarButton { x: parent.width - 111px; y: 77px; width: 98px; height: 25px;
-                label: root.recipient-search; clicked => { root.find-player(); } }
-            Text { x: 14px; y: root.directory-available ? 80px : 48px; width: parent.width - (root.recipient-search-available && !root.chat-open ? 132px : 28px); height: 21px;
-                text: root.alternate-people ? root.directory-status : root.summary; color: #c4cbc1; font-size: 12px; vertical-alignment: center; overflow: elide; }
+            // The title is the face of the native keyboard-accessible directory picker.
+            Rectangle { x:11px; y:4px; width:parent.width - (root.alternate-people ? 65px : 147px); height:38px; background:#24262a;
+                title := Text { x:3px; width:parent.width - 22px; height:parent.height; text:root.alternate-people ? root.directory-labels[root.directory-index] : root.heading; color:#f5f5f5; font-size:18px; font-weight:700; vertical-alignment:center; overflow:elide; }
+                if root.directory-available: Image { x:min(title.preferred-width + 7px,parent.width - 17px); y:12px; width:15px; height:15px; source:@image-url("../assets/icons/chevron-down.svg"); colorize:#b4b8bf; }
+            }
+            if root.alternate-people: BarButton { x:parent.width - 53px; y:6px; width:42px; height:34px;
+                label:root.directory-refresh-label; has-icon:true; show-label:false; neutral:true; icon:@image-url("../assets/icons/refresh-cw.svg"); enabled:root.directory-refresh; clicked => { root.refresh-directory(); } }
+            if !root.alternate-people && self.search: BarButton { x:parent.width - 42px; y:6px; width:32px; height:34px; label:root.recipient-profile-title; has-icon:true; show-label:false; neutral:true; icon:@image-url("../assets/icons/plus.svg"); clicked => { root.find-player(); } }
+            if self.chats: BarButton {
+                x:parent.search ? parent.width - 104px : 14px; y:48px; width:parent.search ? 90px : parent.width - 28px; height:34px;
+                label:root.chat-label; accessible-description:root.unread ? root.unread-label : "";
+                has-icon:true; icon:@image-url("../assets/icons/message-circle.svg"); clicked => { root.open-inbox(); }
+                if root.unread: Rectangle { x:22px; y:5px; width:8px; height:8px; border-radius:4px; background:#00cc6a; }
+            }
+            if self.search: Rectangle { x:14px; y:48px; width:parent.width - (parent.chats ? 126px : 28px); height:34px; border-radius:8px; background:find.has-hover ? #414d5d : #303640;
+                accessible-role:button; accessible-label:root.recipient-profile-title; accessible-action-default => { root.find-player(); }
+                Image { x:10px; y:9px; width:16px; height:16px; source:@image-url("../assets/icons/search.svg"); colorize:#b4b8bf; }
+                Text { x:36px; width:parent.width - 41px; height:parent.height; text:root.recipient-profile-title; color:#b4b8bf; font-size:13px; vertical-alignment:center; overflow:elide; }
+                find := TouchArea { clicked => { root.find-player(); } }
+            }
+            Text { x:parent.notice ? 14px : parent.width - 140px; y:parent.notice ? (parent.tools ? 86px : 44px) : 7px; width:parent.notice ? parent.width - 28px : 96px; height:34px;
+                text:root.alternate-people ? root.directory-status : root.summary; color:#b4b8bf; font-size:12px; font-weight:500; vertical-alignment:center; horizontal-alignment:parent.notice ? left : right; wrap:word-wrap; overflow:elide; }
             Flickable {
-                x: 7px; y: root.directory-available ? 105px : 73px; width: parent.width - 14px;
-                height: parent.height - self.y - (root.alternate-people ? 8px : 90px);
+                x:14px; y:(parent.tools ? 93px : 49px) + (parent.notice ? 32px : 0px); width:parent.width - 28px;
+                height: max(1px,parent.height - self.y - (root.alternate-people ? 8px : footer-height));
                 content-width: self.width; content-height: max(self.height, root.incoming-height + root.outgoing-height + root.visible-people.length * 49px);
                 if root.incoming-height > 0px: Text {
                     x: 7px; y: 0px; width: parent.width - 14px; height: 20px;
-                    text: root.incoming-title; color: #f0f2ef; font-size: 13px; font-weight: 600; overflow: elide;
+                    text: root.incoming-title; color: #f5f5f5; font-size: 13px; font-weight: 600; overflow: elide;
                 }
                 for offer[i] in root.incoming: Rectangle {
                     y: 24px + i * 50px; width: parent.width; height: 46px;
-                    background: #303630; border-radius: 3px;
-                    Text { x: 8px; y: 5px; width: parent.width - 108px; height: 18px; text: offer.title; color: #f1f3ef; font-size: 13px; font-weight: 600; overflow: elide; }
-                    Text { x: 8px; y: 24px; width: parent.width - 108px; height: 16px; text: offer.detail; color: #bfc6bd; font-size: 12px; overflow: elide; }
+                    background: #30343a; border-radius: 3px;
+                    Text { x: 8px; y: 5px; width: parent.width - 108px; height: 18px; text: offer.title; color: #f5f5f5; font-size: 13px; font-weight: 600; overflow: elide; }
+                    Text { x: 8px; y: 24px; width: parent.width - 108px; height: 16px; text: offer.detail; color: #b4b8bf; font-size: 12px; overflow: elide; }
                     BarButton { x: parent.width - 92px; y: 7px; width: 84px; height: 32px; label: root.accept-label; active: true; enabled: offer.enabled;
                         accessible-role: button; accessible-label: root.accept-label;
                         accessible-action-default => { if (offer.enabled) { root.accept-incoming(offer.token); } }
@@ -628,9 +793,9 @@ slint::slint! {
                 }
                 for request[i] in root.outgoing: Rectangle {
                     x: 0px; y: root.incoming-height + i * 126px; width: parent.width; height: 121px;
-                    background: #303630; border-radius: 3px;
-                    Text { x: 8px; y: 5px; width: parent.width - 16px; height: 17px; text: request.title; color: #f1f3ef; font-size: 13px; font-weight: 600; overflow: elide; }
-                    Text { x: 8px; y: 23px; width: parent.width - 16px; height: 32px; text: request.phase; color: #bfc6bd; font-size: 12px; wrap: word-wrap; overflow: elide; }
+                    background: #30343a; border-radius: 3px;
+                    Text { x: 8px; y: 5px; width: parent.width - 16px; height: 17px; text: request.title; color: #f5f5f5; font-size: 13px; font-weight: 600; overflow: elide; }
+                    Text { x: 8px; y: 23px; width: parent.width - 16px; height: 32px; text: request.phase; color: #b4b8bf; font-size: 12px; wrap: word-wrap; overflow: elide; }
                     if request.choosing: ComboBox {
                         x: 8px; y: 56px; width: parent.width - 16px; height: 28px;
                         model: root.recipients; current-value: request.recipient; enabled: request.can-choose;
@@ -652,102 +817,165 @@ slint::slint! {
                     text: root.outgoing-failure; color: #d9c6bc; font-size: 11px; wrap: word-wrap; overflow: elide;
                 }
                 for person[i] in root.visible-people: Rectangle {
-                    x: 0px; y: root.incoming-height + root.outgoing-height + i * 49px; width: parent.width; height: 46px; border-radius: 3px;
-                    background: person.token == root.selected ? #3a4038 : row-hit.has-hover ? #303530 : transparent;
-                    Rectangle { visible: person.token == root.selected; x: 0px; y: 8px; width: 3px; height: 30px; border-radius: 1px; background: #91d35b; }
+                    x: 0px; y: root.incoming-height + root.outgoing-height + i * 49px; width: parent.width; height: 46px;
+                    background: person.token == root.selected ? #30343a : row-hit.has-hover ? #343840 : transparent;
+                    border-radius:8px; border-width:person.token == root.selected ? 2px : 0px; border-color:#a0bb98;
                     // Alternate directories render from their own token space,
                     // so they never bind the Friends roster picture map.
-                    if root.alternate-people: Avatar { x: 10px; y: 7px; width: 32px; height: 32px; initials: person.initials; tint: person.tint; online: person.online; }
-                    if !root.alternate-people: Avatar { x: 10px; y: 7px; width: 32px; height: 32px; initials: person.initials; tint: person.tint; online: person.online; picture: person.picture; picture-loaded: person.picture-loaded; }
-                    Text { x: 52px; y: 6px; width: parent.width - 65px; height: 18px; text: person.name; color: #f1f3ef; font-size: 14px; font-weight: 600; overflow: elide; }
-                    Text { x: 52px; y: 25px; width: parent.width - 65px; height: 16px; text: person.presence; color: #bfc6bd; font-size: 12px; overflow: elide; }
-                    accessible-role: button; accessible-label: person.name;
-                     row-hit := TouchArea { clicked => { if root.alternate-people { root.directory-profile(person.token); } else { root.select(person.token); } } }
+                    if root.alternate-people: Avatar { x: 5px; y: 6px; width: 34px; height: 34px; initials: person.initials; tint: person.tint; online: person.online; }
+                    if !root.alternate-people: Avatar { x: 5px; y: 6px; width: 34px; height: 34px; initials: person.initials; tint: person.tint; online: person.online; picture: person.picture; picture-loaded: person.picture-loaded; }
+                    property <bool> selected-friend: !root.alternate-people && person.token == root.selected;
+                    property <length> invite-width: self.selected-friend ? clamp(self.width - 158px,36px,116px) : 33px;
+                    property <length> text-width: self.width - (root.alternate-people ? 56px : self.invite-width + 86px);
+                    Text { x:51px; y:3px; width:parent.text-width; height:21px; text:person.name; color:#f5f5f5; font-size:14px; font-weight:650; overflow:elide; vertical-alignment:center; }
+                    Text { x:51px; y:23px; width:parent.text-width; height:20px; text:person.presence; color:#b4b8bf; font-size:12px; overflow:elide; vertical-alignment:center; }
+                    property <bool> direct-chat: !root.alternate-people && root.chat-available && !root.chat-open;
+                    accessible-role:button; accessible-label:self.direct-chat ? root.message-label + " " + person.name : person.name; accessible-description:person.presence;
+                    callback activate();
+                    activate => { if root.alternate-people { root.directory-profile(person.token); } else if self.direct-chat { root.open-chat(person.token); } else { root.select(person.token); } }
+                    accessible-action-default => { self.activate(); }
+                    row-hit := TouchArea { private property <int> down;
+                        x:0px; width:root.alternate-people ? parent.width : parent.width - parent.invite-width - 39px;
+                        pointer-event(ev) => { if ev.kind == PointerEventKind.down { self.down = person.token; } }
+                        clicked => { if self.down == person.token { parent.activate(); } }
+                    }
+                    if !root.alternate-people: BarButton {
+                        x:parent.width - parent.invite-width - 39px; y:6px; width:32px; height:34px; neutral:true; has-icon:true; show-label:false; target:person.token;
+                        label:root.message-label + " " + person.name; icon:@image-url("../assets/icons/message-circle.svg"); enabled:root.chat-available;
+                        clicked => { root.open-chat(person.token); }
+                    }
+                    if !root.alternate-people && !self.selected-friend: BarButton {
+                        x:parent.width - 35px; y:6px; width:32px; height:34px; neutral:true; has-icon:true; show-label:false; target:person.token;
+                        label:person.name; icon:@image-url("../assets/icons/plus.svg"); clicked => { root.select(person.token); }
+                    }
+                    if self.selected-friend: BarButton {
+                        x:parent.width - self.width - 5px; y:6px; width:parent.invite-width; height:34px; label:root.invite-label; target:person.token;
+                        compact-action:true; has-icon:self.width >= 114px || self.width < 94px; show-label:self.width >= 94px; icon:@image-url("../assets/icons/gamepad-2.svg"); active:true; enabled:root.invite-enabled;
+                        accessible-label:root.invite-label + " " + person.name; accessible-description:root.invite-reason;
+                        clicked => { root.invite(person.token); }
+                    }
                 }
             }
-            if !root.alternate-people: Rectangle { x: 13px; y: parent.height - 88px; width: parent.width - 26px; height: 1px; background: #424640; }
-            if !root.alternate-people: BarButton { x: 13px; y: parent.height - 77px; width: (parent.width - 33px) * 0.41; height: 32px; label: root.message-label; enabled: root.selected > 0 && root.chat-available; clicked => { root.open-chat(root.selected); } }
-            if !root.alternate-people: BarButton { x: parent.width - 13px - self.width; y: parent.height - 77px; width: (parent.width - 33px) * 0.59; height: 32px; label: root.invite-label; active: true; enabled: root.invite-enabled; clicked => { root.invite(root.selected); } }
-            if !root.alternate-people: Text { x: 13px; y: parent.height - 38px; width: parent.width - 26px; height: 32px; text: root.invite-reason; color: #bdc5ba; font-size: 11px; wrap: word-wrap; overflow: elide; }
-        }
-        if root.show-inbox: Rectangle {
-            x: root.pair && root.roster-right ? root.width - root.pane-w - 4px : 4px; y: root.panel-y;
-            width: root.pane-w; height: root.height - root.panel-y - 4px;
-            border-radius: 4px; border-width: 1px; border-color: #4c514b; background: #252725; clip: true;
-            Rectangle { x: 1px; y: 1px; width: parent.width - 2px; height: 40px; background: #1b1d1b;
-                Text { x: 13px; width: parent.width - 26px; height: parent.height; text: root.chat-label; color: #f0f2ef; font-size: 15px; font-weight: 600; vertical-alignment: center; overflow: elide; }
+            if !root.alternate-people && root.invite-reason != "": Rectangle {
+                x:14px; y:parent.height - parent.footer-height + 2px; width:parent.width - 28px; height:parent.footer-height - 2px;
+                Rectangle { y:0px; width:parent.width; height:1px; background:#3d4147; }
+                Text { x:0px; width:parent.width; height:parent.height; text:root.invite-reason; color:#b4b8bf; font-size:12px; vertical-alignment:center; wrap:word-wrap; overflow:elide; }
             }
-            if !root.chat-open && root.chat-available: BarButton { x: parent.width - 100px; y: 6px; width: 90px; height: 30px; label: root.recipient-title; clicked => { root.new-chat(); } }
-            if root.inbox-status != "": Text { x: 13px; y: 48px; width: parent.width - 26px; height: 35px; text: root.inbox-status; color: #c4cbc1; font-size: 12px; wrap: word-wrap; }
+        }
+        if root.show-inbox && !root.inputs-open: Rectangle {
+            x: root.pair && root.roster-right ? root.width - root.pane-w - 4px : 4px; y: root.panel-y;
+            width: root.pane-w; height: root.height - root.panel-y - 7px - root.dock-height;
+             clip: true;
+            BarButton { x:7px; y:6px; width:32px; height:34px; neutral:true; label:root.profile-back-label; has-icon:true; show-label:false; icon:@image-url("../assets/icons/arrow-left.svg"); enabled:!root.sending; clicked => { root.show-friends(); } }
+            Text { x:45px; y:6px; width:parent.width - 188px; height:34px; text:root.chat-label; color:#f5f5f5; font-size:18px; font-weight:700; vertical-alignment:center; overflow:elide; }
+            if root.unread: Text { x:parent.width - 140px; y:7px; width:96px; height:34px; text:root.unread-label + " · " + root.unread-count; color:#b4b8bf; font-size:12px; font-weight:500; horizontal-alignment:right; vertical-alignment:center; overflow:elide; }
+            if !root.chat-open && root.chat-available: BarButton { x: parent.width - 42px; y: 6px; width: 32px; height: 34px; label: root.recipient-title; has-icon:true; show-label:false; neutral:true; icon:@image-url("../assets/icons/plus.svg"); clicked => { root.new-chat(); } }
+            if root.inbox-status != "": Text { x: 13px; y: 48px; width: parent.width - 26px; height: 35px; text: root.inbox-status; color: #b4b8bf; font-size: 12px; wrap: word-wrap; }
             if root.inbox-retry: BarButton { x: 13px; y: 88px; width: 112px; height: 32px; label: root.inbox-retry-label; clicked => { root.retry-inbox(); } }
             if root.inbox-rows.length > 0: Flickable {
-                x: 7px; y: root.inbox-status == "" ? 46px : 84px; width: parent.width - 14px; height: parent.height - self.y - 6px;
-                viewport-width: self.width; viewport-height: max(self.height, root.inbox-rows.length * 49px);
+                x: 14px; y: root.inbox-status == "" ? 55px : 84px; width: parent.width - 28px; height: parent.height - self.y - 6px;
+                viewport-width: self.width; viewport-height: max(self.height, root.inbox-rows.length * 58px);
                 for row[i] in root.inbox-rows: Rectangle {
-                    x: 0px; y: i * 49px; width: root.pane-w - 14px; height: 46px; border-radius: 3px;
-                    background: hit.has-hover ? #303530 : transparent;
-                    accessible-label: row.name; accessible-description: row.preview; accessible-role: button; accessible-enabled: row.token > 0 && !root.chat-open;
-                    if row.unread: Rectangle { x: 10px; y: 19px; width: 7px; height: 7px; border-radius: 4px; background: #91d35b; }
-                    Text { x: 26px; y: 6px; width: parent.width - 35px; height: 18px; text: row.name; color: row.token > 0 ? #f1f3ef : #bfc6bd; font-size: 14px; font-weight: 600; overflow: elide; }
-                    Text { x: 26px; y: 25px; width: parent.width - 35px; height: 16px; text: row.preview; color: #bfc6bd; font-size: 12px; overflow: elide; }
-                    hit := TouchArea { enabled: row.token > 0 && !root.chat-open; clicked => { root.open-inbox-chat(row.token); } }
+                    x:0px; y:i * 58px; width:root.pane-w - 28px; height:48px; border-radius:9px;
+                    property <bool> chosen: row.token > 0 && (root.chat-open ? row.token == root.peer.token : i == 0);
+                    background:self.chosen ? #30343a : hit.has-hover ? #343840 : transparent;
+                    border-width:self.chosen ? 2px : 0px; border-color:#a0bb98;
+                    accessible-label:row.name; accessible-description:row.preview + " " + row.time; accessible-role:button; accessible-enabled:row.token > 0 && !root.chat-open;
+                    accessible-action-default => { if row.token > 0 && !root.chat-open { root.open-inbox-chat(row.token); } }
+                    Avatar { x:5px; y:6px; width:36px; height:36px; initials:row.portrait.initials; tint:row.portrait.tint; picture:row.portrait.picture; picture-loaded:row.portrait.picture-loaded; presence:false; }
+                    if row.unread: Rectangle { x:parent.width - 16px; y:31px; width:7px; height:7px; border-radius:4px; background:#00cc6a; }
+                    Text { x:53px; y:4px; width:parent.width - stamp.width - 67px; height:21px; text:row.name; color:row.token > 0 ? #f5f5f5 : #b4b8bf; font-size:14px; font-weight:650; vertical-alignment:center; overflow:elide; }
+                    stamp := Text { x:parent.width - self.width - 6px; width:min(self.preferred-width,parent.width * 0.4); y:5px; height:20px; text:row.time; color:#b4b8bf; font-size:11px; font-weight:500; vertical-alignment:center; horizontal-alignment:right; overflow:elide; }
+                    Text { x:53px; y:24px; width:parent.width - 75px; height:20px; text:row.preview; color:#b4b8bf; font-size:12px; vertical-alignment:center; overflow:elide; }
+                    if i > 0 && i < root.inbox-rows.length - 1: Rectangle { x:53px; y:52px; width:parent.width - 56px; height:1px; background:#3d4147; }
+                    hit := TouchArea { enabled:row.token > 0 && !root.chat-open; clicked => { root.open-inbox-chat(row.token); } }
                 }
             }
         }
         Rectangle {
-            x: root.chat-x; y: root.panel-y; width: root.chat-w; height: root.height - root.panel-y - 4px;
-            visible: root.chat-open && !root.party-open && !root.profile-open; border-radius: 4px; border-width: 1px; border-color: #4c514b; background: #252725; clip: true;
-            Rectangle { x: 1px; y: 1px; width: parent.width - 2px; height: 40px; background: #1b1d1b;
-                Text { x: 13px; width: parent.width - 56px; height: parent.height; text: root.chat-label; color: #f0f2ef; font-size: 15px; font-weight: 600; vertical-alignment: center; overflow: elide; }
-                BarButton { x: parent.width - 40px; y: 5px; width: 33px; height: 29px; label: "×"; neutral: true; enabled: !root.sending; clicked => { root.close-chat(); } }
+            x: root.chat-x; y: root.panel-y; width: root.chat-w; height: root.height - root.panel-y - 7px - root.dock-height;
+            visible: root.chat-open && !root.party-open && !root.profile-open && !root.inputs-open;  clip: true;
+            property <length> history-top: root.chat-invite-reason == "" ? 65px : 101px;
+            BarButton { x:7px; y:13px; width:32px; height:32px; neutral:true; label:root.profile-back-label; has-icon:true; show-label:false; icon:@image-url("../assets/icons/arrow-left.svg"); enabled:!root.sending; clicked => { root.close-chat(); } }
+            Avatar { x:45px; y:10px; width:35px; height:35px; initials:root.peer.initials; tint:root.peer.tint; online:root.peer.online; picture:root.peer-picture; picture-loaded:root.peer-picture-loaded; }
+            if root.profile-available: Rectangle { x:42px; y:8px; width:parent.width - (parent.width >= 390px ? 201px : 103px); height:42px;
+                accessible-role:button; accessible-label:root.profile-label;
+                TouchArea { enabled:root.peer.token > 0; clicked => { root.open-profile(root.peer.token); } }
             }
-            Avatar { x: 13px; y: 53px; width: 38px; height: 38px; initials: root.peer.initials; tint: root.peer.tint; online: root.peer.online; picture: root.peer-picture; picture-loaded: root.peer-picture-loaded; }
-             if root.profile-available: Rectangle { x: 13px; y: 53px; width: max(38px, parent.width - 169px); height: 39px;
-                 accessible-role: button; accessible-label: root.profile-label;
-                 TouchArea { enabled: root.peer.token > 0; clicked => { root.open-profile(root.peer.token); } }
-             }
-            Text { x: 62px; y: 54px; width: max(24px, parent.width - 220px); height: 21px; text: root.peer.name; color: #eff1ed; font-size: 16px; font-weight: 600; overflow: elide; }
-            Text { x: 62px; y: 76px; width: max(24px, parent.width - 220px); height: 16px; text: root.peer.presence; color: #bdc6ba; font-size: 12px; overflow: elide; }
-            BarButton { x: parent.width - 148px; y: 55px; width: 135px; height: 30px; label: root.invite-label; active: true; enabled: root.chat-invite-enabled; clicked => { root.invite(root.peer.token); } }
-            Text { x: 13px; y: 99px; width: parent.width - 26px; height: 25px; text: root.chat-invite-reason; color: #bdc5ba; font-size: 11px; overflow: elide; wrap: word-wrap; }
-            Rectangle { x: 13px; y: 125px; width: parent.width - 26px; height: 1px; background: #434742; }
+            Text { x:90px; y:8px; width:parent.width - (parent.width >= 390px ? 251px : 149px); height:22px; text:root.peer.name; color:#f5f5f5; font-size:15px; font-weight:650; overflow:elide; }
+            Text { x:90px; y:30px; width:parent.width - (parent.width >= 390px ? 251px : 149px); height:19px; text:root.peer.presence; color:#b4b8bf; font-size:12px; overflow:elide; }
+            BarButton { x:parent.width - self.width - 9px; y:11px; width:37px; neutral:true; height:36px; label:root.invite-label; target:root.peer.token; has-icon:true; show-label:false; icon:@image-url("../assets/icons/gamepad-2.svg"); enabled:root.chat-invite-enabled; clicked => { root.invite(root.peer.token); } }
+            if root.chat-invite-reason != "": Text { x:13px; y:54px; width:parent.width - 26px; height:37px; text:root.chat-invite-reason; color:#b4b8bf; font-size:11px; overflow:elide; wrap:word-wrap; }
+            Rectangle { x:13px; y:history-top - 10px; width:parent.width - 26px; height:1px; background:#3d4147; }
             history := Flickable {
-                x: 13px; y: 133px; width: parent.width - 26px; height: max(40px, parent.height - 222px);
-                content-width: self.width; content-height: max(self.height, root.message-height + root.chat-incoming.length * 72px);
-                for item in root.messages: Rectangle {
-                    x: 0px; y: item.offset; width: parent.width; height: item.row-height;
-                    Text { x: 2px; y: 3px; width: parent.width - 68px; height: 17px; text: item.author; color: item.mine ? #d2d9d0 : #a0d584; font-size: 12px; font-weight: 600; overflow: elide; }
-                    Text { x: parent.width - 62px; y: 4px; width: 59px; height: 15px; text: item.time; color: #aeb7ad; font-size: 11px; horizontal-alignment: right; }
-                    Text { x: 2px; y: 22px; width: parent.width - 6px; height: parent.height - 26px; text: item.message; color: #eff1ec; font-size: 14px; wrap: word-wrap; overflow: elide; }
+                x:14px; y:history-top; width:parent.width - 28px; height:max(1px,parent.height - self.y - (root.status == "" ? 58px : 90px));
+                flicked => { root.follow-chat = false; }
+                changed content-y => { if abs(root.history-gap) <= 1px { root.follow-chat = true; } }
+                content-width: self.width; content-height: max(self.height, bubbles.y + bubbles.height + root.chat-incoming.length * 72px);
+                if root.messages.length > 0: Text { x:0px; y:0px; width:parent.width; height:20px; text:root.messages[0].time; color:#b4b8bf; font-size:11px; font-weight:500; vertical-alignment:center; horizontal-alignment:center; }
+                bubbles := VerticalLayout {
+                  x:0px; y:root.messages.length > 0 ? 27px : 0px; width:history.width; height:self.preferred-height;
+                  for item in root.messages: Rectangle {
+                    height:max(42px, body.preferred-height + 22px);
+                    Rectangle {
+                        width:min(parent.width, max(36px,measure.preferred-width + 30px)); height:parent.height - 8px;
+                        y:0px; x:item.mine ? parent.width - self.width : 0px; background:item.mine ? #006d3b : #3a3e46; border-radius:12px;
+                        accessible-role:text; accessible-label:item.author + " " + item.time + ": " + item.message;
+                        measure := Text { visible:false; text:item.message; font-size:13px; }
+                        body := Text { x:11px; width:parent.width - 20px; height:parent.height; text:item.message; color:#f5f5f5; font-size:13px; vertical-alignment:center; wrap:word-wrap; }
+                    }
+                  }
                 }
                 for offer[i] in root.chat-incoming: Rectangle {
-                    x: 0px; y: root.message-height + i * 72px; width: history.width; height: 66px;
-                    border-radius: 6px; background: #303630;
+                    x: 0px; y: bubbles.y + bubbles.height + i * 72px; width: history.width; height: 66px;
+                    border-radius: 6px; background: #30343a;
                     Text { x: 8px; y: 8px; width: parent.width - 106px; text: offer.title; color: #eff1ed; font-size: 15px; font-weight: 600; overflow: elide; }
-                    Text { x: 8px; y: 31px; width: parent.width - 106px; text: offer.detail; color: #bdc5ba; font-size: 12px; overflow: elide; }
+                    Text { x: 8px; y: 31px; width: parent.width - 106px; text: offer.detail; color: #b4b8bf; font-size: 12px; overflow: elide; }
                     BarButton { x: parent.width - 92px; y: 17px; width: 84px; height: 32px; label: root.accept-label; active: true; enabled: offer.enabled;
                         accessible-role: button; accessible-label: root.accept-label; clicked => { root.accept-incoming(offer.token); } }
                 }
             }
-            Text { x: 13px; y: parent.height - 80px; width: parent.width - 26px; height: 32px; text: root.status; color: #c5cdc2; font-size: 12px; wrap: word-wrap; overflow: elide; vertical-alignment: center; }
-            Rectangle { x: 13px; y: parent.height - 44px; width: parent.width - 112px; height: 32px; border-radius: 3px; border-width: 1px; border-color: root.typing ? #91d35b : #5b6059; background: #1b1d1b; clip: true;
-                Text { x: 8px; width: parent.width - 16px; height: parent.height; visible: root.draft == ""; text: root.can-compose ? root.compose-label : root.keyboard-unavailable; color: #afb8ad; font-size: 12px; vertical-alignment: center; overflow: elide; }
+            Text { x: 13px; y: parent.height - 86px; width: parent.width - 26px; height: 32px; text: root.status; color: #c5cdc2; font-size: 12px; wrap: word-wrap; overflow: elide; vertical-alignment: center; }
+            Rectangle { x:14px; y:parent.height - 50px; width:parent.width - 75px; height:39px; border-radius:9px; border-width:2px; border-color:root.typing ? #00cc6a : root.can-compose ? #a0bb98 : #44484f; background:#303640; clip:true;
+                Text { x:13px; width:parent.width - 21px; height:parent.height; visible:root.draft == ""; text:root.can-compose ? root.compose-label : root.keyboard-unavailable; color:#b4b8bf; font-size:13px; vertical-alignment:center; overflow:elide; }
                 input := TextInput { x: 8px; width: parent.width - 16px; height: parent.height; text <=> root.draft; color: #f5f7f1; font-size: 13px; vertical-alignment: center; single-line: true; read-only: !root.typing || root.sending;
                     accepted => { if root.typing && !root.sending && root.draft != "" { root.send(root.peer.token, root.draft); } }
                 }
                 TouchArea { enabled: root.can-compose && !root.typing && !root.sending; clicked => { root.compose(); } }
             }
-            BarButton { x: parent.width - 92px; y: parent.height - 44px; width: 79px; height: 32px; label: root.send-label; active: true; enabled: !root.sending && root.draft != ""; clicked => { root.send(root.peer.token, root.draft); } }
+            BarButton { x: parent.width - 53px; y:parent.height - 50px; width:39px; height:39px; show-label:false; border-width:1px; border-color:#444950; label: root.send-label; has-icon:true; icon:@image-url("../assets/icons/send.svg"); active: true; enabled: !root.sending && root.draft != ""; clicked => { root.send(root.peer.token, root.draft); } }
+        }
+        if root.dock && root.recipient-visit == 0 && !root.profile-open: Rectangle {
+            x:frame.x + 1px; width:frame.width - 2px; y:root.height - root.dock-height - 7px; height:root.dock-height - 1px;
+            background:#1a1b1e; border-radius:11px;
+            Rectangle { x:0px; y:0px; width:parent.width; height:28px; background:#1a1b1e; }
+            Rectangle { x:0px; y:0px; width:parent.width; height:1px; background:#3d4147; }
+            property <length> inset:max(0px,(self.width - 318px)/2);
+            property <length> step:min(51px,(self.width - 60px)/4);
+            Avatar {
+                x:parent.inset + 23px; y:18px; width:32px; height:32px; presence:false;
+                speaking:root.local-member.speaking; initials:root.local-member.portrait.initials;
+                tint:root.local-member.portrait.tint; picture:root.local-member.portrait.picture;
+                picture-loaded:root.local-member.portrait.picture-loaded;
+                accessible-role:text; accessible-label:root.local-member.member-name;
+            }
+            for action[i] in root.dock-actions: VoiceButton {
+                width:min(40px, parent.step - 6px); height:self.width; y:1px + (parent.height - self.height)/2;
+                x:parent.width - parent.inset - 13px - (root.dock-actions.length - i) * parent.step;
+                action:action;
+                if root.party-open && action.control == "mic": Rectangle { x:-3px; y:-3px; width:parent.width + 6px; height:parent.height + 6px; border-radius:9px; border-width:2px; border-color:#a0bb98; }
+                trigger(token) => { root.party-action(token); }
+            }
         }
         Rectangle {
             visible: root.recipient-visit > 0;
-            x: 4px; y: root.panel-y; width: root.width - 8px; height: root.height - root.panel-y - 4px;
-            border-radius: 4px; border-width: 1px; border-color: #4c514b; background: #252725; clip: true;
-            Rectangle { x: 1px; y: 1px; width: parent.width - 2px; height: 40px; background: #1b1d1b;
+            x: 4px; y: root.panel-y; width: root.width - 8px; height: root.height - root.panel-y - 7px;
+             clip: true;
+            Rectangle { x: 1px; y: 1px; width: parent.width - 2px; height: 40px; background: #24262a;
                 BarButton { x: 8px; y: 5px; width: 76px; height: 30px; label: root.recipient-back; clicked => { root.cancel-new-chat(root.recipient-visit); } }
-                Text { x: 96px; width: parent.width - 106px; height: parent.height; text: root.recipient-party-picker ? root.party-picker-title : root.recipient-profile-picker ? root.recipient-profile-title : root.recipient-title; color: #f1f3ef; font-size: 15px; font-weight: 600; vertical-alignment: center; overflow: elide; }
+                Text { x: 96px; width: parent.width - 106px; height: parent.height; text: root.recipient-party-picker ? root.party-picker-title : root.recipient-profile-picker ? root.recipient-profile-title : root.recipient-title; color: #f5f5f5; font-size: 15px; font-weight: 600; vertical-alignment: center; overflow: elide; }
             }
-            Rectangle { x: 13px; y: 50px; width: parent.width - (root.can-search-xbox ? 119px : 26px); height: 32px; border-radius: 3px; border-width: 1px; border-color: root.typing ? #91d35b : #5b6059; background: #1b1d1b; clip: true;
+            Rectangle { x: 13px; y: 50px; width: parent.width - (root.can-search-xbox ? 119px : 26px); height: 32px; border-radius: 3px; border-width: 1px; border-color: root.typing ? #00cc6a : #5b6059; background: #24262a; clip: true;
                 Text { x: 8px; width: parent.width - 16px; height: parent.height; visible: root.recipient-query == ""; text: root.can-compose ? root.recipient-placeholder : root.keyboard-unavailable; color: #afb8ad; font-size: 12px; vertical-alignment: center; overflow: elide; }
                 recipient-input := TextInput { x: 8px; width: parent.width - 16px; height: parent.height; text <=> root.recipient-query; color: #f5f7f1; font-size: 13px; vertical-alignment: center; single-line: true; read-only: !root.typing;
                     edited => { root.edit-recipient(root.recipient-visit, self.text); }
@@ -756,29 +984,29 @@ slint::slint! {
                 TouchArea { enabled: root.can-compose && !root.typing; clicked => { root.compose(); } }
             }
             if root.can-search-xbox: BarButton { x: parent.width - 102px; y: 50px; width: 89px; height: 32px; label: root.recipient-search; enabled: !root.recipient-busy && root.recipient-query != ""; clicked => { root.search-recipient(root.recipient-visit, root.recipient-query); } }
-            if root.recipient-status != "": Text { x: 13px; y: 89px; width: parent.width - 26px; height: 34px; text: root.recipient-status; color: #c4cbc1; font-size: 12px; wrap: word-wrap; }
+            if root.recipient-status != "": Text { x: 13px; y: 89px; width: parent.width - 26px; height: 34px; text: root.recipient-status; color: #b4b8bf; font-size: 12px; wrap: word-wrap; }
             Flickable {
                 x: 7px; y: root.recipient-status == "" ? 90px : 126px; width: parent.width - 14px; height: parent.height - self.y - 6px;
                 viewport-width: self.width; viewport-height: max(self.height, root.recipient-people.length * 46px);
                 for person[i] in root.recipient-people: Rectangle {
-                    x: 0px; y: i * 46px; width: root.width - 22px; height: 43px; border-radius: 4px; background: recipient-hit.has-hover ? #303530 : transparent;
+                    x: 0px; y: i * 46px; width: root.width - 22px; height: 43px; border-radius: 4px; background: recipient-hit.has-hover ? #343840 : transparent;
                     accessible-role: button; accessible-label: person.name;
                     Avatar { x: 7px; y: 6px; width: 30px; height: 30px; initials: person.initials; tint: person.tint; online: person.online; }
-                    Text { x: 45px; width: parent.width - 53px; height: parent.height; text: person.name; color: #f1f3ef; font-size: 14px; vertical-alignment: center; overflow: elide; }
+                    Text { x: 45px; width: parent.width - 53px; height: parent.height; text: person.name; color: #f5f5f5; font-size: 14px; vertical-alignment: center; overflow: elide; }
                     recipient-hit := TouchArea { clicked => { root.choose-recipient(root.recipient-visit, person.token); } }
                 }
             }
         }
         if root.profile-open: Rectangle {
-            x: 4px; y: root.panel-y; width: root.width - 8px; height: root.height - root.panel-y - 4px;
-            border-radius: 4px; border-width: 1px; border-color: #4c514b; background: #252725; clip: true;
-            Rectangle { x: 1px; y: 1px; width: parent.width - 2px; height: 40px; background: #1b1d1b;
+            x: 4px; y: root.panel-y; width: root.width - 8px; height: root.height - root.panel-y - 7px;
+             clip: true;
+            Rectangle { x: 1px; y: 1px; width: parent.width - 2px; height: 40px; background: #24262a;
                 BarButton { x: 8px; y: 5px; width: 76px; height: 30px; label: root.profile-back-label; clicked => { root.close-profile(); } }
-                Text { x: 95px; width: parent.width - 105px; height: parent.height; text: root.profile-title; color: #f1f3ef; font-size: 15px; font-weight: 600; vertical-alignment: center; overflow: elide; }
+                Text { x: 95px; width: parent.width - 105px; height: parent.height; text: root.profile-title; color: #f5f5f5; font-size: 15px; font-weight: 600; vertical-alignment: center; overflow: elide; }
             }
             Avatar { x: 13px; y: 53px; width: 42px; height: 42px; initials: root.profile-person.initials; tint: root.profile-person.tint; online: root.profile-person.online; }
-            Text { x: 65px; y: 53px; width: parent.width - 78px; height: 23px; text: root.profile-person.name; color: #f1f3ef; font-size: 17px; font-weight: 650; overflow: elide; }
-            Text { x: 65px; y: 77px; width: parent.width - 78px; height: 18px; text: root.profile-person.presence; color: #c4cbc1; font-size: 12px; overflow: elide; }
+            Text { x: 65px; y: 53px; width: parent.width - 78px; height: 23px; text: root.profile-person.name; color: #f5f5f5; font-size: 17px; font-weight: 650; overflow: elide; }
+            Text { x: 65px; y: 77px; width: parent.width - 78px; height: 18px; text: root.profile-person.presence; color: #b4b8bf; font-size: 12px; overflow: elide; }
             Flickable {
                 x: 13px; y: 107px; width: parent.width - 26px; height: parent.height - 119px;
                 viewport-width: self.width; viewport-height: max(self.height, details.preferred-height);
@@ -796,10 +1024,10 @@ slint::slint! {
                     for choice in root.relationship-choices: BarButton { height: 30px; label: choice.label; clicked => { root.relationship-action(choice.token); } }
                     if root.relationship-refresh-token > 0: BarButton { height: 30px; label: root.relationship-refresh-label; clicked => { root.refresh-relationship(root.relationship-refresh-token); } }
                     if root.profile-score != "": Text { text: root.profile-score; color: #a7df76; font-size: 14px; }
-                    if root.profile-about != "": Text { text: root.profile-about; color: #f1f3ef; font-size: 13px; wrap: word-wrap; }
-                    if root.profile-location != "": Text { text: root.profile-location; color: #c4cbc1; font-size: 13px; wrap: word-wrap; }
-                    if root.profile-history-status != "" || root.profile-history.length > 0: Text { text: root.profile-history-label; color: #f1f3ef; font-size: 14px; font-weight: 600; }
-                    if root.profile-history-status != "": Text { text: root.profile-history-status; color: #c4cbc1; font-size: 12px; wrap: word-wrap; }
+                    if root.profile-about != "": Text { text: root.profile-about; color: #f5f5f5; font-size: 13px; wrap: word-wrap; }
+                    if root.profile-location != "": Text { text: root.profile-location; color: #b4b8bf; font-size: 13px; wrap: word-wrap; }
+                    if root.profile-history-status != "" || root.profile-history.length > 0: Text { text: root.profile-history-label; color: #f5f5f5; font-size: 14px; font-weight: 600; }
+                    if root.profile-history-status != "": Text { text: root.profile-history-status; color: #b4b8bf; font-size: 12px; wrap: word-wrap; }
                     if root.profile-retry: BarButton { height: 32px; label: root.profile-retry-label; clicked => { root.retry-profile(); } }
                     for game in root.profile-history: Text { text: game; color: #e7ebe5; font-size: 13px; wrap: word-wrap; }
                 }
@@ -1483,26 +1711,10 @@ fn dispatch(queue: &mut EventQueue<Host>, host: &mut Host) -> Result<()> {
     Ok(())
 }
 
-fn input_rects(w: u32, h: u32, side: Side, chat: bool) -> Vec<(i32, i32, i32, i32)> {
-    let (w, h) = (w as i32, h as i32);
-    let bar = 344.min(w - 8);
-    if bar <= 0 || h <= 62 {
-        return Vec::new();
-    }
-    let mut rects = vec![((w - bar) / 2, 4, bar, 42)];
-    if chat && w >= 560 {
-        let pane = ((w as f32 * 0.425).clamp(236.0, 320.0)).round() as i32;
-        let (roster_x, chat_x) = if side == Side::Right {
-            (w - pane - 4, 4)
-        } else {
-            (4, pane + 16)
-        };
-        rects.push((roster_x, 58, pane, h - 62));
-        rects.push((chat_x, 58, w - pane - 20, h - 62));
-    } else {
-        rects.push((4, 58, w - 8, h - 62));
-    }
-    rects
+fn input_rects(w: u32, h: u32, _side: Side, _chat: bool) -> Vec<(i32, i32, i32, i32)> {
+    // Only the visible card is interactive; keep all transparent outer margins passive.
+    if w <= 8 || h <= 62 { return Vec::new(); }
+    vec![(4, 6, w as i32 - 8, h as i32 - 13)]
 }
 
 fn push_action(mailbox: &Mutex<Mailbox>, action: Action) {
@@ -1525,7 +1737,7 @@ fn push_action(mailbox: &Mutex<Mailbox>, action: Action) {
 
 fn set_brand(view: &GuideView) {
     if let Ok(art) = image::load_from_memory(include_bytes!("../assets/icon.png")) {
-        let art = art.thumbnail(56, 56).to_rgba8();
+        let art = art.resize_exact(26, 26, image::imageops::FilterType::Lanczos3).to_rgba8();
         let pixels = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
             art.as_raw(),
             art.width(),
@@ -1570,10 +1782,10 @@ fn friend(person: &Person) -> FriendRow {
 /// Friends rows in the primary roster only. Alternate directories reuse the
 /// same `FriendRow` type from their own token space, so the decoded picture is
 /// attached here from the panel map and never leaked to them.
-fn roster(person: &Person, pictures: &std::collections::HashMap<i32, AvatarPixels>) -> FriendRow {
+fn roster(person: &Person, pictures: &std::collections::HashMap<i32, AvatarPixels>, size:u32) -> FriendRow {
     let mut row = friend(person);
     if let Some(pixels) = pictures.get(&person.token) {
-        row.picture = pixels.image();
+        row.picture = pixels.portrait(size);
         row.picture_loaded = true;
     }
     row
@@ -1586,21 +1798,55 @@ fn apply_panel(view: &GuideView, panel: &Panel, previous: Option<&Panel>) {
     view.set_party_status(panel.party.status.as_str().into());
     view.set_party_detail(panel.party.detail.as_str().into());
     view.set_party_members_title(panel.party.members_title.as_str().into());
-    if previous.is_none_or(|old| old.party.actions != panel.party.actions) {
-        view.set_party_actions(ModelRc::new(VecModel::from(
-            panel
-                .party
-                .actions
-                .iter()
-                .map(|row| PartyRow {
-                    token: row.token,
-                    label: row.label.as_str().into(),
-                    enabled: row.enabled,
-                    member_name: row.member_name.as_str().into(),
-                    member_detail: row.member_detail.as_str().into(),
-                })
-                .collect::<Vec<_>>(),
-        )));
+    view.set_dock(panel.party.available && panel.party.dock && panel.party.input_note.is_none()
+        && panel.recipient.visit == 0 && panel.profile.is_none());
+    view.set_invitations_title(panel.party.invitations_title.as_str().into());
+    view.set_inputs_open(panel.party.input_note.is_some());
+    view.set_input_title(panel.party.input_title.as_str().into());
+    view.set_input_note(panel.party.input_note.as_deref().unwrap_or_default().into());
+    if previous.is_none_or(|old| old.party.actions != panel.party.actions || old.party.dock != panel.party.dock) {
+        let mut dock = vec![];
+        let mut header = vec![];
+        let mut body = vec![];
+        let members = panel.party.actions.iter().filter(|row| !row.member_name.is_empty()).count();
+        view.set_member_count(members as i32);
+        let mut refresh = PartyRow::default();
+        let mut local = PartyRow::default();
+        local.portrait = friend(&Person { token:0, name:String::new(), presence:String::new(), online:false });
+        let unique_self = panel.party.actions.iter().filter(|row| row.is_self).count() == 1;
+        for row in &panel.party.actions {
+            let mut portrait = friend(&Person { token:row.token, name:if row.inviter.is_empty() {row.member_name.clone()} else {row.inviter.clone()}, presence:String::new(),online:false });
+            if let Some(pic) = row.picture.as_ref() {
+                portrait.picture = pic.portrait(if row.inviter.is_empty() {34} else {32});
+                portrait.picture_loaded = true;
+            }
+            let item = PartyRow {
+                token: row.token, label: row.label.as_str().into(), enabled: row.enabled,
+                member_role:row.member_role.as_str().into(), member_name: row.member_name.as_str().into(), member_detail: row.member_detail.as_str().into(),
+                control: row.control.as_str().into(), checked:row.checked, speaking:row.speaking, portrait,
+                dismiss:row.dismiss.as_ref().map_or(0,|r|r.0), dismiss_label:row.dismiss.as_ref().map_or("",|r|r.1.as_str()).into(),
+            };
+            if unique_self && row.is_self && !row.member_name.is_empty() && row.inviter.is_empty() {
+                local = item.clone();
+                if let Some(pic) = row.picture.as_ref() { local.portrait.picture = pic.portrait(32); }
+            }
+            match row.control.as_str() {
+                "mic" | "audio" | "settings" | "leave" if panel.party.dock => dock.push(item),
+                "refresh" if members > 0 => refresh = item,
+                "settings" | "refresh" | "choose" => header.push(item),
+                "invite-dismiss" => (),
+                _ => body.push(item),
+            }
+        }
+        dock.sort_by_key(|r| match r.control.as_str() { "mic" => 0, "audio" => 1, "settings" => 2, _ => 3 });
+        body.sort_by_key(|r| if r.control == "invite-accept" {2} else if !r.member_name.is_empty() {1} else {0});
+        view.set_review_recipient(body.iter().any(|r| r.control == "send-friend"));
+        view.set_refresh_action(refresh);
+        local.speaking &= dock.iter().any(|r| r.control == "mic" && r.checked);
+        view.set_local_member(local);
+        view.set_dock_actions(crate::ui::models::sync_control_rows(view.get_dock_actions(),dock,|a,b| a.token == b.token && a.control == b.control));
+        view.set_header_actions(crate::ui::models::sync_control_rows(view.get_header_actions(),header,|a,b| a.token == b.token && a.control == b.control));
+        view.set_party_actions(crate::ui::models::sync_control_rows(view.get_party_actions(),body,|a,b| a.token == b.token && a.dismiss == b.dismiss && a.control == b.control));
     }
     let recipient = &panel.recipient;
     if previous.is_none_or(|old| old.recipient.visit != recipient.visit) {
@@ -1645,18 +1891,23 @@ fn apply_panel(view: &GuideView, panel: &Panel, previous: Option<&Panel>) {
     }
     view.set_inbox_available(panel.inbox.available);
     view.set_inbox_open(panel.inbox.open);
+    view.set_unread(if panel.inbox.open { panel.inbox.rows.iter().any(|r|r.unread) } else { panel.inbox.unread_hint });
     view.set_inbox_status(panel.inbox.status.as_str().into());
+    view.set_unread_label(panel.inbox.unread_label.as_str().into());
     view.set_inbox_retry(panel.inbox.retry);
     view.set_inbox_retry_label(panel.inbox.retry_label.as_str().into());
-    if previous.is_none_or(|old| old.inbox.rows != panel.inbox.rows) {
+    if previous.is_none_or(|old| old.inbox.rows != panel.inbox.rows || old.inbox_pictures != panel.inbox_pictures) {
+        view.set_unread_count(panel.inbox.rows.iter().filter(|r|r.unread).count() as i32);
         view.set_inbox_rows(crate::ui::models::sync_control_rows(view.get_inbox_rows(),
             panel
                 .inbox
                 .rows
                 .iter()
                 .map(|row| ConversationRow {
+                    portrait: roster(&Person {token:row.token, name:row.name.clone(),presence:String::new(),online:false},&panel.inbox_pictures,36),
                     token: row.token,
                     name: row.name.as_str().into(),
+                    time: row.time.as_str().into(),
                     preview: row.preview.as_str().into(),
                     unread: row.unread,
                 })
@@ -1754,7 +2005,7 @@ fn apply_panel(view: &GuideView, panel: &Panel, previous: Option<&Panel>) {
             panel
                 .people
                 .iter()
-                .map(|person| roster(person, &panel.friend_pictures))
+                .map(|person| roster(person, &panel.friend_pictures,34))
                 .collect(), |a,b| a.token == b.token));
     }
     view.set_incoming_title(panel.incoming_title.as_str().into());
@@ -1813,13 +2064,13 @@ fn apply_panel(view: &GuideView, panel: &Panel, previous: Option<&Panel>) {
     let chat = panel.chat.as_ref();
     let avatar = chat.and_then(|chat| chat.avatar.as_ref());
     if avatar != old_chat.and_then(|chat| chat.avatar.as_ref()) {
-        view.set_peer_picture(avatar.map(AvatarPixels::image).unwrap_or_default());
+        view.set_peer_picture(avatar.map(|pic|pic.portrait(35)).unwrap_or_default());
         view.set_peer_picture_loaded(avatar.is_some());
     }
-    if chat.map(|c| (c.token, c.sent)) != old_chat.map(|c| (c.token, c.sent)) {
+    if chat.map(|c| (c.token, c.visit, c.sent)) != old_chat.map(|c| (c.token, c.visit, c.sent)) {
         view.set_draft("".into());
     }
-    view.set_chat_open(chat.is_some() && panel.profile.is_none());
+    view.set_chat_open(chat.is_some() && panel.profile.is_none() && panel.party.input_note.is_none());
     if let Some(chat) = chat {
         view.set_peer(friend(&Person {
             token: chat.token,
@@ -1830,38 +2081,23 @@ fn apply_panel(view: &GuideView, panel: &Panel, previous: Option<&Panel>) {
         view.set_status(chat.status.as_str().into());
         view.set_sending(chat.sending);
         if old_chat.is_none_or(|old| old.token != chat.token || old.messages != chat.messages) {
-            let mut height = 0.0f32;
             let rows: Vec<_> = chat
                 .messages
                 .iter()
-                .map(|row| {
-                    // Fixed per-row geometry with room for wrapped text; the view
-                    // remains scrollable for long or older messages.
-                    let lines: usize = row
-                        .text
-                        .split('\n')
-                        .map(|line| line.chars().count().max(1).div_ceil(32))
-                        .sum();
-                    let row_height = 30. + 18. * lines.clamp(1, 20) as f32;
-                    let item = ChatRow {
+                .map(|row| ChatRow {
                         author: row.author.as_str().into(),
                         message: row.text.as_str().into(),
                         time: row.time.as_str().into(),
                         mine: row.mine,
-                        offset: height,
-                        row_height,
-                    };
-                    height += row_height;
-                    item
                 })
                 .collect();
             view.set_messages(ModelRc::new(VecModel::from(rows)));
-            view.set_message_height(height);
+        }
+        if old_chat.is_none_or(|old| old.token != chat.token || old.visit != chat.visit || old.messages.is_empty() && !chat.messages.is_empty()) {
             view.invoke_scroll_end();
         }
     } else {
         view.set_messages(ModelRc::default());
-        view.set_message_height(0.);
         view.set_sending(false);
     }
 }
@@ -2157,7 +2393,7 @@ fn run(mailbox: &Arc<Mutex<Mailbox>>, side: Side, process: Option<GuideProcess>)
             previous = Some(panel);
         }
         let chat = previous.as_ref().is_some_and(|panel| {
-            panel.chat.is_some() && !panel.party.open && panel.profile.is_none()
+            panel.chat.is_some() && !panel.party.open && panel.profile.is_none() && panel.party.input_note.is_none()
         });
         let recipient = previous.as_ref().is_some_and(|p| p.recipient.visit > 0);
         let can_compose = (chat || recipient) && host.keymap.is_some() && host.keyboard_focused;
@@ -2268,23 +2504,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn native_overlay_input_rects_leave_game_gaps_clickable() {
-        assert_eq!(
-            input_rects(WIDTH, HEIGHT, Side::Left, false),
-            vec![(4, 4, 320, 42), (4, 58, 320, 371)]
-        );
-        assert_eq!(
-            input_rects(CHAT_WIDTH, HEIGHT, Side::Right, true),
-            vec![(208, 4, 344, 42), (436, 58, 320, 371), (4, 58, 420, 371)]
-        );
-        assert_eq!(
-            input_rects(CHAT_WIDTH, HEIGHT, Side::Left, true)[2],
-            (336, 58, 420, 371)
-        );
-        assert_eq!(
-            input_rects(530, HEIGHT, Side::Right, true)[1],
-            (4, 58, 522, 371)
-        );
+    fn native_overlay_input_rects_match_the_card_and_leave_outer_margins_clickable() {
+        assert_eq!(input_rects(WIDTH, HEIGHT, Side::Left, false), vec![(4, 6, 320, 420)]);
+        for side in [Side::Left, Side::Right] {
+            assert_eq!(input_rects(CHAT_WIDTH, HEIGHT, side, true), vec![(4, 6, 752, 420)]);
+            assert_eq!(input_rects(530, HEIGHT, side, true), vec![(4, 6, 522, 420)]);
+        }
+        assert!(input_rects(8, HEIGHT, Side::Left, false).is_empty());
     }
 
     fn sample_panel() -> Panel {
@@ -2322,6 +2548,265 @@ mod tests {
     }
 
     #[test]
+    fn native_overlay_voice_dock_renders_and_routes_compact_controls() {
+        use slint::Model;
+        let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        slint::platform::set_platform(Box::new(SoftwarePlatform(window.clone()))).unwrap();
+        let view = GuideView::new().unwrap();
+        set_brand(&view);
+        window.set_size(PhysicalSize::new(WIDTH, HEIGHT));
+        view.show().unwrap();
+        let action = Rc::new(Cell::new(0));
+        let hit = action.clone();
+        view.on_party_action(move |token| hit.set(token));
+        let hit = action.clone();
+        view.on_invite(move |token| hit.set(token));
+        let hit = action.clone();
+        view.on_open_chat(move |token| hit.set(-token));
+        let click = |x,y| {
+            let position = LogicalPosition::new(x,y);
+            for event in [WindowEvent::PointerMoved {position},
+                WindowEvent::PointerPressed {position,button: PointerEventButton::Left},
+                WindowEvent::PointerReleased {position,button: PointerEventButton::Left}] {
+                view.window().dispatch_event(event);
+            }
+            action.replace(0)
+        };
+        let capture = |name:&str| {
+            view.window().dispatch_event(WindowEvent::PointerExited);
+            slint::platform::update_timers_and_animations();
+            let Some(path) = std::env::var_os("NEXUS_TEST_OVERLAY_CAPTURES") else { return; };
+            let buffer = view.window().take_snapshot().unwrap();
+            image::RgbaImage::from_raw(buffer.width(), buffer.height(), buffer.as_bytes().to_vec())
+                .unwrap().save(std::path::PathBuf::from(path).join(format!("{name}.png"))).unwrap();
+        };
+        let picture = |id:usize| {
+            let dir = std::env::var_os("NEXUS_TEST_OVERLAY_SYNTHETIC_PICS")?;
+            let image = image::open(std::path::PathBuf::from(dir).join(format!("{id}.png"))).unwrap().to_rgba8();
+            AvatarPixels::from_image(&slint::Image::from_rgba8(slint::SharedPixelBuffer::clone_from_slice(image.as_raw(), image.width(), image.height())))
+        };
+        let mut panel = sample_panel();
+        panel.heading="Friends".into(); panel.chat_label="Chats".into(); panel.summary="4 online".into();
+        panel.message_label="Message".into(); panel.invite_label="Invite to game".into();
+        panel.invite_reason="An online lobby with an open slot is required.".into();
+        panel.send_label="Send".into(); panel.compose_label="Type a message".into();
+        panel.directory.available=true; panel.directory.labels=vec!["Friends".into(), "Followers".into()];
+        panel.recipient.profile_title="Find an Xbox player".into(); panel.recipient.search_available=true; panel.recipient.search="Search".into(); panel.recipient.title="New chat".into();
+        panel.inbox.unread_label="Unread".into(); panel.inbox.available=true; panel.inbox.unread_hint=true;
+        for (i,(name,game,preview)) in [("EmberFox","Forza Horizon 5","Race starts in two minutes."),("NorthPeak","Online","I’ll take the next one."),("OrbitCat","Halo Infinite","Is there room for one more?"),("Luma","Online","You: That was close!")].iter().enumerate() {
+            let person=&mut panel.people[i]; person.name=(*name).into(); person.presence=(*game).into(); person.online=true;
+            let token=person.token + 100;
+            panel.inbox.rows.push(InboxRow {token,time:["09:25","09:23","09:17","09:11"][i].into(),name:person.name.clone(),preview:(*preview).into(),unread:i==0});
+            if let Some(pic)=picture(i+1) {panel.friend_pictures.insert(person.token,pic.clone());panel.inbox_pictures.insert(token,pic);}
+        }
+        let button = |token,kind:&str| PartyButton {token,control:kind.to_owned(),enabled:true,checked:true,label:kind.into(),..Default::default()};
+        panel.party=PartyPanel {available:true,open:true,dock:true,title:"Party".into(),status:"In a party".into(),members_title:"Party members".into(),invitations_title:"Party invitations".into(),
+            actions:vec![button(14,"leave"),button(13,"settings"),button(11,"mic"),button(12,"audio"),button(15,"choose"),button(16,"refresh"),
+                PartyButton {is_self:true,member_name:"You".into(),member_detail:"Microphone on".into(),picture:picture(0),..Default::default()},
+                PartyButton {member_name:"EmberFox".into(),member_role:"Owner".into(),member_detail:"Owner".into(),picture:picture(1),speaking:true,..button(17,"mute")},
+                PartyButton {member_name:"NorthPeak".into(),member_detail:"Muted for you".into(),picture:picture(2),checked:false,..button(18,"unmute")},
+                PartyButton {inviter:"OrbitCat".into(),picture:picture(3),enabled:false,token:0,dismiss:Some((20,"Dismiss".into())),..button(19,"invite-accept")},button(20,"invite-dismiss")],..Default::default()};
+        apply_panel(&view,&panel,None);
+        assert_eq!(view.get_dock_actions().iter().map(|r|r.token).collect::<Vec<_>>(),[11,12,13,14]);
+        assert_eq!(view.get_local_member().member_name,"You");
+        assert!(!view.get_local_member().speaking,"a remote speaker must not light the local ring");
+        // The approved design is one uninterrupted 320 x 420 surface. Check
+        // both sides of each seam, not only the bounding box of the window.
+        let frame = view.window().take_snapshot().unwrap();
+        let pixel = |x:usize,y:usize| &frame.as_bytes()[(y * WIDTH as usize + x) * 4..][..4];
+        assert_eq!(pixel(110,5)[3],0);
+        assert_eq!(pixel(110,58),[26,27,30,255]);
+        assert_eq!(pixel(110,59),[36,38,42,255]);
+        assert_eq!(pixel(110,359),[61,65,71,255]);
+        assert_eq!(pixel(110,360),[26,27,30,255]);
+        assert_eq!(pixel(110,426)[3],0);
+        capture("party");
+        let mut talking = panel.clone();
+        talking.party.actions.iter_mut().find(|r| r.is_self).unwrap().speaking=true;
+        apply_panel(&view,&talking,Some(&panel));
+        assert!(view.get_local_member().speaking);
+        capture("talking");
+        let spoken = view.window().take_snapshot().unwrap();
+        let sample = |x:usize,y:usize| &spoken.as_bytes()[(y * WIDTH as usize + x) * 4..][..4];
+        assert_eq!(sample(44,394),pixel(44,394));
+        assert_eq!(sample(44,374),[0,204,106,255]);
+        assert_ne!(sample(44,374),pixel(44,374));
+        let mut missing = talking.clone();
+        missing.party.actions.retain(|r| !r.is_self);
+        apply_panel(&view,&missing,Some(&talking));
+        assert!(!view.get_local_member().speaking && !view.get_local_member().portrait.picture_loaded);
+        apply_panel(&view,&panel,Some(&missing));
+        assert_eq!(click(294.,82.),15,"separate Party picker");
+        assert_eq!(click(300.,117.),16,"member refresh");
+        assert_eq!(click(294.,329.),20,"dismiss targets the matching invitation");
+        assert_eq!(click(254.,329.),0,"disabled accept");
+        for i in 0..4 {assert_eq!(click(135. + i as f32 * 51.,398.),11+i);}
+        panel.party.open=false;
+        apply_panel(&view,&panel,None); capture("unavailable");
+        assert_eq!(click(233.,175.),0,"disabled invite must not dispatch");
+        assert_eq!(click(162.,175.),-1);
+        panel.invite_enabled=true; panel.invite_reason.clear();
+        apply_panel(&view,&panel,None); capture("friends");
+        assert!(view.get_unread());
+        assert_eq!(click(70.,224.),-2,"row opens the friend's own conversation");
+        let open = action.clone();
+        view.on_open_inbox(move || open.set(-99));
+        assert_eq!(click(255.,124.),-99,"inbox stays reachable next to search");
+        let select = action.clone();
+        view.on_select(move |token| select.set(200+token));
+        assert_eq!(click(291.,224.),202,"plus selects without opening or inviting");
+        let mut no_chat = panel.clone();
+        no_chat.chat_available=false;
+        apply_panel(&view,&no_chat,Some(&panel));
+        assert_eq!(click(70.,256.),202,"selection works below the 32px messaging warning");
+        apply_panel(&view,&panel,Some(&no_chat));
+        let mut quiet = panel.clone();
+        quiet.party.dock = false;
+        quiet.party.actions.clear();
+        quiet.people.push(Person { token:5, name:"Skyline".into(), presence:"Offline".into(), online:false });
+        apply_panel(&view,&quiet,Some(&panel));
+        assert!(!view.get_dock());
+        assert_eq!(view.get_dock_actions().row_count(),0);
+        assert_eq!(click(255.,372.),-5,"the fifth friend reuses the dock space");
+        capture("friends-quiet");
+        quiet.party.open=true;
+        quiet.party.status="Voice not connected here".into();
+        quiet.party.actions=vec![button(13,"settings"),button(16,"refresh"),PartyButton {label:"Connect here".into(),checked:false,..button(33,"connect")}];
+        apply_panel(&view,&quiet,None);
+        assert_eq!(view.get_header_actions().row_data(0).unwrap().control,"settings");
+        assert_eq!(click(80.,123.),33);
+        quiet.party.status="Not in Party".into();
+        quiet.party.detail="Start a party with your microphone off, then review the recipient. No invitation has been sent.".into();
+        quiet.party.actions[2]=PartyButton {label:"Start a party".into(),checked:false,..button(35,"start")};
+        quiet.party.actions.push(PartyButton {label:"Cancel recipient selection".into(),checked:false,..button(36,"")});
+        apply_panel(&view,&quiet,None); capture("start");
+        assert_eq!(click(80.,123.),35);
+        assert_eq!(click(80.,166.),36);
+        let mut connecting=quiet.clone();
+        connecting.party.status="Connecting".into();
+        connecting.party.actions.remove(2);
+        connecting.party.detail="Connecting with your microphone off. No invitation has been sent.".into();
+        apply_panel(&view,&connecting,None); capture("connecting");
+        let mut review=panel.clone();
+        review.party.open=true;
+        review.party.detail="Check the recipient and select Invite. No invitation has been sent.".into();
+        review.party.actions.iter_mut().find(|row| row.control=="mic").unwrap().checked=false;
+        review.party.actions.push(PartyButton {label:"Invite to Party: Inert friend".into(),checked:false,..button(37,"send-friend")});
+        review.party.actions.push(quiet.party.actions[3].clone());
+        apply_panel(&view,&review,None); capture("review");
+        assert_eq!(action.get(),0,"showing a proposed recipient must not send");
+        assert_eq!(click(80.,123.),37);
+        quiet.party.actions=vec![PartyButton {label:"Cancel".into(),checked:false,..button(34,"leave-local")}];
+        apply_panel(&view,&quiet,None);
+        assert!(!view.get_dock());
+        assert_eq!(click(80.,123.),34);
+        let mut muted = panel.clone();
+        muted.party.open=true;
+        muted.party.actions.iter_mut().find(|row| row.control=="mic").unwrap().checked=false;
+        muted.party.actions.iter_mut().find(|row| row.is_self).unwrap().speaking=true;
+        apply_panel(&view,&muted,None);
+        capture("muted");
+        assert_eq!(view.get_local_member().member_name,"You");
+        assert!(!view.get_local_member().speaking);
+        assert!(view.get_dock());
+        assert!(!view.get_dock_actions().row_data(0).unwrap().checked);
+        assert_eq!(click(135.,398.),11);
+        apply_panel(&view,&panel,Some(&muted));
+        assert_eq!(click(233.,175.),1,"invite targets only selected friend");
+        let position = LogicalPosition::new(233.,175.);
+        view.window().dispatch_event(WindowEvent::PointerPressed {position,button: PointerEventButton::Left});
+        let mut changed = panel.clone();
+        changed.selected=2;
+        apply_panel(&view,&changed,Some(&panel));
+        view.window().dispatch_event(WindowEvent::PointerReleased {position,button: PointerEventButton::Left});
+        assert_eq!(action.replace(0),0,"changing selection must cancel the press");
+        assert_eq!(click(233.,224.),2);
+        apply_panel(&view,&panel,Some(&changed));
+        assert_eq!(click(135.,398.),11);
+        panel.inbox.open=true;
+        panel.inbox.rows[2] = InboxRow { token:207, name:"RiverOak".into(), time:"09:17".into(), preview:"Is there room for one more?".into(), unread:false };
+        apply_panel(&view,&panel,None); capture("chats");
+        let inbox = action.clone();
+        view.on_open_inbox_chat(move |token| inbox.set(token));
+        assert_eq!(click(87.,250.),207,"a nonfriend chat keeps its own inbox token");
+        assert_eq!(click(186.,398.),12);
+        panel.inbox.rows[0].unread=false;
+        panel.chat=Some(Chat {token:101,name:"EmberFox".into(),avatar:picture(1),presence:"Online".into(),online:true,
+            messages:[("Ready for another race?",false),("Yep. Let’s start!",true),("Race starts in two minutes.",false)].into_iter().enumerate().map(|(i,(text,mine))| Message {author:if mine {"You"} else {"EmberFox"}.into(),text:text.into(),mine,time:format!("09:{}",23+i)}).collect(),..Default::default()});
+        panel.chat_invite_enabled=true;
+        apply_panel(&view,&panel,None); view.set_can_compose(true); capture("conversation");
+        let mut without_voice=panel.clone();
+        without_voice.party.dock=false;
+        without_voice.party.actions.clear();
+        apply_panel(&view,&without_voice,Some(&panel));
+        capture("conversation-quiet");
+        view.set_draft("Draft".into());
+        apply_panel(&view,&panel,Some(&without_voice));
+        assert_eq!(view.get_draft(),"Draft","voice transition must not clear input");
+        view.set_draft("".into());
+        assert_eq!(click(292.,87.),101);
+        assert_eq!(click(237.,398.),13);
+        window.set_size(PhysicalSize::new(CHAT_WIDTH,HEIGHT));
+        capture("paired"); assert_eq!(click(505.,398.),14);
+        let mut long=panel.clone();
+        long.chat.as_mut().unwrap().messages=(1..=40).map(|i|Message { author:"EmberFox".into(),text:if i==40 {"Last message: meet at the starting line!".into()} else {format!("Message {i}: This is a longer line that may wrap in a compact chat.")},time:"09:00".into(),mine:i==40 }).collect();
+        apply_panel(&view,&long,Some(&panel)); capture("tail-wide");
+        assert_eq!(view.get_messages().row_count(),40);
+        assert_eq!(view.get_history_gap(),0.,"wide");
+        window.set_size(PhysicalSize::new(WIDTH,HEIGHT));
+        capture("tail-compact");
+        assert_eq!(view.get_history_gap(),0.,"compact");
+        let mut shrunk=long.clone();
+        shrunk.chat.as_mut().unwrap().status="Loading…".into();
+        shrunk.chat_invite_reason="No open lobby".into();
+        apply_panel(&view,&shrunk,Some(&long)); capture("tail-shrunk");
+        assert_eq!(view.get_history_gap(),0.,"status and invitation must not cover the last line");
+        let mut waiting=long.clone();
+        waiting.chat.as_mut().unwrap().messages.clear();
+        waiting.chat.as_mut().unwrap().status="Loading…".into();
+        apply_panel(&view,&waiting,Some(&shrunk));
+        slint::platform::update_timers_and_animations();
+        apply_panel(&view,&long,Some(&waiting));
+        slint::platform::update_timers_and_animations();
+        assert_eq!(view.get_history_gap(),0.,"late history anchors on arrival");
+        let scroll = |dy| {
+            let position = LogicalPosition::new(120.,196.);
+            view.window().dispatch_event(WindowEvent::PointerMoved {position});
+            view.window().dispatch_event(WindowEvent::PointerScrolled {position,delta_x:0.,delta_y:dy});
+            // Slint's wheel animation lasts 180 ms on the software platform.
+            std::thread::sleep(Duration::from_millis(210));
+            slint::platform::update_timers_and_animations();
+        };
+        scroll(128.);
+        let saved=view.get_history_offset();
+        assert!(view.get_history_gap()>20.,"wheel must reach older messages");
+        let mut refreshed=long.clone();
+        refreshed.chat.as_mut().unwrap().messages.push(Message {author:"EmberFox".into(),text:"One more message".into(),time:"09:01".into(),mine:false});
+        apply_panel(&view,&refreshed,Some(&long));
+        slint::platform::update_timers_and_animations();
+        assert_eq!(view.get_history_offset(),saved,"a background refresh must not interrupt reading");
+        let mut reopen=refreshed.clone();
+        reopen.chat.as_mut().unwrap().visit+=1;
+        apply_panel(&view,&reopen,Some(&refreshed));
+        slint::platform::update_timers_and_animations();
+        assert_eq!(view.get_history_gap(),0.,"same peer and unchanged cached rows, new visit");
+        scroll(128.);
+        let mut switched=reopen.clone();
+        switched.chat.as_mut().unwrap().token=207;
+        apply_panel(&view,&switched,Some(&reopen));
+        slint::platform::update_timers_and_animations();
+        assert_eq!(view.get_history_gap(),0.,"changing peer");
+        let mut offers=long.clone();
+        offers.accept_label="Accept".into();
+        offers.chat_incoming=vec![IncomingInvite {token:5,title:"Game invitation".into(),detail:"Join the lobby".into(),enabled:true};3];
+        apply_panel(&view,&offers,Some(&switched)); capture("tail-offers");
+        assert_eq!(view.get_history_gap(),0.);
+        panel.party.input_title="Party microphone".into();panel.party.input_note=Some("This choice takes effect next time you turn on the microphone.".into());
+        panel.party.actions=vec![PartyButton {label:"Back".into(),checked:false,..button(31,"back")},PartyButton {label:"System default".into(),..button(32,"input")},PartyButton {label:"USB headset".into(),checked:false,..button(33,"input")}];
+        apply_panel(&view,&panel,None);capture("settings");assert!(!view.get_dock());assert_eq!(click(237.,398.),0);
+    }
+
+    #[test]
     fn native_overlay_friends_rows_paint_the_loaded_avatar_and_clear_it_on_change() {
         let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
         slint::platform::set_platform(Box::new(SoftwarePlatform(window.clone()))).unwrap();
@@ -2336,12 +2821,10 @@ mod tests {
         // selected one: the sample is then the Avatar disc or its initials.
         model.selected = 99;
         apply_panel(&view, &model, None);
-        // Avatar centre of roster row `row`: pane (4, 58) + Flickable (7, 73)
-        // + row `row * 49` + Avatar (10, 7) + 16px, with no incoming or
-        // outgoing rows above the roster.
+        // Centre of the 34px avatar with search unavailable and no offers.
         let row_pixel = |row: i32| {
             let snapshot = view.window().take_snapshot().unwrap();
-            let offset = (((154 + row * 49) * snapshot.width() as i32 + 37) * 4) as usize;
+            let offset = (((131 + row * 49) * snapshot.width() as i32 + 40) * 4) as usize;
             <[u8; 4]>::try_from(&snapshot.as_bytes()[offset..offset + 4]).unwrap()
         };
         // Each row keeps its own tint, so compare every row with its baseline.
@@ -2418,6 +2901,7 @@ mod tests {
                     enabled: true,
                     member_name: "Fixture peer".into(),
                     member_detail: "Not muted locally".into(),
+                    ..Default::default()
                 },
             ],
             ..PartyPanel::default()
@@ -2444,9 +2928,9 @@ mod tests {
         assert_eq!(choice.get(), 0);
         panel.party.open = true;
         apply_panel(&view, &panel, None);
-        click(70., 105.);
+        click(70., 125.);
         assert_eq!(choice.get(), 27);
-        click(70., 152.);
+        click(70., 167.);
         assert_eq!(choice.get(), 27, "A disabled mic action cannot emit");
         let rows = view.get_party_actions();
         assert_eq!(view.get_party_members_title(), "Party members");
@@ -2457,7 +2941,7 @@ mod tests {
         assert_eq!(rows.row_data(3).unwrap().member_name, "Fixture peer");
         click(72., 224.);
         assert_eq!(choice.get(), 27, "The local roster row has no action");
-        click(260., 273.);
+        click(292., 292.);
         assert_eq!(choice.get(), 29);
         panel.party.members_title.clear();
         panel.party.actions = vec![PartyButton {
@@ -2467,7 +2951,7 @@ mod tests {
             ..Default::default()
         }];
         apply_panel(&view, &panel, None);
-        click(70., 105.);
+        click(70., 125.);
         assert_eq!(
             choice.get(),
             31,
@@ -2493,9 +2977,9 @@ mod tests {
             31,
             "Rendering a confirmation must not click it"
         );
-        click(70., 152.);
+        click(70., 167.);
         assert_eq!(choice.get(), 33);
-        click(70., 105.);
+        click(70., 125.);
         assert_eq!(choice.get(), 32);
         click(view.get_friends_tab_center(), 22.);
         assert!(!tab.get());
@@ -2548,7 +3032,7 @@ mod tests {
             ..Panel::default()
         };
         apply_panel(&view, &panel, None);
-        click(255., 147.);
+        click(255., 122.);
         let old = panel.clone();
         panel.recipient.visit = 6;
         panel.recipient.profile_picker = true;
@@ -2561,7 +3045,7 @@ mod tests {
         panel.recipient.profile_picker = false;
         panel.inbox.open = true;
         apply_panel(&view, &panel, Some(&old));
-        click(270., 80.);
+        click(292., 80.);
         assert_eq!(
             *events.borrow(),
             [
@@ -2584,12 +3068,11 @@ mod tests {
         view.set_party_title("Party".into());
         view.set_party_available(true);
         assert!(view.get_tabs_fit_without_wrapping());
-        view.set_chat_label("This deliberately long tab label must wrap at the compact Guide width".into());
+        view.set_heading("This deliberately long tab label must wrap at the compact Guide width".into());
         assert!(!view.get_tabs_fit_without_wrapping());
-        view.set_chat_label("Messages".into());
+        view.set_heading("Friends".into());
         for x in [
             view.get_friends_tab_center(),
-            view.get_messages_tab_center(),
             view.get_party_tab_center(),
         ] {
             assert!(!drag_zone(WIDTH, LogicalPosition::new(x, 22.)));
@@ -2711,13 +3194,13 @@ mod tests {
         });
         assert_eq!(actions, [Action::ShowParty(false)]);
         actions.clear();
-        // With Party still open in the view, Messages should be directly clickable.
+        // The former rightmost tab now leads to Friends, which owns Chats.
         private_input("messages");
         wait_until(|| {
             actions.extend(worker.actions());
             !actions.is_empty()
         });
-        assert_eq!(actions, [Action::OpenInbox]);
+        assert_eq!(actions, [Action::ShowParty(false)]);
         private_input("close");
         wait_until(|| worker.finished());
         assert!(worker.stopping());
@@ -2819,7 +3302,7 @@ mod tests {
             ..Panel::default()
         };
         apply_panel(&view, &panel, None);
-        click(125., 117.);
+        click(125., 81.);
         for key in [
             slint::platform::Key::DownArrow,
             slint::platform::Key::Return,
@@ -2840,8 +3323,8 @@ mod tests {
             online: false,
         });
         apply_panel(&view, &panel, Some(&before));
-        click(70., 184.);
-        click(267., 117.);
+        click(70., 158.);
+        click(295., 81.);
         assert_eq!(
             *events.borrow(),
             [
@@ -2909,7 +3392,7 @@ mod tests {
             ..Panel::default()
         };
         apply_panel(&view, &panel, None);
-        click(270., 80.);
+        click(292., 80.);
         assert_eq!(*events.borrow(), [Action::NewChat]);
         panel.recipient.visit = 33;
         panel.recipient.people = vec![Person {
@@ -2947,7 +3430,7 @@ mod tests {
     }
 
     #[test]
-    fn native_overlay_inbox_uses_tabs_retry_and_only_enabled_threads() {
+    fn native_overlay_friends_inbox_uses_back_retry_and_only_enabled_threads() {
         let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
         slint::platform::set_platform(Box::new(SoftwarePlatform(window.clone()))).unwrap();
         let view = GuideView::new().unwrap();
@@ -2990,7 +3473,7 @@ mod tests {
             ..Panel::default()
         };
         apply_panel(&view, &panel, None);
-        click(view.get_messages_tab_center(), 24.);
+        click(160., 124.);
         panel.inbox.open = true;
         panel.inbox.status = "Could not load conversations".into();
         panel.inbox.retry = true;
@@ -3002,12 +3485,14 @@ mod tests {
             InboxRow {
                 token: 9,
                 name: "Inert peer".into(),
+                time: String::new(),
                 preview: "Hello".into(),
                 unread: true,
             },
             InboxRow {
                 token: 0,
                 name: "Inert group".into(),
+                time: String::new(),
                 preview: "Unavailable".into(),
                 unread: false,
             },
@@ -3015,7 +3500,7 @@ mod tests {
         apply_panel(&view, &panel, None);
         click(77., 174.);
         click(77., 125.);
-        click(view.get_friends_tab_center(), 24.);
+        click(23., 82.);
         assert_eq!(
             *events.borrow(),
             [
@@ -3178,7 +3663,7 @@ mod tests {
         let avatar_rgb = [247, 20, 129, 255];
         let snapshot_pixel = || {
             let snapshot = view.window().take_snapshot().unwrap();
-            let offset = ((131 * snapshot.width() + 32) * 4) as usize;
+            let offset = ((86 * snapshot.width() + 65) * 4) as usize;
             <[u8; 4]>::try_from(&snapshot.as_bytes()[offset..offset + 4]).unwrap()
         };
         assert!(!view.get_peer_picture_loaded());
@@ -3191,7 +3676,7 @@ mod tests {
         assert!(view.get_peer_picture_loaded());
         assert_eq!(snapshot_pixel(), avatar_rgb);
         assert_eq!(view.get_draft(), "keep my draft");
-        click(32., 131.);
+        click(65., 86.);
         assert_eq!(events.borrow().last(), Some(&Action::OpenProfile(1)));
         let old = model.clone();
         model.chat.as_mut().unwrap().avatar = None;
@@ -3275,7 +3760,7 @@ mod tests {
                 button: PointerEventButton::Left,
             });
         };
-        click(68., 355.);
+        click(162., 131.);
         assert_eq!(open.get(), 1);
         model.chat = Some(Chat {
             token: 1,
@@ -3304,7 +3789,7 @@ mod tests {
         let invites = Rc::new(Cell::new(0));
         let clicked_invite = invites.clone();
         view.on_invite(move |token| clicked_invite.set(token));
-        click(355., 129.);
+        click(395., 87.);
         assert_eq!(invites.get(), 0, "Unavailable must not dispatch");
         let previous = model.clone();
         model.invite_enabled = true;
@@ -3312,10 +3797,10 @@ mod tests {
         model.invite_reason = "Pozvánka vyžaduje online lobby s volným místem.".into();
         model.chat_invite_reason = model.invite_reason.clone();
         apply_panel(&view, &model, Some(&previous));
-        click(355., 129.);
+        click(395., 87.);
         assert_eq!(invites.get(), 1);
         invites.set(0);
-        click(658., 360.);
+        click(658., 131.);
         assert_eq!(invites.get(), 1);
         let compose = Rc::new(Cell::new(false));
         let clicked = compose.clone();
@@ -3346,7 +3831,7 @@ mod tests {
                 .dispatch_event(WindowEvent::KeyReleased { text: text.into() });
         }
         assert_eq!(view.get_draft(), "Ahojř");
-        click(359., 401.);
+        click(390., 401.);
         assert_eq!(out.borrow().as_ref(), Some(&(1, "Ahojř".into())));
         let old = model.clone();
         model.chat.as_mut().unwrap().status = "Delivery could not be confirmed".into();
@@ -3410,9 +3895,9 @@ mod tests {
                 .dispatch_event(WindowEvent::KeyReleased { text: key.into() });
         };
         apply_panel(&view, &panel, None);
-        click(100., 255.);
+        click(100., 236.);
         assert!(actions.borrow().is_empty());
-        click(130., 225.);
+        click(130., 198.);
         key(slint::platform::Key::DownArrow);
         key(slint::platform::Key::Return);
         assert_eq!(
@@ -3423,8 +3908,8 @@ mod tests {
         panel.outgoing[0].recipient = "Ada".into();
         panel.outgoing[0].can_send = true;
         apply_panel(&view, &panel, Some(&previous));
-        click(100., 255.);
-        click(270., 255.);
+        click(100., 236.);
+        click(270., 236.);
         assert_eq!(
             *actions.borrow(),
             vec![
@@ -3476,9 +3961,9 @@ mod tests {
             });
         };
         apply_panel(&view, &panel, None);
-        click(60., 177.);
+        click(60., 155.);
         assert_eq!(clicked.get(), 0);
-        click(265., 177.);
+        click(265., 155.);
         assert_eq!(clicked.get(), 14400);
         if let Some(path) = std::env::var_os("NEXUS_GUIDE_INCOMING_CAPTURE") {
             let buffer = view.window().take_snapshot().unwrap();
@@ -3491,7 +3976,7 @@ mod tests {
         panel.incoming[0].enabled = false;
         clicked.set(0);
         apply_panel(&view, &panel, Some(&before));
-        click(265., 177.);
+        click(265., 155.);
         assert_eq!(clicked.get(), 0);
         eprintln!(
             "[guide-incoming-scene] real-pointer=true exact-token=true disabled-no-callback=true"

@@ -460,6 +460,7 @@ impl Queue {
                 {
                     let mut row = shared.lock().unwrap();
                     row["status"] = "failed".into();
+                    super::record_failure(&mut row, &error);
                     row["error"] = error.to_string().into();
                     for key in ["canPause", "canCancel", "controlPending", "cancelling"] {
                         row[key] = false.into();

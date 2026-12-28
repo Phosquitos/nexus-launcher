@@ -26,7 +26,15 @@ pub(crate) enum Failure {
     PackageMetadata,
     Msixvc2Unsupported,
     DownloadInterrupted,
+    TransferRequest,
+    UnexpectedFullResponse,
+    TransferRange,
+    TransferEof,
     DownloadIo,
+    DownloadStorageFull,
+    DownloadQuota,
+    DownloadReadOnly,
+    DownloadDenied,
     CheckpointRecovery,
 }
 
@@ -46,8 +54,8 @@ impl fmt::Display for Failure {
             DownloadTimeout => "The download server timed out. Resume to try again.",
             PackageMetadata => "The package metadata could not be read. The update could not continue.",
             Msixvc2Unsupported => "This game uses the new MSIXVC2 package format. This version of Nexus cannot install or update it yet.",
-            DownloadInterrupted => "The download was interrupted or the server returned incomplete data. Resume to try again.",
-            DownloadIo => "The installer could not read or write download data. Check drive access and free space.",
+            DownloadInterrupted | TransferRequest | UnexpectedFullResponse | TransferRange | TransferEof => "The download was interrupted or the server returned incomplete data. Resume to try again.",
+            DownloadIo | DownloadStorageFull | DownloadQuota | DownloadReadOnly | DownloadDenied => "The installer could not read or write download data. Check drive access and free space.",
             CheckpointRecovery => "The installer could not recover this download's checkpoint. The downloaded files were kept.",
             Timeout => "Microsoft content licensing timed out. Check your connection and try again.",
             Request => "The Microsoft content-license request could not be completed. Check your connection and try again.",
@@ -64,6 +72,28 @@ impl fmt::Display for Failure {
 }
 impl std::error::Error for Failure {}
 impl Failure {
+    pub(crate) fn diagnostic(self) -> String {
+        use Failure::*;
+        match self {
+            TransferRequest => "stage=transfer-request".into(),
+            UnexpectedFullResponse => "stage=transfer-http http=200 expected=206".into(),
+            TransferRange => "stage=transfer-range".into(),
+            TransferEof => "stage=transfer-eof".into(),
+            DownloadHttp(code) => format!("stage=download-http http={code}"),
+            DownloadTimeout => "stage=download-timeout".into(),
+            DownloadInterrupted => "stage=download-interrupted".into(),
+            PackageMetadata => "stage=package-metadata".into(),
+            Msixvc2Unsupported => "stage=msixvc2-unsupported".into(),
+            DownloadIo => "stage=transfer-io".into(),
+            DownloadStorageFull => "stage=transfer-io code=storage-full".into(),
+            DownloadQuota => "stage=transfer-io code=quota".into(),
+            DownloadReadOnly => "stage=transfer-io code=read-only".into(),
+            DownloadDenied => "stage=transfer-io code=denied".into(),
+            CheckpointRecovery => "stage=checkpoint-recovery".into(),
+            Http(code) if code != 0 => format!("stage=license-http http={code}"),
+            _ => "stage=content-license".into(),
+        }
+    }
     pub(crate) fn from_io(error: &io::Error) -> Option<Self> {
         error.get_ref()?.downcast_ref::<Self>().copied()
     }
@@ -89,11 +119,19 @@ fn record(line: &[u8]) -> Option<Option<Failure>> {
     if transfer.is_some() {
         return Some(Some(match &raw[..split] {
             b"metadata-http" | b"transfer-http" if (400..=599).contains(&code) => DownloadHttp(code),
+            b"transfer-http" if code == 200 => UnexpectedFullResponse,
+            b"transfer-request" if code == 0 => TransferRequest,
+            b"transfer-range" => TransferRange,
+            b"transfer-eof" => TransferEof,
             b"metadata-headers-timeout" | b"transfer-headers-timeout" | b"transfer-idle-timeout" => DownloadTimeout,
             b"metadata-invalid" | b"metadata-encoding" => PackageMetadata,
             b"msixvc2-unsupported" if code == 0 => Msixvc2Unsupported,
-            b"metadata-request" | b"transfer-eof" | b"transfer-range" | b"transfer-encoding" | b"transfer-size" => DownloadInterrupted,
+            b"metadata-request" | b"transfer-encoding" | b"transfer-size" => DownloadInterrupted,
             b"transfer-io" => DownloadIo,
+            b"transfer-storage-full" if code == 0 => DownloadStorageFull,
+            b"transfer-quota" if code == 0 => DownloadQuota,
+            b"transfer-read-only" if code == 0 => DownloadReadOnly,
+            b"transfer-denied" if code == 0 => DownloadDenied,
             b"checkpoint-recovery" if code == 0 => CheckpointRecovery,
             _ => return None,
         }));

@@ -117,6 +117,7 @@ impl Guide {
         let old = std::mem::take(&mut self.inbox.recipients);
         let mut recipients = HashMap::new();
         let mut out = Vec::new();
+        let today = chrono::Local::now().date_naive();
         for row in rows.iter().take(40) {
             let Some(conversation) = conversation(row) else {
                 continue;
@@ -180,6 +181,7 @@ impl Guide {
             }
             out.push(InboxRow {
                 token,
+                time: lang.chat_timestamp(row["lastMessage"]["timestamp"].as_str().unwrap_or_default(), today),
                 name,
                 preview,
                 unread: row["unread"] == true,
@@ -187,6 +189,7 @@ impl Guide {
         }
         self.inbox.recipients = recipients;
         self.panel.inbox.rows = out;
+        self.panel.inbox.unread_label = lang.t("social.unread_1b9f38");
         self.panel.inbox.retry = false;
         self.panel.inbox.status = if self.panel.inbox.rows.is_empty() {
             lang.t("social.no_conversations_in_your_primary_inbox_7a7411")

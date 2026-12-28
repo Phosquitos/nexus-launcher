@@ -276,6 +276,7 @@ impl GameService {
             finished: None,
         };
         let deadline = Instant::now() + Duration::from_secs(90);
+        use crate::core_diagnostics::failure::Stage;
         loop {
             if cancel.load(Ordering::Acquire) {
                 return Err(io::Error::new(
@@ -283,23 +284,28 @@ impl GameService {
                     "Account service preparation cancelled",
                 ));
             }
-            if service.child.try_wait()?.is_some() {
-                return Err(invalid("The captured account service exited before it was ready. Existing credentials were not replaced."));
+            if let Some(exit) = service.child.try_wait()? {
+                let stage = Stage::ServiceExit(crate::core_signer::ExitOutcome::of(&exit));
+                return Err(stage.wrap(invalid("The captured account service exited before it was ready. Existing credentials were not replaced.")));
             }
-            if let Ok(info) = fs::symlink_metadata(&service.socket_path) {
-                if !info.file_type().is_socket() || info.uid() != owner || info.mode() & 0o077 != 0
-                {
-                    return Err(invalid("The account service endpoint is unsafe"));
-                }
-                if UnixStream::connect(&service.socket_path).is_ok() {
-                    if !check_only {
-                        service.bridge = Some(Bridge::start(service.socket_path.clone())?);
+            let (last, os) = match fs::symlink_metadata(&service.socket_path) {
+                Err(e) => (Stage::SocketMetadata, e.raw_os_error()),
+                Ok(info) => {
+                    if !info.file_type().is_socket() || info.uid() != owner || info.mode() & 0o077 != 0 {
+                        return Err(invalid("The account service endpoint is unsafe"));
                     }
-                    return Ok(service);
+                    match UnixStream::connect(&service.socket_path) {
+                        Err(e) => (Stage::SocketConnect, e.raw_os_error()),
+                        Ok(stream) => {
+                            drop(stream);
+                            if !check_only { service.bridge = Some(Bridge::start(service.socket_path.clone())?); }
+                            return Ok(service);
+                        }
+                    }
                 }
-            }
+            };
             if Instant::now() >= deadline {
-                return Err(invalid("The captured account service did not become ready"));
+                return Err(last.with_os(invalid("The captured account service did not become ready"), os));
             }
             thread::sleep(Duration::from_millis(50));
         }

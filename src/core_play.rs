@@ -608,7 +608,7 @@ impl Session {
                         && crate::core_game_diagnostic_history::keep(&lease, id, &bootstrap_path).is_err() {
                         eprintln!("[nexus] The Proton prefix diagnostic log could not be retained");
                     }
-                    return Err(error);
+                    return Err(crate::core_diagnostics::failure::Stage::Prefix.wrap(error));
                 }
             };
             check()?;
@@ -701,7 +701,7 @@ impl Session {
                 runner_dir.path(),
                 cancel,
                 &log,
-            )?)
+            ).map_err(|e|crate::core_diagnostics::failure::Stage::ServiceStart.wrap(e))?)
         } else {
             None
         };
@@ -817,7 +817,7 @@ impl Session {
             crate::core_install::PlayPaths::capture(transfer_paths).ok().map(|paths|(account.to_owned(),paths))
         });
         command.stderr(Stdio::from(log)).process_group(0);
-        let child = command.spawn()?;
+        let child = command.spawn().map_err(|e|crate::core_diagnostics::failure::Stage::RunnerSpawn.wrap(e))?;
         let guide_process = crate::guide_process::GuideProcess::capture(child.id());
         Ok(Self {
             id: id.into(),

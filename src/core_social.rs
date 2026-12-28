@@ -277,6 +277,7 @@ pub(crate) struct PartyInvite {
     pub(crate) selection:String,
     pub(crate) handle:crate::core_party_service::PartyId,
     pub(crate) expires:i64,
+    sender:String,
     gamertag:String,
     sent:Option<i64>,
 }
@@ -295,20 +296,44 @@ pub(crate) fn party_invites(raw:&Value, now:i64, expected_xuid:Option<&str>)->io
         let handle=(row["handleType"]=="mpsd").then(||PartyId::parse(&row["handle"])).flatten().ok_or_else(error)?;
         let sender=row["sender"].as_str().filter(|s|xuid(s)&&*s!=recipient).ok_or_else(error)?;
         if !seen.insert(id.clone()) {return Err(error());}
-        let gamertag=string(&row["gamertag"],256)?;
-        let sent=if row["timestamp"].is_null(){None}else{Some(invite_time(&row["timestamp"]).ok_or_else(error)?)};
-        let mut hash=Sha256::new();hash.update(b"nexus.party-invite.v1\0");
-        hash.update(json!([recipient,id,handle.as_str(),expires,sender]).to_string());
-        visible.push(PartyInvite{selection:format!("{:x}",hash.finalize()),handle,expires,gamertag,sent});
+        let gamertag=string(&row["gamertag"],256).unwrap_or_default();
+        let sent=invite_time(&row["timestamp"]);
+        // Expiration is independently validated on every read. A revised
+        // expiration must not change the identity of an existing offer.
+        let mut hash=Sha256::new();hash.update(b"nexus.party-invite.v2\0");
+        hash.update(json!([recipient,id,handle.as_str(),sender]).to_string());
+        visible.push(PartyInvite{selection:format!("{:x}",hash.finalize()),handle,expires,sender:sender.into(),gamertag,sent});
     }
     visible.sort_by_key(|row|std::cmp::Reverse(row.sent));
     Ok(visible)
 }
 
 fn project_party_invites(raw:&Value,now:i64)->io::Result<Value>{
-    // Handles, original identifiers and activation information stay outside the UI.
+    // Like game invites, pass the verified peer to the controller, never the
+    // invitation ID, recipient, handle or activation information.
     Ok(Value::Array(party_invites(raw,now,None)?.into_iter().map(|row|
-        json!({"gamertag":row.gamertag,"expiresAt":row.expires,"selection":row.selection})).collect()))
+        json!({"senderXuid":row.sender,"gamertag":row.gamertag,"expiresAt":row.expires,"sentAt":row.sent,"selection":row.selection})).collect()))
+}
+
+pub(crate) fn party_self_xuid(bytes: &[u8], owner: &str) -> io::Result<String> {
+    let op = operation(owner, "xbox-social-profile", &[json!("me")])?;
+    let raw = serde_json::from_slice(bytes).map_err(|_| invalid("Invalid Xbox player profile"))?;
+    let profile = project(raw, owner, &op)?;
+    string(&profile["xuid"], 20)
+}
+
+fn project_active(
+    raw: &Value,
+    owner: &str,
+    verify: impl FnOnce(Vec<crate::core_party_service::PartyId>) -> io::Result<Vec<crate::core_party_service::PartyId>>,
+) -> io::Result<Value> {
+    if raw["schema"] != 1 || raw["account"] != owner || raw["kind"] != "party" || raw["operation"] != "active" {
+        return Err(invalid("Invalid active Xbox Party response"));
+    }
+    let ids = crate::core_party_service::active_ids(&raw["result"])?;
+    let confirmed = if ids.is_empty() { ids } else { verify(ids)? };
+    let choices: Vec<_> = confirmed.iter().map(crate::core_party_service::PartyId::selection).collect();
+    Ok(json!({"count":choices.len(),"choices":choices}))
 }
 
 fn project(raw: Value, owner: &str, op: &Operation) -> io::Result<Value> {
@@ -327,13 +352,7 @@ fn project(raw: Value, owner: &str, op: &Operation) -> io::Result<Value> {
     if op.kind == "invites" {
         return project_party_invites(&raw, chrono::Utc::now().timestamp_millis());
     }
-    if op.kind == "party" {
-        let error = || invalid("Invalid active Xbox Party response");
-        if raw["operation"] != "active" { return Err(error()); }
-        let ids = crate::core_party_service::active_ids(&raw["result"])?;
-        let choices:Vec<_> = ids.iter().map(crate::core_party_service::PartyId::selection).collect();
-        return Ok(json!({"count":ids.len(),"choices":choices}));
-    }
+    if op.kind == "party" { return Err(invalid("Party membership was not verified")); }
     if op.kind == "people" {
         if raw["operation"].as_str() != op.people_operation.as_deref() {
             return Err(invalid("Xbox returned a different people operation"));
@@ -433,6 +452,7 @@ struct Job {
     owner: String,
     op: Operation,
 }
+use crate::core_diagnostics::failure::{Context as DiagnosticContext, Stage};
 pub(crate) struct Reply {
     pub id: String,
     pub game_operation: Option<String>,
@@ -464,15 +484,15 @@ fn line(stdout: &mut ChildStdout, stop: &AtomicBool, sent: bool) -> io::Result<V
             return Err(invalid("Xbox social request did not finish"));
         }
         match stdout.read(&mut buffer) {
-            Ok(0) => return Err(invalid("Xbox social helper disconnected")),
+            Ok(0) => return Err(Stage::SocialDisconnect.wrap(invalid("Xbox social helper disconnected"))),
             Ok(count) => {
                 raw.extend_from_slice(&buffer[..count]);
                 if raw.len() > 8_000_000 {
-                    return Err(invalid("Xbox social response is too large"));
+                    return Err(Stage::SocialFrame.wrap(invalid("Xbox social response is too large")));
                 }
                 if raw.contains(&b'\n') {
                     return serde_json::from_slice(&raw)
-                        .map_err(|_| invalid("Invalid Xbox social reply"));
+                        .map_err(|_| Stage::SocialFrame.wrap(invalid("Invalid Xbox social reply")));
                 }
             }
             Err(error)
@@ -487,33 +507,51 @@ fn line(stdout: &mut ChildStdout, stop: &AtomicBool, sent: bool) -> io::Result<V
         }
     }
 }
+// Only classify a stage on a correlated negative reply. Never retain the
+// helper's arbitrary stage text, even when it resembles a known prefix.
+fn check_reply(reply: &Value, sequence: u64, sent: bool, relationship: bool) -> io::Result<()> {
+    if reply["id"].as_u64() != Some(sequence) {
+        return Err(Stage::SocialSequence.wrap(invalid("Invalid Xbox social reply identity")));
+    }
+    if reply["ok"] == true { return Ok(()); }
+    let (stage, kind) = match (reply["ok"].as_bool(), reply["stage"].as_str()) {
+        (Some(false), Some("social-rate-limited" | "people-rate-limited")) => (Stage::SocialLimited, io::ErrorKind::WouldBlock),
+        (Some(false), Some("social-permission-denied" | "people-permission-denied")) => (Stage::SocialDenied, io::ErrorKind::PermissionDenied),
+        (Some(false), Some("timeout")) => (Stage::SocialTimeout, io::ErrorKind::TimedOut),
+        _ => (Stage::SocialRejected, io::ErrorKind::Other),
+    };
+    let message = if sent && relationship {
+        "Xbox did not confirm the player action. Refresh before trying again."
+    } else if sent {
+        "Message delivery could not be confirmed. Refresh before trying again."
+    } else if stage == Stage::SocialLimited {
+        "Microsoft is rate-limiting requests. Wait before trying again."
+    } else {
+        "Xbox social is unavailable. Check your connection and account privacy, then retry."
+    };
+    Err(stage.wrap(io::Error::new(kind, message)))
+}
+fn helper_failed(error: &io::Error) -> bool {
+    // A valid negative response is not a broken pipe. Keep the existing
+    // handling of local PermissionDenied errors independent of remote 429s.
+    error.kind() != io::ErrorKind::PermissionDenied && !matches!(
+        DiagnosticContext::from_error(error).map(|c| c.stage),
+        Some(Stage::SocialLimited | Stage::SocialTimeout | Stage::SocialRejected))
+}
 fn exchange(
     stdin: &mut ChildStdin,
     stdout: &mut ChildStdout,
     sequence: u64,
     job: &Job,
     stop: &AtomicBool,
+    profile: &Path,
 ) -> io::Result<Value> {
     let raw = json!({"id":sequence,"args":job.op.args,"input":job.op.input}).to_string();
     stdin.write_all(raw.as_bytes())?;
     stdin.write_all(b"\n")?;
     stdin.flush()?;
     let reply = line(stdout, stop, job.op.sent)?;
-    if reply["id"].as_u64() != Some(sequence) {
-        return Err(invalid("Invalid Xbox social reply identity"));
-    }
-    if reply["ok"] != true {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            if job.op.sent && job.op.relationship {
-                "Xbox did not confirm the player action. Refresh before trying again."
-            } else if job.op.sent {
-                "Message delivery could not be confirmed. Refresh before trying again."
-            } else {
-                "Xbox social is unavailable. Check your connection and account privacy, then retry."
-            },
-        ));
-    }
+    check_reply(&reply, sequence, job.op.sent, job.op.relationship)?;
     if job.game_operation.is_some() && job.id == GAME_INBOX {
         let result = &reply["result"];
         if job.op.kind != "invites" || result["schema"] != 1 || result["kind"] != "invites" || result["account"] != job.owner
@@ -524,9 +562,20 @@ fn exchange(
         // This reply stays private to Core, never serialized onto launcher IPC.
         return Ok(json!({"recipient":result["recipient"],"items":result["items"]}));
     }
+    if job.op.kind == "party" {
+        return project_active(&reply["result"], &job.owner, |ids| {
+            // A failed independent read does not corrupt the framed social
+            // connection. Report unavailability without dropping queued jobs.
+            crate::core_party_service::Service::new(profile, &job.owner)
+                .and_then(|service| service.memberships(ids, || stop.load(Ordering::Relaxed)))
+                .map_err(|_| io::Error::new(io::ErrorKind::PermissionDenied,
+                    "Could not check active Xbox parties."))
+        });
+    }
     project(reply["result"].clone(), &job.owner, &job.op)
 }
 fn serve(
+    profile: &Path,
     mut child: Child,
     mut stdin: ChildStdin,
     mut stdout: ChildStdout,
@@ -584,7 +633,7 @@ fn serve(
             Some(value) => Ok(value),
             None => {
                 sequence += 1;
-                exchange(&mut stdin, &mut stdout, sequence, &job, &stop)
+                exchange(&mut stdin, &mut stdout, sequence, &job, &stop, profile)
             }
         };
         if let Ok(value) = &result {
@@ -613,15 +662,15 @@ fn serve(
                 }
             }
         }
-        let failed = result
-            .as_ref()
-            .is_err_and(|error| error.kind() != io::ErrorKind::PermissionDenied);
+        let failed = result.as_ref().is_err_and(helper_failed);
         let result = if job.op.sent && result.is_err() {
-            Err(invalid(if job.op.relationship {
+            let stage = result.as_ref().err().and_then(DiagnosticContext::from_error).map(|c| c.stage);
+            let uncertain = invalid(if job.op.relationship {
                 "Xbox did not confirm the player action. Refresh before trying again."
             } else {
                 "Message delivery could not be confirmed. Refresh the conversation before trying again."
-            }))
+            });
+            Err(match stage { Some(s) => s.wrap(uncertain), None => uncertain })
         } else {
             result
         };
@@ -775,7 +824,8 @@ impl Social {
             let stop = Arc::new(AtomicBool::new(false));
             let captured = stop.clone();
             let replies = self.tx.clone();
-            let worker = thread::spawn(move || serve(child, stdin, stdout, rx, replies, captured));
+            let profile = profile.to_owned();
+            let worker = thread::spawn(move || serve(&profile, child, stdin, stdout, rx, replies, captured));
             *session = Some(Session {
                 owner: owner.to_owned(),
                 tx,
@@ -820,6 +870,32 @@ mod party_read_tests {
     use super::*;
 
     #[test]
+    fn diagnostics_social_limit_is_not_a_broken_helper_or_permission_failure() {
+        let check = |stage: &str, sent| check_reply(&json!({"id":9,"ok":false,"stage":stage}), 9, sent, false).unwrap_err();
+        for stage in ["social-rate-limited", "people-rate-limited"] {
+            let e = check(stage, false);
+            assert_eq!(e.kind(), io::ErrorKind::WouldBlock);
+            assert!(!helper_failed(&e));
+            assert!(e.to_string().contains("rate-limiting"));
+            let journal = crate::core_diagnostics::Journal::default();
+            journal.begin("CANARY", "xbox-social-inbox", &["xbox-social-inbox"]);
+            journal.note_error("CANARY", &e);
+            journal.observe(&json!({"id":"CANARY","kind":"response","ok":false}));
+            assert!(journal.read()["content"].as_str().unwrap().contains("stage=social.rate-limited http=429"));
+            assert!(check(stage, true).to_string().contains("could not be confirmed"));
+        }
+        assert!(check_reply(&json!({"id":10,"ok":true}), 10, false, false).is_ok());
+        let denied = check("social-permission-denied", false);
+        assert_eq!(denied.kind(), io::ErrorKind::PermissionDenied);
+        assert!(!helper_failed(&denied) && !helper_failed(&check("timeout", false)));
+        let foreign = check("social-rate-limited CANARY", false);
+        assert_eq!(DiagnosticContext::from_error(&foreign).unwrap().detail(), "stage=social.unavailable");
+        let mismatch = check_reply(&json!({"id":8,"ok":false,"stage":"social-rate-limited"}), 9, false, false).unwrap_err();
+        assert!(helper_failed(&mismatch));
+        assert!(helper_failed(&io::ErrorKind::WouldBlock.into()));
+    }
+
+    #[test]
     fn loading_speed_only_own_read_only_history_can_leave_the_social_lane() {
         let games=|peer|operation("fixture", "xbox-social-people", &[json!("games"),json!(peer)]).unwrap();
         assert!(games("me").own_history());
@@ -836,15 +912,48 @@ mod party_read_tests {
         assert_eq!(serde_json::from_str::<Value>(op.input.as_ref().unwrap()).unwrap(), json!({"account":"player","operation":"active"}));
         assert!(operation("player", PARTY_ACTIVE, &[json!("leave")]).is_err());
         let envelope = |owner, verb, ids| json!({"schema":1,"kind":"party","account":owner,"operation":verb,"result":{"ids":ids}});
-        let visible=project(envelope("player", "active", json!(["party-1"])), "player", &op).unwrap();
+        let active = envelope("player", "active", json!(["party-1"]));
+        assert!(project(active.clone(), "player", &op).is_err(), "A list alone proves no membership");
+        let visible=project_active(&active,"player",|ids| {
+            crate::core_party_service::confirmed_memberships(ids,"42",|_| Ok(json!({
+                "id":"party-1","members":[{"xuid":"42"}],"transportResponse":null
+            })))
+        }).unwrap();
         assert_eq!(visible["count"],1);
         assert_eq!(visible["choices"].as_array().unwrap().len(),1);
         assert!(visible["choices"][0].as_str().is_some_and(crate::core_party_service::valid_selection));
         assert!(!visible.to_string().contains("party-1"));
         for raw in [envelope("other", "active", json!([])), envelope("player", "leave", json!([])),
             envelope("player", "active", json!(["x", "x"])), envelope("player", "active", json!(["../x"]))] {
-            assert!(project(raw, "player", &op).is_err());
+            assert!(project_active(&raw,"player",|_|panic!("reject before probing")).is_err());
         }
+    }
+
+    #[test]
+    fn party_membership_binds_profile_and_rechecks_roster_even_when_ids_never_change() {
+        let profile = |owner: &str, id: &str| json!({"schema":1,"kind":"profile","account":owner,
+            "items":[{"xuid":id,"gamertag":"Fixture"}]}).to_string();
+        let own=party_self_xuid(profile("player","42").as_bytes(),"player").unwrap();
+        assert!(party_self_xuid(profile("other","42").as_bytes(),"player").is_err());
+        assert!(party_self_xuid(profile("player","0").as_bytes(),"player").is_err());
+        let active=|ids:Value|json!({"schema":1,"kind":"party","operation":"active","account":"player","result":{"ids":ids}});
+        let empty=json!({"count":0,"choices":[]});
+        assert_eq!(project_active(&active(json!([])),"player",|_|panic!("no extra read for zero")).unwrap(),empty);
+        let listed=active(json!(["ended","current"]));
+        let read=|members:Value|project_active(&listed,"player",|ids| {
+            crate::core_party_service::confirmed_memberships(ids,&own,|id| match id.as_str() {
+                "ended"=>Ok(json!({"id":"ended","members":[{"xuid":"43"}]})),
+                "current"=>Ok(json!({"id":"current","members":members})),
+                _=>unreachable!(),
+            })
+        });
+        assert_eq!(read(json!([])).unwrap(),empty);
+        let valid=read(json!([{"xuid":"42"}])).unwrap();
+        assert_eq!(valid["count"],1);
+        assert_eq!(valid["choices"][0],crate::core_party_service::active_ids(&listed["result"]).unwrap()[1].selection());
+        assert_eq!(read(json!([{"xuid":"43"}])).unwrap(),empty);
+        assert!(read(Value::Null).is_err());
+        assert!(project_active(&listed,"player",|_|Err(invalid("fixture read failed"))).is_err());
     }
 
     #[test]
@@ -867,6 +976,8 @@ mod party_read_tests {
         let visible=project_party_invites(&raw,now).unwrap();
         assert_eq!(visible.as_array().unwrap().len(),2);
         assert_eq!(visible[0]["gamertag"],"Second");assert_eq!(visible[1]["gamertag"],"First");
+        assert_eq!(visible[0]["senderXuid"],"123");
+        assert_eq!(visible[0].as_object().unwrap().len(),5);
         assert_eq!(visible[0]["expiresAt"],expires);assert_eq!(visible[1]["expiresAt"],expires);
         assert_ne!(visible[0]["selection"],visible[1]["selection"]);
         assert!(!visible.to_string().contains("private-handle")&&!visible.to_string().contains("private-activation"));

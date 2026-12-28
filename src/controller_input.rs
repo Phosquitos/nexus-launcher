@@ -136,7 +136,7 @@ impl Controller{
   // These independent drawers still need complete native focus identities.
   // Do not send a coordinate activation through an unowned foreground layer.
   if self.notifications_open{return "notifications".into();}
-  if self.social_open{return format!("social:{}:{}:{}:{}:{}",ui.get_social_tab(),ui.get_social_profile_target(),ui.get_social_in_detail(),ui.get_social_choosing_chat(),self.social.selected.as_deref().unwrap_or("")) + ":" + ui.get_people_list_key().as_str();}
+  if self.social_open{return format!("social:{}:{}:{}:{}:{}:{}",ui.get_social_tab(),ui.get_social_profile_target(),ui.get_social_in_detail(),ui.get_social_choosing_chat(),self.social.selected.as_deref().unwrap_or(""),self.party_start_picker_open()) + ":" + ui.get_people_list_key().as_str();}
   if ui.get_search_open(){return "search".into();}
   if ui.get_first_run(){return "wizard".into();}
     if self.detail.open && self.detail.kind=="catalog" {return format!("page:{}:catalog:{}",self.page,self.detail.product_id);}
@@ -257,13 +257,14 @@ impl Controller{
    else if let Some((id,_))=candidates.first(){self.focused=*id;}
  }
   fn input_candidates(&self)->Vec<(i32,crate::input::Rect)>{let mut items=self.registry.candidates(0,0).into_iter().filter(|(id,_)|self.input_allows(*id)).collect::<Vec<_>>();items.sort_by(|(ai,a),(bi,b)|a.top.total_cmp(&b.top).then(a.left.total_cmp(&b.left)).then(ai.cmp(bi)));items}
-  pub(super) fn return_to_chats_tab(&mut self,ui:&App,direction:crate::input::Direction)->bool {
+  pub(super) fn return_to_social_tab(&mut self,ui:&App,direction:crate::input::Direction)->bool {
     use crate::input::Direction::{Down,Up};
-    if !self.pad_mode || !self.focus_scope.starts_with("social:chats:") || ui.get_social_in_detail()
-        || !matches!((self.focused,direction),(9411,Up)|(9401,Down)) {return false;}
-    // Close and + share a right-aligned beam that misses the centered tab
-    // strip. Cross that gap explicitly, using only live tabs in this scope.
-    let Some(tab)=ui.get_social_tabs().iter().find(|tab|tab.key=="chats"
+    if !self.pad_mode || !self.focus_scope.starts_with("social:friends:") || ui.get_social_in_detail()
+        || !(matches!((self.focused,direction),(9401,Down))
+            || !ui.get_social_stream_visible() && matches!((self.focused,direction),(9411,Up))) {return false;}
+    // The top-row controls can miss the centered strip. New chat in the
+    // non-merged header instead navigates to its immediate spatial neighbor.
+    let Some(tab)=ui.get_social_tabs().iter().find(|tab|tab.key=="friends"
         && self.input_allows(tab.focus_id) && self.registry.rect(tab.focus_id).is_some()) else {return false;};
     self.focus_moved(ui,tab.focus_id);
     true
@@ -313,10 +314,12 @@ impl Controller{
    .or_else(||ui.get_recents().iter().find(|c|c.focus_id==self.focused).map(|c|c.id.to_string()));
   let Some(id)=card.filter(|id|snapshot::game(&self.snapshot,id).is_some())else{return;};let position=self.registry.rect(self.focused).map(|r|format!("{},{}",r.left,r.bottom)).unwrap_or_default();self.open_library_menu(ui,&id,&position);
  }
- pub(super) fn social_step_back(&mut self,ui:&App){
-   if self.social.relationship.cancel_confirmation(){self.paint(ui);return;}
+  pub(super) fn social_step_back(&mut self,ui:&App){
+    if self.party_start_picker_open(){self.close_party_start(ui);return;}
+    if self.social.relationship.cancel_confirmation(){self.paint(ui);return;}
+    if self.back_from_incoming_requests(){self.paint(ui);return;}
     if self.expanded_profile && self.social.tab=="profile" {self.expanded_profile=false;self.paint(ui);return;}
-  if self.social.choosing_chat{self.social.choosing_chat=false;self.social.tab="chats".into();}
+  if self.social.choosing_chat || self.social.tab=="chats"{self.social.choosing_chat=false;self.social.tab="friends".into();}
   if self.social.tab=="profile"&&!self.social.profile_target.is_empty()&&self.social.profile_target!="me"{self.social.tab="friends".into();self.social.profile_target="me".into();self.social.profile=None;}
   self.social.selected=None;self.social.conversation=None;self.paint(ui);
  }

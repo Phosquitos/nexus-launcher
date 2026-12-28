@@ -5,6 +5,7 @@ use std::fs::{self, DirBuilder, File};
 use std::io::{self, BufReader, Read};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -36,7 +37,22 @@ fn private_directory(mut current: File, owner: u32) -> io::Result<File> {
 pub enum Progress {
     Pending,
     Browser(Frame),
-    Exited { complete: bool },
+    Exited { complete: bool, outcome: ExitOutcome },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExitOutcome { Zero, NonZero, Signal, Unknown }
+
+impl ExitOutcome {
+    pub(crate) fn of(status: &std::process::ExitStatus) -> Self {
+        if let Some(code) = status.code() {
+            if code == 0 { Self::Zero } else { Self::NonZero }
+        } else if status.signal().is_some() {
+            Self::Signal
+        } else {
+            Self::Unknown
+        }
+    }
 }
 
 pub struct Signer {
@@ -375,7 +391,8 @@ impl Signer {
         if self.output.is_none() {
             if let Some(status) = self.child.try_wait()? {
                 self.input.take();
-                return Ok(Progress::Exited { complete: self.session.completed(status.success()) });
+                let complete = self.session.completed(status.success());
+                return Ok(Progress::Exited { complete, outcome: ExitOutcome::of(&status) });
             }
         }
         Ok(Progress::Pending)
@@ -396,6 +413,13 @@ impl Drop for Signer {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn signer_exit_outcome_is_a_fixed_typed_classification() {
+        assert_eq!(ExitOutcome::of(&std::process::ExitStatus::from_raw(0)), ExitOutcome::Zero);
+        assert_eq!(ExitOutcome::of(&std::process::ExitStatus::from_raw(1 << 8)), ExitOutcome::NonZero);
+        assert_eq!(ExitOutcome::of(&std::process::ExitStatus::from_raw(9)), ExitOutcome::Signal);
+    }
 
     #[test]
     fn player_signer_uses_explicit_role_and_never_creates_an_unsigned_profile() {
@@ -534,7 +558,7 @@ mod tests {
                 Progress::Pending => std::thread::sleep(Duration::from_millis(5)),
                 Progress::Browser(Frame::Ready) if !ready => ready = true,
                 Progress::Browser(Frame::Open { .. }) if ready && !opened => { opened = true; signer.cancel().unwrap(); }
-                Progress::Exited { complete: false } if opened => break,
+                Progress::Exited { complete: false, .. } if opened => break,
                 _ => panic!("Unexpected sign-in phase"),
             }
         }
@@ -585,7 +609,7 @@ mod tests {
         loop {
             assert!(Instant::now() < deadline);
             match signer.poll().unwrap() {
-                Progress::Exited { complete: false } => break,
+                Progress::Exited { complete: false, .. } => break,
                 Progress::Pending => std::thread::sleep(Duration::from_millis(5)),
                 _ => panic!("Cancelled signer was not reported correctly"),
             }
@@ -615,7 +639,7 @@ mod tests {
                         opened = true;
                         signer.cancel()?;
                     }
-                    Progress::Exited { complete: false } if opened => {
+                    Progress::Exited { complete: false, .. } if opened => {
                         if signer.child.try_wait()?.and_then(|status| status.code()) != Some(1) {
                             return Err(invalid("Native cancellation did not exit with its expected status"));
                         }

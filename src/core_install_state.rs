@@ -22,7 +22,7 @@ const RECORD_LIMIT: u64 = 16384;
 const NAMED_BASE_SCHEMA: u64 = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum FinalizationFailure { Backend, Folder, GameFiles, AddonFiles, CheckpointJournal, Receipt }
+pub(crate) enum FinalizationFailure { Backend, Folder, GameFiles, AddonFiles, AddonStage, AddonConfig, CheckpointJournal, Receipt }
 
 impl std::fmt::Display for FinalizationFailure {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -30,7 +30,7 @@ impl std::fmt::Display for FinalizationFailure {
             Self::Backend => "Nexus Backend stopped during finalization before confirming the transfer. The launcher did not mark it installed.",
             Self::Folder => "The installation folder could not be verified at completion. Check that the selected library is still mounted and accessible.",
             Self::GameFiles => "The download finished, but the installed game's package or executable did not pass verification.",
-            Self::AddonFiles => "The add-on downloaded, but its package files or link to the base game did not pass verification.",
+            Self::AddonFiles | Self::AddonStage | Self::AddonConfig => "The add-on downloaded, but its package files or link to the base game did not pass verification.",
             Self::CheckpointJournal => "The game's install checkpoint could not be verified. The downloaded files were kept.",
             Self::Receipt => "The package was verified, but the launcher could not save the installation record.",
         })
@@ -39,12 +39,23 @@ impl std::fmt::Display for FinalizationFailure {
 impl std::error::Error for FinalizationFailure {}
 
 impl FinalizationFailure {
+    pub(crate) fn tag(self) -> &'static str {
+        match self {
+            Self::Backend => "transfer.finalize", Self::Folder => "install.folder",
+            Self::GameFiles => "install.verify-files", Self::AddonFiles => "dlc.verify",
+            Self::AddonStage => "dlc.verify-staged", Self::AddonConfig => "dlc.materialize-config",
+            Self::CheckpointJournal => "install.checkpoint", Self::Receipt => "install.receipt-write",
+        }
+    }
     pub(crate) fn error(self) -> io::Error { io::Error::new(io::ErrorKind::InvalidData, self) }
-    fn classify(self, error: io::Error) -> io::Error {
+    pub(crate) fn classify(self, error: io::Error) -> io::Error {
         // Keep actionable OS errors, but never expose paths or arbitrary text
         // from the backend, package or filesystem in the diagnostic report.
-        if matches!(error.raw_os_error(), Some(nix::libc::ENOSPC | nix::libc::EDQUOT | nix::libc::EROFS | nix::libc::EACCES | nix::libc::EPERM))
-            || error.get_ref().is_some_and(|inner| inner.is::<Self>()) { error } else { self.error() }
+        use crate::core_diagnostics::failure::{Context, Stage};
+        if error.get_ref().is_some_and(|inner| inner.is::<Self>() || inner.is::<Context>()) { return error; }
+        if matches!(error.raw_os_error(), Some(nix::libc::ENOSPC | nix::libc::EDQUOT | nix::libc::EROFS | nix::libc::EACCES | nix::libc::EPERM)) {
+            Stage::Finalize(self).wrap(error)
+        } else { self.error() }
     }
 }
 
@@ -601,8 +612,10 @@ fn verify_content(profile:&File,owner:u32,stage:&File,row:&Value,finishing:bool)
         // As with imported DLC, some package layouts keep the only game
         // configuration under SRC. Verify all identities and payload first,
         // then give the runtime the same XML at the completed package root.
-        crate::core_content_files::verify_staged(&parent_dir,stage,owner,base_id,addon_id,family)?;
-        crate::core_content_files::materialize_configuration(stage,owner)?;
+        crate::core_content_files::verify_staged(&parent_dir,stage,owner,base_id,addon_id,family)
+            .map_err(|e|FinalizationFailure::AddonStage.classify(e))?;
+        crate::core_content_files::materialize_configuration(stage,owner)
+            .map_err(|e|FinalizationFailure::AddonConfig.classify(e))?;
     }
     crate::core_content_files::verify(&parent_dir,stage,owner,base_id,addon_id,family)
 }

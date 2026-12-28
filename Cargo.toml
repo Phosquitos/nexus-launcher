@@ -108,6 +108,7 @@ httparse = "1.10"
 x11rb = { version = "=0.13.2", default-features = false, features = ["xtest"] }
 
 [build-dependencies]
+sha2 = "=0.10.9"
 serde_json = { version = "=1.0.154", default-features = false, features = ["std"] }
 slint-build = "=1.18.1"
 

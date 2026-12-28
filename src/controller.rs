@@ -9,6 +9,8 @@
 #[path="controller_game_invites.rs"]mod game_invite_controller;
 #[path="controller_invite_picker.rs"]mod runtime_invite_controller;
 #[path="controller_party_invitation.rs"]mod party_invitation_controller;
+#[path="controller_party_start.rs"]mod party_start_controller;
+#[path="controller_party_notices.rs"]mod party_notice_controller;
 // UI controller and presenter: one Rust state object owns the typed view
 // models, the semantic-intent mapping to preload method names/args, and the
 // focus/layer model. Pages never call the wire directly.
@@ -305,6 +307,8 @@ pub struct Controller {
     pub(crate) global_suggest_after:Option<std::time::Instant>,
     global_suggest_request:Option<(String,String)>,
     pub social_open: bool,
+    social_open_seen: bool,
+    party_foreground_seen: bool,
     pub(crate) expanded_profile: bool,
     pop_chats: chat_window_controller::Windows,
     guide: Option<overlay_controller::Guide>,
@@ -312,6 +316,7 @@ pub struct Controller {
     pub(crate) guide_shortcut: crate::platform::guide_shortcut::Shortcut,
     pub(crate) guide_display: crate::native_overlay::DisplayProbe,
     game_notices: overlay_controller::GameNotices,
+    party_notices: party_notice_controller::PartyNotices,
     achievement_notices: overlay_controller::AchievementNotices,
     pub notifications_open: bool,
     pub notifications:crate::notifications::State,
@@ -400,6 +405,9 @@ pub struct Controller {
     pub(crate) party_reads: PartyReads,
     superseded_party_commands: std::collections::HashSet<String>,
     party_recipients: party_invitation_controller::Recipients,
+    party_start: party_start_controller::PartyStart,
+    initial_mic: Option<party_start_controller::InitialMic>,
+    party_inputs: party_start_controller::PartyInputs,
     game_invites: game_invite_controller::IncomingInvites,
     chat_invite_mailbox: game_invite_controller::ChatMailbox,
     runtime_invites: runtime_invite_controller::RuntimeInvitePicker,
@@ -723,11 +731,28 @@ pub(crate) struct PartyReads {
     pub(crate) invites: Option<Json>,
     pub(crate) failed: [bool; 2],
     requests: [Option<String>; 2],
-    next: Option<std::time::Instant>,
+    invites_panel_loading: bool,
+    refresh_after_inbox: bool,
+    pub(crate) next: Option<std::time::Instant>,
+    revalidate: [bool; 2],
+    owner: Option<String>,
+    invite_deadline: Option<i64>,
 }
 
 impl PartyReads {
-    pub(crate) fn loading(&self) -> bool { self.requests.iter().any(Option::is_some) }
+    pub(crate) fn current_active(&self) -> Option<u64> {
+        (!self.failed[0] && !self.active_loading()).then_some(self.active).flatten()
+    }
+    pub(crate) fn loading(&self) -> bool { self.active_loading() || self.invites_panel_loading }
+    pub(crate) fn active_loading(&self) -> bool { self.requests[0].is_some() }
+    pub(crate) fn inbox_loading(&self) -> bool { self.requests[1].is_some() }
+}
+
+fn party_invites_deadline(rows: &Json, now: i64) -> Option<i64> {
+    rows.items("")
+        .iter()
+        .filter_map(|row| row.number("expiresAt").filter(|end| *end > now as f64).map(|end| end as i64))
+        .min()
 }
 
 impl SocialState {
@@ -881,6 +906,8 @@ impl Controller {
             search_open: false,
             global_suggestions:None,global_suggest_after:None,global_suggest_request:None,
             social_open: false,
+            social_open_seen: false,
+            party_foreground_seen: false,
             expanded_profile: false,
             pop_chats: Default::default(),
             guide: None,
@@ -888,6 +915,7 @@ impl Controller {
             guide_shortcut: Default::default(),
             guide_display: Default::default(),
             game_notices: Default::default(),
+            party_notices: Default::default(),
             achievement_notices: Default::default(),
             notifications_open: false,
             notifications:Default::default(),
@@ -973,6 +1001,9 @@ impl Controller {
             party_reads: PartyReads::default(),
             superseded_party_commands: Default::default(),
             party_recipients: Default::default(),
+            initial_mic: None,
+            party_inputs: Default::default(),
+            party_start: Default::default(),
             game_invites: Default::default(),
             chat_invite_mailbox: Default::default(),
             runtime_invites: Default::default(),
@@ -1062,6 +1093,8 @@ impl Controller {
                 self.toast(ui,"error",&self.lang.t("native.install_preview_failed"));
             }
             self.party_reads = PartyReads::default();
+            self.party_notices.sync(None);
+            self.reset_party_start();
             self.startup_account_until = None;
             ui.set_booting(matches!(state, crate::domain::connection::Connection::Connecting) && !self.has_snapshot);
             if let Some(dialog) = self.dialog.as_mut().filter(|d| d.kind == "import-path" && d.busy) {
@@ -1128,6 +1161,8 @@ impl Controller {
         self.game_invites=Default::default();
         self.runtime_invites=Default::default();
         self.party_reads = PartyReads::default();
+        self.reset_party_start();
+        self.party_notices.sync(None);
         if self.picker.as_ref().is_some_and(|p|p.kind.starts_with(runtime_invite_controller::PICKER_PREFIX)){self.picker=None;}
         self.companion_note = if success {
             "The private companion exited.".to_string()
@@ -1148,6 +1183,8 @@ impl Controller {
         self.game_invites=Default::default();
         self.runtime_invites=Default::default();
         self.party_reads = PartyReads::default();
+        self.reset_party_start();
+        self.party_notices.sync(None);
         if self.picker.as_ref().is_some_and(|p|p.kind.starts_with(runtime_invite_controller::PICKER_PREFIX)){self.picker=None;}
         if !problem.is_empty() {
             self.companion_note = format!("Companion channel fault: {problem}");
@@ -1921,6 +1958,7 @@ impl Controller {
     pub fn response(&mut self, ui: &App, wire: &Wire, id: &str, ok: bool, result: &Value, error: Option<&Value>) {
         let method = self.pending.remove(id).unwrap_or_default();
         let label = self.pending_labels.remove(id).unwrap_or_default();
+        if label == "superseded-social-read" { return; }
         // Search and browse replies have a single owner, for both success and
         // failure. A superseded page may not clear the new owner's spinner.
         let owner = match (method.as_str(), label.as_str()) {
@@ -1944,6 +1982,7 @@ impl Controller {
         }
         if matches!(label.as_str(), chat_window_controller::READ | chat_window_controller::SEND) { self.pop_chat_reply(ui, wire, &label, id, ok, result); return; }
         if label == people_controller::LABEL { self.people_list_reply(ui, id, ok, result); return; }
+        if label == people_controller::REQUEST_DECISION_LABEL { self.incoming_decision_reply(ui,wire,id,ok,result); return; }
         if label == "runtime-invite-accept" { self.incoming_invite_reply(ui, id, ok, result); return; }
         if label == party_invitation_controller::REPLY {self.party_recipients_reply(ui,id,ok,result);return;}
         if label == runtime_invite_controller::LABEL {self.runtime_picker_reply(ui,id,ok,result);return;}
@@ -2977,6 +3016,8 @@ impl Controller {
         if crate::core_party::METHODS.contains(&method.as_str()) {
             let superseded = self.superseded_party_commands.remove(id);
             self.party_recipient_action_reply(id,ok&&!superseded);
+            self.initial_mic_reply(id,ok&&!superseded);
+            self.party_start_reply(id, ok, superseded);
             if label==overlay_controller::PARTY_REPLY {self.guide_party_reply(id,ok||superseded);}
             if !ok && !superseded && self.social_open && (self.social.tab=="party" || method==crate::core_party::INVITE) {
                 let message=error.and_then(|e|e["message"].as_str()).unwrap_or("Xbox Party request unavailable.");
@@ -2986,7 +3027,7 @@ impl Controller {
             return;
         }
         if let Some(index) = [crate::core_social::PARTY_ACTIVE, crate::core_social::PARTY_INVITES].iter().position(|m| *m == method) {
-            self.receive_party_read(ui, id, index, ok, result);
+            self.receive_party_read(ui, wire, id, index, ok, result);
             return;
         }
         if method=="xbox-social-conversation"&&!self.social.conversation_request.as_ref().is_some_and(|(request,peer)|request==id&&self.social.selected.as_deref()==Some(peer.as_str())){return;}
@@ -3361,9 +3402,20 @@ impl Controller {
         }
         let history_owner_changed = Self::home_history_owner(&self.snapshot) != Self::home_history_owner(&next);
         if history_owner_changed {
+            // The merged panel's list replies carry no account ID. Retire only
+            // its reads, leaving notification, overlay and recipient requests
+            // to their own handlers. A new owner need not wait for old replies.
+            for (id, label) in &mut self.pending_labels {
+                if matches!(label.as_str(), "social-friends" | "social-inbox") {
+                    self.pending.remove(id);
+                    *label = "superseded-social-read".into();
+                    self.social.loading = false;
+                }
+            }
             self.social.friends=None;
             self.social.inbox=None;
             self.party_reads = PartyReads::default();
+            self.reset_party_start();
             if self.social.tab == "profile" {
                 let peer=self.social.profile_target.clone();
                 self.social.select_profile(&peer);
@@ -3373,13 +3425,18 @@ impl Controller {
             self.home_history_next = None;
             self.recent_art.clear();
         }
-        let previous_party=self.snapshot.child("partyVoice").and_then(|v|v.text("phase"));
-        let next_party=next.child("partyVoice").and_then(|v|v.text("phase"));
-        if matches!(previous_party,Some("connecting"|"connected"|"leaving"))&&matches!(next_party,Some("idle"|"error")) {
-            self.party_reads.active=None;
-            self.party_reads.existing.clear();
-            self.party_reads.requests[0]=None;
-            self.party_reads.next=None;
+        let previous_party=self.snapshot.child("partyVoice").and_then(|v|v.text("phase")).map(str::to_owned);
+        let next_party=next.child("partyVoice").and_then(|v|v.text("phase")).map(str::to_owned);
+        let local_party_phase=|phase:Option<&str>|matches!(phase,Some("connecting"|"connected"|"leaving"));
+        // A fast failure can skip the connecting snapshot entirely. Never
+        // reconcile a new attempt with membership read before that attempt.
+        let uncertain_create = |state: &Json| state.child("partyVoice")
+            .filter(|v| v.text("error")==Some(crate::core_party_session::CREATE_UNKNOWN))
+            .and_then(|v| v.text("session")).map(str::to_owned);
+        let new_uncertain = uncertain_create(&next);
+        if (previous_party!=next_party&&(local_party_phase(previous_party.as_deref())||local_party_phase(next_party.as_deref())))
+            || (new_uncertain.is_some() && new_uncertain!=uncertain_create(&self.snapshot)) {
+            self.invalidate_party_reads();
         }
         let old_voice=self.snapshot.child("partyVoice");
         let new_voice=next.child("partyVoice");
@@ -3388,6 +3445,7 @@ impl Controller {
             self.menu=None;
         }
         let party_invite_outcome=if same_party && Self::home_history_owner(&self.snapshot)==Self::home_history_owner(&next)
+            && !self.party_start_batch_active()
             && old_voice.is_some_and(|v|v.bool_or("invitePending",false)) {new_voice.and_then(|v|v.flag("inviteResult"))} else {None};
         self.game_invites.sync(&next);
         let backend_activated=self.snapshot.text("backendBootstrap")!=Some("ready") && next.text("backendBootstrap")==Some("ready");
@@ -3398,6 +3456,11 @@ impl Controller {
         if self.dialog.as_ref().is_some_and(|d|!d.busy&&d.kind=="cloud-compare-info")
             && (cloud_scope_changed||previous_cloud!=next_cloud) {self.dialog=None;}
         self.snapshot = next;
+        self.sync_party_notice_scope();
+        if let Some(key) = self.party_voice().and_then(|v| v.text("retiredOffer"))
+            .filter(|key| crate::core_party_service::valid_selection(key)).map(str::to_owned) {
+            self.dismiss_offer(&key);
+        }
         self.invalidate_prepared_download_delete();
         self.sync_chat_invite_mailbox();
         self.apply_language();
@@ -3409,7 +3472,7 @@ impl Controller {
             self.restore_warm_home();
         }
         if let Some(confirmed)=party_invite_outcome {
-            let message=if confirmed{self.lang.t("native.party_invitation_sent_5fe3a73c84")}
+            let message=if confirmed{self.lang.t("native.xbox_accepted_the_invite_delivery_is_not_c_dd8ccf270d")}
                 else{self.lang.t("native.xbox_did_not_confirm_sending_the_party_inv_7c4b9a64f8")};
             self.toast(ui,if confirmed{"success"}else{"error"},&message);
         }
@@ -4187,17 +4250,15 @@ impl Controller {
             "social-new-chat"=>{self.social.choosing_chat=true;self.social.search.clear();self.social.people=None;self.social.people_request=None;self.social.search_after=None;self.social.tab="friends".into();self.social.selected=None;self.social.conversation=None;self.social.problem=None;self.paint(ui);self.social_refresh(ui,wire);}
             "social-tab" => {
                 if target == "party" && (!ready || !self.social_open || !self.party_reads_available()) { return; }
-                self.social.choosing_chat=false;
-                self.social.tab = target.to_string();
-                if target=="profile" { self.social.select_profile("me"); }
-                self.social.selected = None;
-                self.social.conversation = None;
-                self.social.problem = None;
-                self.paint(ui);
-                self.social_refresh(ui, wire);
+                self.switch_social_tab(ui, wire, target);
             }
             "social-refresh" => self.social_refresh(ui, wire),
-            "party-refresh" if ready => { self.refresh_party_reads(ui, wire); self.request_party_recipients(ui,wire,true); }
+            "party-refresh" if ready => {
+                if self.social_open && self.social.tab=="party" && self.party_reads.inbox_loading() && !self.party_reads.invites_panel_loading {
+                    self.party_reads.refresh_after_inbox = true;
+                }
+                self.refresh_party_reads(ui, wire); self.request_party_recipients(ui,wire,true);
+            }
             "party-recipient-select" if ready && !self.pad_mode => self.choose_party_recipient(ui,target),
             "party-recipient-picker" if ready => self.open_party_recipient_picker(ui),
             "party-recipient-send" if ready => self.send_party_recipient(ui,wire,target,value),
@@ -4212,6 +4273,13 @@ impl Controller {
                 }
             }
             "party-action" if ready => self.party_action(ui,wire,target,value),
+            "party-start-open" if ready => self.open_party_start(ui,wire),
+            "party-start-close" => self.close_party_start(ui),
+            "party-start-toggle" if ready => self.toggle_party_start_recipient(ui,target),
+            "party-start-query" => self.party_start_query(ui,&value),
+            "party-start-skip" if ready => self.skip_party_start(ui,wire),
+            "party-start-invite" if ready => self.invite_party_start(ui,wire),
+            "party-strip-action" if ready => self.party_strip_action(ui,wire,target,value),
             "social-runtime-invite-accept" if ready => self.accept_incoming_invite(ui, wire, target, value),
             "social-runtime-chat-invite-accept" if ready => self.accept_chat_invite(ui, wire, target, value),
             "runtime-recipient-open" if ready => self.open_runtime_recipients(ui,target),
@@ -4230,18 +4298,16 @@ impl Controller {
             "social-people-picker" if ready && self.pad_mode => self.open_people_picker(ui),
             "social-people-select" if ready && !self.pad_mode => self.select_people_label(ui,wire,value),
             "social-people-retry" if ready => self.retry_people_list(ui, wire),
-            "social-person"|"social-open-chat"=>{
-                let peer=if crate::core_social::xuid(target){Some(target.to_owned())}else{
-                    self.social.inbox.as_ref().and_then(|rows|rows.items("").iter().find(|row|row.text("id")==Some(target)&&row.text("type")==Some("OneToOne")&&row.items("participants").len()==1)).and_then(|row|row.items("participants").first()?.as_str()).map(str::to_owned)
-                };
-                if let Some(peer)=peer{
-                    if self.relationship_blocks_message(&peer) { return; }
-                    self.social.choosing_chat=false;
-                    if self.social.selected.as_deref()!=Some(peer.as_str()){self.social.draft.clear();}
-                    self.social.selected=Some(peer.clone());self.social.conversation=None;self.social.profile=None;self.social.chat_problem=None;self.social.tab="chats".into();
-                    if ready{self.social_load_conversation(ui,wire,&peer);self.social_load_profile(ui,wire,&peer);}self.paint(ui);
-                }
+            "social-friend-requests" if ready && self.social_open && self.social.tab == "friends"
+                && !self.social.choosing_chat && self.dialog.is_none() && self.picker.is_none() => {
+                use people_controller::List;
+                let list = if self.social.lists.list == List::Incoming { List::Friends } else { List::Incoming };
+                self.pick_people_list(ui, wire, list.key());
             }
+            "social-request-decide" if ready => self.start_incoming_decision(ui,wire,target,value),
+            "social-request-refresh" if ready => self.refresh_incoming_requests(ui,wire),
+            "social-person"|"social-open-chat" if crate::core_social::xuid(target) => self.open_social_chat(ui, wire, target, ready),
+            "social-open-inbox" if self.visible_inbox_peer(ui, target, value) => self.open_social_chat(ui, wire, value, ready),
             "social-pop-chat" if ready => self.open_pop_chat(ui, wire, target),
             "social-open-full-profile" if ready && self.social_open && !self.expanded_profile && self.social.tab=="profile" && self.social.profile_target==target && self.can_open_full_profile(target) => {
                 self.expanded_profile=true;
@@ -4266,6 +4332,13 @@ impl Controller {
             }
             "social-search-submit"=>self.social_search(ui,wire),
             "social-person-actions" if ready => self.open_social_person_menu(ui,wire,target),
+            "social-row-prepare-party" if ready && self.dialog.is_none() && self.picker.is_none() && self.menu.is_none()
+                && !self.notifications_open && crate::app::notification_window_state(ui).0
+                && ui.get_social_stream_visible() && self.social_menu_owner().is_some()
+                && self.social_row_target(ui,target).is_some() && self.can_prepare_friend_party_invite(target) => {
+                self.intent(ui,wire,_profile,connection,"social-tab","party","");
+                self.suggest_party_recipient(ui,wire,target);
+            }
             "social-person-menu" if ready && self.social_open && crate::core_social::xuid(target) => {
                 self.social.select_profile(target);
                 self.social_load_profile(ui,wire,target);self.ensure_relationship(ui, wire);self.paint(ui);
@@ -6557,8 +6630,26 @@ impl Controller {
         self.pending.values().any(|method| method == crate::core_party::LEAVE)
     }
 
+    pub(crate) fn party_invite_pending(&self) -> bool {
+        self.pending.values().any(|method| method == crate::core_party::INVITE)
+            || self.party_voice().is_some_and(|v| v.bool_or("invitePending", false))
+    }
+
+    // Connecting to review a proposed recipient authorizes neither capture nor an invitation.
+    fn connect_for_review(&mut self, ui: &App, wire: &Wire, method: &str, args: Vec<Value>, label: &str) -> Result<String, String> {
+        debug_assert!(matches!(method, crate::core_party::START | crate::core_party::CONNECT));
+        let id = self.send(ui, wire, method, args, label)?;
+        self.initial_mic = None;
+        Ok(id)
+    }
+
     fn send_party_action(&mut self,ui:&App,wire:&Wire,method:&str,args:Vec<Value>,label:&str)->Result<String,String> {
+        use crate::core_party::{START, CONNECT, ACCEPT, MIC, LEAVE};
+        let intent = matches!(method, START | CONNECT | ACCEPT).then(|| self.initial_mic_intent(&args)).flatten();
         let id=self.send(ui,wire,method,args,label)?;
+        if matches!(method, START | CONNECT | ACCEPT | MIC | LEAVE | crate::core_party::LEAVE_EXISTING) {
+            self.initial_mic = intent.map(|mut i| { i.request = Some(id.clone()); i });
+        }
         if method==crate::core_party::LEAVE {
             // Only a successfully queued Leave replaces earlier control feedback.
             self.superseded_party_commands.extend(self.pending.iter().filter(|(key, op)| *key!=&id && crate::core_party::METHODS.contains(&op.as_str())).map(|(key,_)|key.clone()));
@@ -6568,8 +6659,65 @@ impl Controller {
 
     fn party_action(&mut self,ui:&App,wire:&Wire,key:&str,session:&str) {
         use slint::{ComponentHandle,Model};
-        if !self.social_open || self.social.tab!="party" || !ui.window().is_visible()
+        if !self.social_open || self.social.tab != "party" || !ui.window().is_visible()
+            || self.dialog.is_some() || self.picker.is_some() || self.menu.is_some() || self.notifications_open
             || !ui.get_social_party_actions().iter().any(|row|row.key==key&&row.enabled) {return;}
+        if key == "party-settings" {
+            self.open_party_inputs(ui, session);
+            return;
+        }
+        if let Some(selection) = key.strip_prefix("dismiss-invite:") {
+            if self.party_voice().and_then(|v| v.text("session")) == Some(session) {
+                self.dismiss_offer(selection);
+                self.paint(ui);
+            }
+            return;
+        }
+        let review = key.strip_prefix("review:");
+        if review.is_some() && !self.party_recipient_waits_for_connection() { return; }
+        if key == "start" {
+            self.open_party_start(ui, wire);
+            return;
+        }
+        let Some((method,args))=self.party_action_args(review.unwrap_or(key),session) else {return;};
+        let result = if review.is_some() {
+            self.connect_for_review(ui,wire,method,args,method)
+        } else { self.send_party_action(ui,wire,method,args,method) };
+        match result {
+            Ok(request)=>self.party_recipient_action(method,request),
+            Err(error)=>self.toast(ui,"error",&self.lang.text(&error)),
+        }
+        self.paint(ui);
+    }
+
+    fn switch_social_tab(&mut self, ui: &App, wire: &Wire, target: &str) {
+        if target == "party" && self.social.tab != "party" && self.party_reads.inbox_loading() {
+            self.party_reads.refresh_after_inbox = true;
+        }
+        self.social.choosing_chat = false;
+        self.social.tab = target.to_string();
+        if target == "profile" { self.social.select_profile("me"); }
+        self.social.selected = None;
+        self.social.conversation = None;
+        self.social.problem = None;
+        self.paint(ui);
+        self.social_refresh(ui, wire);
+    }
+
+    fn party_strip_action(&mut self,ui:&App,wire:&Wire,key:&str,session:&str) {
+        use slint::{ComponentHandle,Model};
+        if !self.social_open || self.social.tab != "friends" || !ui.window().is_visible()
+            || self.dialog.is_some() || self.picker.is_some() || self.menu.is_some() || self.notifications_open
+            || self.party_start_picker_open()
+            || !ui.get_social_party_strip_actions().iter().any(|row|row.key==key&&row.enabled) {return;}
+        if key == "start" {
+            self.open_party_start(ui, wire);
+            return;
+        }
+        if key == "open-party" {
+            self.switch_social_tab(ui, wire, "party");
+            return;
+        }
         let Some((method,args))=self.party_action_args(key,session) else {return;};
         match self.send_party_action(ui,wire,method,args,method) {
             Ok(request)=>self.party_recipient_action(method,request),
@@ -6579,24 +6727,28 @@ impl Controller {
     }
 
     fn party_action_args(&self,key:&str,session:&str)->Option<(&'static str,Vec<Value>)> {
-        use crate::core_party::{START,LEAVE,MIC,MUTE,CONNECT,LEAVE_EXISTING,ACCEPT};
-        if if key=="leave" {self.party_leave_pending()} else {self.party_command_pending()} {return None;}
+        use crate::core_party::{START,LEAVE,MIC,AUDIO,MUTE,CONNECT,LEAVE_EXISTING,ACCEPT};
+        if if matches!(key,"leave"|"leave-current") {self.party_leave_pending()} else {self.party_command_pending()} {return None;}
         let view=self.party_voice()?;
         if view.text("session")!=Some(session) {return None;}
         let auth=AuthVm::from_json(&self.snapshot);
         let mut args=vec![json!(auth.username.filter(|_|auth.stored==Some(true))),json!(auth.player)];
         let (method,extra)=match key {
-            "start" if self.party_reads.active==Some(0)&&!self.party_reads.loading()&&matches!(view.text("phase"),Some("idle"|"error"))&&!view.bool_or("retryLeave",false)=> (START,vec![]),
-            "leave" if matches!(view.text("phase"),Some("connecting"|"connected"))||view.bool_or("retryLeave",false)=> (LEAVE,vec![json!(session)]),
-            "mic-on"|"mic-off" if view.text("phase")==Some("connected")&&!view.bool_or("controlPending",false)=> (MIC,vec![json!(session),json!(key=="mic-on")]),
-            _ if !self.party_reads.loading()&&matches!(view.text("phase"),Some("idle"|"error"))&&!view.bool_or("retryLeave",false)=>{
+            "start" if self.party_reads.active==Some(0)&&!self.party_reads.active_loading()&&matches!(view.text("phase"),Some("idle"|"error"))&&!view.bool_or("retryLeave",false)=> (START,vec![]),
+            "leave-current" if view.text("phase")==Some("connected") && view.flag("localVoiceOnly")==Some(true) => (LEAVE,vec![json!(session),json!("current")]),
+            "leave" if view.text("phase")==Some("connecting") || (view.text("phase")==Some("connected") && !view.bool_or("localVoiceOnly",false)) || view.bool_or("retryLeave",false)=> (LEAVE,vec![json!(session)]),
+            "mic-on"|"mic-off" if view.text("phase")==Some("connected")
+                && !view.bool_or("controlPending",false) => (MIC,vec![json!(session),json!(key=="mic-on")]),
+            "audio-on"|"audio-off" if view.text("phase")==Some("connected")&&!view.bool_or("controlPending",false)
+                && view.flag("output")==Some(key=="audio-off") => (AUDIO,vec![json!(session),json!(key=="audio-on")]),
+            _ if !self.party_reads.active_loading()&&matches!(view.text("phase"),Some("idle"|"error"))&&!view.bool_or("retryLeave",false)=>{
                 let (op,choice)=key.split_once(':')?;
                 let method=match op {
-                    "accept-invite" if self.party_reads.active==Some(0) && self.party_reads.invites.as_ref().is_some_and(|rows|rows.items("").iter().any(|row|
+                    "accept-invite" if !self.party_reads.invites_panel_loading && self.party_reads.active==Some(0) && self.party_reads.invites.as_ref().is_some_and(|rows|rows.items("").iter().any(|row|
                         row.text("selection")==Some(choice) && crate::core_party_service::valid_selection(choice)
-                            && row.number("expiresAt").is_some_and(|end|end>chrono::Utc::now().timestamp_millis() as f64)))=>ACCEPT,
+                            && crate::ui::paint::party_invite_live(row, chrono::Utc::now().timestamp_millis())))=>ACCEPT,
                     "connect-existing" if self.party_reads.existing.iter().any(|key|key==choice)=>CONNECT,
-                    "leave-existing" if self.party_reads.existing.iter().any(|key|key==choice)=>LEAVE_EXISTING,
+                    "leave-existing" if !self.party_reads.loading() && self.party_reads.existing.iter().any(|key|key==choice)=>LEAVE_EXISTING,
                     _=>return None,
                 };
                 (method,vec![json!(choice)])
@@ -6614,31 +6766,94 @@ impl Controller {
 
     fn refresh_party_reads(&mut self, ui: &App, wire: &Wire) {
         use slint::ComponentHandle;
-        if !ui.window().is_visible() || !self.social_open || self.social.tab != "party" {return;}
+        if !ui.window().is_visible() || !self.social_open
+            || !matches!(self.social.tab.as_str(), "party" | "friends")
+        {
+            return;
+        }
         self.request_party_reads(ui,wire);
     }
 
-    fn request_party_reads(&mut self,ui:&App,wire:&Wire) {
-        if !self.party_reads_available() || self.party_reads.loading() { return; }
+    pub(crate) fn request_party_reads(&mut self,ui:&App,wire:&Wire) {
+        if !self.party_reads_available() { return; }
+        // `next` is only the poll cadence. It is never an active-request
+        // timeout and cannot drop or reissue a pending read.
         self.party_reads.next = Some(std::time::Instant::now() + std::time::Duration::from_secs(30));
-        self.party_reads.failed = [false; 2];
-        for (index, method) in [crate::core_social::PARTY_ACTIVE, crate::core_social::PARTY_INVITES].into_iter().enumerate() {
-            let request = self.send(ui, wire, method, Vec::new(), method).ok();
-            if request.is_none() {
-                self.party_reads.failed[index] = true;
-                if index == 0 { self.party_reads.active = None; self.party_reads.existing.clear(); }
-                else { self.party_reads.invites = None; }
-            }
-            self.party_reads.requests[index] = request;
-        }
+        self.request_party_read(ui, wire, 0);
+        self.request_party_read(ui, wire, 1);
+        self.party_reads.invites_panel_loading = self.party_reads.requests[1].is_some();
         self.paint(ui);
     }
 
-    fn receive_party_read(&mut self, ui: &App, id: &str, index: usize, ok: bool, result: &Value) {
-        if !self.party_reads_available() { return; }
+    fn request_party_read(&mut self, ui: &App, wire: &Wire, index: usize) {
+        if !self.party_reads_available() || self.party_reads.requests[index].is_some() { return; }
+        self.party_reads.owner = Self::home_history_owner(&self.snapshot);
+        let method = [crate::core_social::PARTY_ACTIVE, crate::core_social::PARTY_INVITES][index];
+        let request = self.send(ui, wire, method, Vec::new(), method).ok();
+        self.party_reads.failed[index] = request.is_none();
+        self.party_reads.revalidate[index] = false;
+        if request.is_none() {
+            if index == 0 {
+                self.party_reads.active = None;
+                self.party_reads.existing.clear();
+            } else {
+                self.party_reads.invites = None;
+                self.party_reads.invite_deadline = None;
+                self.observe_party_invites(None);
+            }
+        }
+        self.party_reads.requests[index] = request;
+    }
+
+    fn invalidate_party_reads(&mut self) {
         let reads = &mut self.party_reads;
-        if reads.requests[index].as_deref() != Some(id) { return; }
-        reads.requests[index] = None;
+        reads.active = None;
+        reads.existing.clear();
+        reads.invites = None;
+        reads.failed = [false, false];
+        reads.invite_deadline = None;
+        for index in 0..2 {
+            reads.revalidate[index] = reads.requests[index].is_some();
+        }
+        reads.invites_panel_loading = reads.requests[1].is_some();
+        reads.refresh_after_inbox = false;
+        reads.next = None;
+        self.party_notices.invalidate();
+    }
+
+    fn receive_party_read(&mut self, ui: &App, wire: &Wire, id: &str, index: usize, ok: bool, result: &Value) {
+        use slint::ComponentHandle;
+        if !self.party_reads_available() { return; }
+        if self.party_reads.owner.as_ref() != Self::home_history_owner(&self.snapshot).as_ref() { return; }
+        if self.party_reads.requests[index].as_deref() != Some(id) { return; }
+        let was_panel_loading = index == 1 && self.party_reads.invites_panel_loading;
+        let follow_up = index == 1 && std::mem::take(&mut self.party_reads.refresh_after_inbox);
+        self.party_reads.requests[index] = None;
+        if index == 1 { self.party_reads.invites_panel_loading = false; }
+        if self.party_reads.revalidate[index] {
+            // The reply belongs to a read that started before the current
+            // invalidation. Never present or notify it. Finish the single-flight
+            // read and launch one post-invalidation read when still visible.
+            self.party_reads.revalidate[index] = false;
+            if index == 0 {
+                self.party_reads.active = None;
+                self.party_reads.existing.clear();
+                self.party_reads.failed[0] = false;
+            } else {
+                self.party_reads.invites = None;
+                self.party_reads.invite_deadline = None;
+                self.party_reads.failed[1] = false;
+            }
+            if self.social_open && ui.window().is_visible() && self.party_reads_available() {
+                self.request_party_read(ui, wire, index);
+            }
+            if index == 1 && was_panel_loading && self.party_reads.requests[1].is_some() {
+                self.party_reads.invites_panel_loading = true;
+            }
+            self.paint(ui);
+            return;
+        }
+        let reads = &mut self.party_reads;
         if index == 0 {
             reads.active = ok.then(|| result["count"].as_u64().filter(|n| *n <= 16)).flatten();
             reads.existing.clear();
@@ -6647,25 +6862,58 @@ impl Controller {
                 if keys.len()==count as usize && keys.iter().all(|key|key.as_str().is_some_and(|key|crate::core_party_service::valid_selection(key)&&unique.insert(key))) {
                     reads.existing=keys.iter().filter_map(Value::as_str).map(str::to_owned).collect();
                 } else {reads.active=None;}
+            } else if reads.active != Some(0) || result.get("choices").is_some() {
+                // A positive count alone is not a validated account selection.
+                reads.active = None;
             }
             reads.failed[0] = reads.active.is_none();
         } else {
-            reads.invites = (ok && result.as_array().is_some_and(|a| a.len() <= 100)).then(|| Json::from_value(result));
+            let current = result.as_array().filter(|a| ok && a.len() <= 100).map(|a| self.current_offers(a));
+            let reads = &mut self.party_reads;
+            reads.invites = current.as_ref().map(|rows| Json::List(rows.iter().map(Json::from_value).collect()));
             reads.failed[1] = reads.invites.is_none();
+            reads.invite_deadline = reads.invites.as_ref().filter(|_| !reads.failed[1]).and_then(|rows| party_invites_deadline(rows, chrono::Utc::now().timestamp_millis()));
+            let rows = current.as_deref();
+            self.observe_party_invites(rows);
+            // An earlier Friends/passive poll can predate an invitation.
+            // Only recheck a stale empty result. Never delay a valid offer.
+            if follow_up && rows.is_some_and(|items| items.is_empty()) && self.social_open && self.social.tab=="party" && ui.window().is_visible() {
+                self.request_party_read(ui, wire, 1);
+                self.party_reads.invites_panel_loading = self.party_reads.inbox_loading();
+            }
         }
         self.paint(ui);
     }
 
     pub fn advance_social_search(&mut self,ui:&App,wire:&Wire){
+        self.advance_party_inputs(ui);
+        if let Some(args) = self.take_initial_mic() {
+            let _ = self.send(ui, wire, crate::core_party::MIC, args, crate::core_party::MIC);
+            self.paint(ui);
+        }
         if !self.social_open{return;}
         let auth=AuthVm::from_json(&self.snapshot);let identity=auth.player.or_else(||if auth.stored==Some(true){auth.username}else{None});
         if identity!=self.social.identity||(identity.is_some()&&!self.social.initialized){self.social_refresh(ui,wire);return;}
+        if let Some(deadline)=self.party_reads.invite_deadline {
+            let now=chrono::Utc::now().timestamp_millis();
+            if now>=deadline {
+                self.party_reads.invite_deadline=self.party_reads.invites.as_ref().filter(|_|!self.party_reads.failed[1])
+                    .and_then(|rows|party_invites_deadline(rows, now));
+                self.paint(ui);
+            }
+        }
+        self.advance_party_start(ui, wire);
         if self.social.tab == "party" {
             self.request_party_recipients(ui,wire,false);
             if self.party_reads.next.is_none_or(|at| std::time::Instant::now() >= at) {
                 self.refresh_party_reads(ui, wire);
             }
             return;
+        }
+        if self.social.tab == "friends"
+            && self.party_reads.next.is_none_or(|at| std::time::Instant::now() >= at)
+        {
+            self.refresh_party_reads(ui, wire);
         }
         if self.social.tab=="profile" && Self::home_history_owner(&self.snapshot).is_some_and(|owner|self.social.profile_owner.as_ref()!=Some(&owner)) {
             self.social_refresh(ui,wire);return;
@@ -6686,6 +6934,28 @@ impl Controller {
         self.social.people_request=self.send(ui,wire,"xbox-social-people",vec![json!("search"),json!(query)],"social-people").ok().map(|id|(id,query));
         self.paint(ui);
     }
+    fn reset_party_active_on_social_open(&mut self) {
+        if self.social_open && !self.social_open_seen {
+            // A new Social open must not present the previous session's active
+            // Party or invitations as current. Keep in-flight physical reads and
+            // coalesce one revalidation after their terminal reply/error.
+            self.invalidate_party_reads();
+        }
+        self.social_open_seen = self.social_open;
+    }
+
+    pub(crate) fn note_party_foreground(&mut self, ui: &App, wire: &Wire, foreground: bool) {
+        let regained = foreground && !self.party_foreground_seen;
+        self.party_foreground_seen = foreground;
+        if !regained || !self.social_open || !self.party_reads_available() { return; }
+        self.invalidate_party_reads();
+        if matches!(self.social.tab.as_str(), "friends" | "party") {
+            self.refresh_party_reads(ui, wire);
+        } else {
+            self.paint(ui);
+        }
+    }
+
     fn toggle_social(&mut self, ui: &App, wire: &Wire, ready: bool) {
         self.expanded_profile = false;
         self.social_open = !self.social_open;
@@ -6693,6 +6963,7 @@ impl Controller {
     }
 
     fn social_refresh(&mut self, ui: &App, wire: &Wire) {
+        self.reset_party_active_on_social_open();
         let auth = AuthVm::from_json(&self.snapshot);
         let identity = auth.player.clone().or_else(|| if auth.stored == Some(true) { auth.username.clone() } else { None });
         if self.social.identity!=identity{let tab=self.social.tab.clone();self.social=SocialState{tab,identity:identity.clone(),..SocialState::default()};}
@@ -6709,14 +6980,27 @@ impl Controller {
             self.refresh_party_reads(ui, wire);
             return;
         }
+        if self.social.tab == "friends"
+            && self.party_reads_available()
+            && self.party_reads.next.is_none_or(|at| std::time::Instant::now() >= at)
+        {
+            self.refresh_party_reads(ui, wire);
+        }
         self.social.poll_after=Some(std::time::Instant::now()+std::time::Duration::from_secs(20));
         // Reuse same-account startup reads, even if Social was never opened.
         self.notifications.sync(&self.snapshot);
         if self.social.friends.is_none() {self.social.friends=self.notifications.friends.clone();}
         if self.social.inbox.is_none() {self.social.inbox=self.notifications.inbox.clone();}
         self.social.loading = true;
-        let (method,label)=if self.social.tab=="chats" {("xbox-social-inbox","social-inbox")}else{("xbox-social-friends","social-friends")};
-        if self.implemented(method)&&!self.pending.values().any(|value|value==method){let _=self.send(ui,wire,method,Vec::new(),label);}
+        let merged = self.social.tab == "friends" && !self.social.choosing_chat;
+        for (method,label,enabled) in [
+            ("xbox-social-friends", "social-friends", self.social.tab != "chats"),
+            ("xbox-social-inbox", "social-inbox", self.social.tab == "chats" || merged),
+        ] {
+            if enabled && self.implemented(method) && !self.pending.values().any(|value|value==method) {
+                let _ = self.send(ui, wire, method, Vec::new(), label);
+            }
+        }
         if self.social.tab=="profile"{let target=if self.social.profile_target.is_empty(){"me".to_owned()}else{self.social.profile_target.clone()};self.social.profile_target=target.clone();self.social_load_profile(ui,wire,&target);}
         self.ensure_people_list(ui, wire);
         self.ensure_relationship(ui, wire);
@@ -6739,6 +7023,34 @@ impl Controller {
             }
             Err(problem)=>self.social.chat_problem=Some(self.lang.text(&problem)),
         }
+        self.paint(ui);
+    }
+
+    fn visible_inbox_peer(&self, ui: &App, id: &str, peer: &str) -> bool {
+        use slint::{ComponentHandle, Model};
+        let auth = AuthVm::from_json(&self.snapshot);
+        let identity = auth.player.as_deref().or_else(|| if auth.stored == Some(true) { auth.username.as_deref() } else { None });
+        if !self.social_open || !ui.window().is_visible() || self.social.selected.is_some() || self.social.choosing_chat
+            || self.dialog.is_some() || self.picker.is_some() || self.menu.is_some() || self.notifications_open
+            || auth.running || identity.is_none() || self.social.identity.as_deref() != identity
+            || !crate::core_social::xuid(peer)
+            || !(self.social.tab == "chats" || (self.social.tab == "friends" && ui.get_social_stream_visible())) { return false; }
+        ui.get_social_inbox().iter().any(|row| row.enabled && row.id == id && row.peer == peer)
+            && self.social.inbox.as_ref().is_some_and(|rows| rows.items("").iter().any(|row|
+                row.text("id") == Some(id) && row.text("type") == Some("OneToOne")
+                && matches!(row.items("participants"), [only] if only.as_str() == Some(peer))))
+    }
+
+    fn open_social_chat(&mut self, ui: &App, wire: &Wire, peer: &str, ready: bool) {
+        if self.relationship_blocks_message(peer) { return; }
+        self.social.choosing_chat = false;
+        if self.social.selected.as_deref() != Some(peer) { self.social.draft.clear(); }
+        self.social.selected = Some(peer.to_owned());
+        self.social.conversation = None;
+        self.social.profile = None;
+        self.social.chat_problem = None;
+        self.social.tab = "chats".into();
+        if ready { self.social_load_conversation(ui, wire, peer); self.social_load_profile(ui, wire, peer); }
         self.paint(ui);
     }
 
@@ -6777,18 +7089,27 @@ impl Controller {
         if !self.implemented("xbox-social-friends") || self.party_command_pending() || self.relationship_blocks_message(peer)
             || !crate::core_social::xuid(peer) || view.bool_or("retryLeave",false) {return None;}
         match view.text("phase")? {
-            "idle"|"error"=>Some(session),
+            "idle"|"error" if self.party_reads.active.is_none_or(|count| count == 0) || !self.party_reads.existing.is_empty()=>Some(session),
             "connected" if self.party_invite_args(peer).is_some()=>Some(session),
             _=>None,
         }
     }
 
-    fn can_prepare_friend_party_invite(&self,peer:&str)->bool {
+    pub(crate) fn can_prepare_friend_party_invite(&self,peer:&str)->bool {
         self.party_prepare_session(peer).is_some()
             && self.social.friends.as_ref().is_some_and(|rows|rows.items("").iter().any(|row|row.text("xuid")==Some(peer)))
     }
 
     fn party_invite_args(&self,peer:&str)->Option<Vec<Value>> {
+        if self.party_start_batch_active() { return None; }
+        self.party_invite_args_inner(peer)
+    }
+
+    fn party_batch_invite_args(&self,peer:&str)->Option<Vec<Value>> {
+        self.party_invite_args_inner(peer)
+    }
+
+    fn party_invite_args_inner(&self,peer:&str)->Option<Vec<Value>> {
         let view=self.party_voice()?;
         let session=view.text("session")?;
         let auth=AuthVm::from_json(&self.snapshot);
@@ -6818,25 +7139,31 @@ impl Controller {
         items
     }
 
-    fn open_social_person_menu(&mut self, ui:&App, wire:&Wire,target:&str) {
+    fn social_row_target(&self, ui:&App, peer:&str)->Option<(i32,bool)> {
         use slint::Model;
+        ui.get_social_people().iter().find(|row|row.xuid==peer).map(|row|(row.menu_id,row.online))
+            .or_else(|| if ui.get_social_stream_visible() {
+                ui.get_social_inbox().iter().find(|row|row.peer==peer && row.enabled && row.menu_id>0).map(|row|(row.menu_id,row.online))
+            } else {None})
+    }
+
+    fn open_social_person_menu(&mut self, ui:&App, wire:&Wire,target:&str) {
         if !crate::core_social::xuid(target) || self.dialog.is_some() || self.picker.is_some() {return;}
         let Some(owner)=self.social_menu_owner() else{return;};
-        let Some(person)=ui.get_social_people().iter().find(|row|row.xuid==target) else{return;};
+        let Some((menu_id,online))=self.social_row_target(ui,target) else{return;};
         let width=ui.get_rendered_width();let height=ui.get_rendered_height();
-        let (x,y)=self.registry.rect(person.menu_id).map(|rect|(rect.right-215.,rect.bottom)).unwrap_or((width-235.,height/3.));
-        let items=self.social_person_menu_items(target,person.online);
+        let (x,y)=self.registry.rect(menu_id).map(|rect|(rect.right-215.,rect.bottom)).unwrap_or((width-235.,height/3.));
+        let items=self.social_person_menu_items(target,online);
         self.menu=Some(MenuState{game_id:target.into(),social_owner:Some(owner),x:x.clamp(8.,(width-223.).max(8.)),y:y.clamp(8.,(height-18.-items.len() as f32*38.).max(8.)),items});
         self.ensure_relationship(ui,wire);
         self.paint(ui);
     }
 
     fn sync_social_menu_items(&mut self,ui:&App) {
-        use slint::Model;
         let Some(menu)=self.menu.as_ref().filter(|m|m.social_owner.is_some()) else{return;};
         if menu.social_owner!=self.social_menu_owner(){self.menu=None;return;}
-        let Some(person)=ui.get_social_people().iter().find(|row|row.xuid==menu.game_id) else{return;};
-        let items=self.social_person_menu_items(&menu.game_id,person.online);
+        let Some((_,online))=self.social_row_target(ui,&menu.game_id) else{self.menu=None;return;};
+        let items=self.social_person_menu_items(&menu.game_id,online);
         let menu=self.menu.as_mut().unwrap();
         menu.y=menu.y.min((ui.get_rendered_height()-18.-items.len() as f32*38.).max(8.));
         menu.items=items;
@@ -6845,9 +7172,8 @@ impl Controller {
     fn menu_pick(&mut self, ui: &App, wire: &Wire, key: &str, index: &str) {
         let Ok(index) = index.parse::<usize>() else { return };
         if let Some(menu)=self.menu.clone().filter(|menu|menu.social_owner.is_some()) {
-            use slint::Model;
             if self.social_menu_owner()!=menu.social_owner {self.menu=None;self.paint(ui);return;}
-            let Some(person)=ui.get_social_people().iter().find(|row|row.xuid==menu.game_id) else{self.menu=None;self.paint(ui);return;};
+            let Some((_,online))=self.social_row_target(ui,&menu.game_id) else{self.menu=None;self.paint(ui);return;};
             let peer=&menu.game_id;
             let Some(item)=menu.items.get(index).filter(|item|item.enabled && item.key("social",peer)==key) else{return;};
             if item.action=="social-refresh-peer" { self.refresh_relationship_menu(ui,wire);return; }
@@ -6865,7 +7191,7 @@ impl Controller {
                     }
                 },
                 "social-game-invite"=>{
-                    if let Some(args)=self.social_game_invite_args(peer,person.online) {
+                    if let Some(args)=self.social_game_invite_args(peer,online) {
                         if let Err(error)=self.send(ui,wire,crate::core_game_invite::SEND,args,"friends-game-invite") {self.toast(ui,"error",&self.lang.text(&error));}
                     }
                 },
@@ -7705,6 +8031,7 @@ impl Controller {
             }
             "social-people-list" if picker.options.iter().any(|(option,_,_)|option==key) => self.pick_people_list(ui, wire, key),
             "party-recipient" if picker.options.iter().any(|(token,_,_)|token==key) => self.choose_party_recipient(ui,key),
+            "party-input" if picker.options.iter().any(|(token,_,_)|token==key) => self.pick_party_input(ui,key),
             kind if kind.starts_with(runtime_invite_controller::PICKER_PREFIX) => {
                 if picker.options.iter().any(|(choice,_,_)|choice==key) {
                     self.stage_runtime_recipient(ui,kind.strip_prefix(runtime_invite_controller::PICKER_PREFIX).unwrap(),key,false);
@@ -8117,7 +8444,7 @@ impl Controller {
         }
         match action {
             PadAction::Direction(direction) => {
-                if self.return_to_chats_tab(ui,direction) {return None;}
+                 if self.return_to_social_tab(ui,direction) {return None;}
                 let old=self.focused;
                 let before=self.registry.rect(old);
                 if let Some(id) = self.navigate_focus(direction) {
@@ -8177,7 +8504,7 @@ impl Controller {
         else if self.detail.achievements_open{self.detail.achievements_open=false;self.detail.achievements_revealed.clear();}
         else if self.content.open{if self.content.pending.is_some(){return;}self.content=ContentState::default();}
         else if self.notifications_open{self.notifications_open=false;}
-        else if self.social_open{if ui.get_social_in_detail(){self.social_step_back(ui);return;}self.expanded_profile=false;self.social_open=false;}
+        else if self.social_open{if ui.get_social_in_detail()||self.party_start_picker_open(){self.social_step_back(ui);return;}self.expanded_profile=false;self.social_open=false;}
         else if self.search_open||!self.search.is_empty()||ui.get_editing_search(){
             self.search.clear();self.search_open=false;self.global_suggestions=None;
             self.global_suggest_after=None;self.global_suggest_request=None;
@@ -8291,6 +8618,7 @@ impl Controller {
     // ----------------------------------------------------------------- paint
 
     pub fn paint(&mut self, ui: &App) {
+        self.reset_party_active_on_social_open();
         self.store_access_due=None;
         self.paint_with_focus(ui, true);
     }
