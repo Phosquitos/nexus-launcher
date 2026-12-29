@@ -1,4 +1,4 @@
-//! A short, passive layer. Unlike the Guide it never binds a seat or takes input.
+//! Short notifications never take keyboard focus. Only a verified game offer accepts pointer input.
 use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -74,11 +74,18 @@ pub(crate) struct Notice {
 
 #[derive(Default)]
 pub(super) struct NoticeControl {
+    pub(super) interactive: bool,
+    clicked: AtomicBool,
     stopped: AtomicBool,
     shown: AtomicBool,
     audio: AtomicBool,
 }
 impl NoticeControl {
+    pub(super) fn click(&self) {
+        if self.interactive && self.presented() && !self.stopped() {
+            self.clicked.store(true, Ordering::Release);
+        }
+    }
     pub(super) fn stopped(&self) -> bool {
         self.stopped.load(Ordering::Acquire)
     }
@@ -104,12 +111,22 @@ pub(crate) struct NoticeWorker {
     task: Option<JoinHandle<std::result::Result<(), String>>>,
 }
 impl NoticeWorker {
+    #[cfg(test)]
     pub(crate) fn start(
         row: Notice,
         backend: DisplayCapability,
         process: Option<GuideProcess>,
     ) -> io::Result<Self> {
-        let control = Arc::new(NoticeControl::default());
+        Self::start_card(row, backend, process, false)
+    }
+    pub(crate) fn clicked(&self) -> bool {
+        !self.control.stopped() && self.control.clicked.load(Ordering::Acquire)
+    }
+    pub(crate) fn start_card(row: Notice, backend: DisplayCapability, process: Option<GuideProcess>, enabled: bool) -> io::Result<Self> {
+        let control = Arc::new(NoticeControl {
+            interactive: enabled && row.kind == NoticeKind::Invitation,
+            ..Default::default()
+        });
         let owned = control.clone();
         let task = thread::Builder::new()
             .name("nexus-game-notice".into())
@@ -146,6 +163,57 @@ impl NoticeWorker {
 impl Drop for NoticeWorker {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+// Union of conservative rectangles inside the rounded 4px inset, shared by both hosts.
+pub(super) fn card_region((w,h):(u32,u32)) -> impl Iterator<Item=(i32,i32,i32,i32)> {
+    [(14,4),(7,7),(4,14)].into_iter().filter_map(move |(x,y)| {
+        (w > 28 && h > 28).then(|| (x,y,w as i32-2*x,h as i32-2*y))
+    })
+}
+#[derive(Default)]
+pub(super) struct CardPointer {
+    pub(super) size: Option<(u32,u32)>,
+    position: Option<(f64,f64)>,
+    press: Option<(f64,f64)>,
+    held: bool,
+    released: bool,
+    draining: Option<Instant>,
+}
+impl CardPointer {
+    pub(super) fn wayland_button(&mut self, button:u32, state:WEnum<wl_pointer::ButtonState>) {
+        if button == 0x110 {
+            match state {
+                WEnum::Value(wl_pointer::ButtonState::Pressed) => self.button(true),
+                WEnum::Value(wl_pointer::ButtonState::Released) => self.button(false),
+                _ => self.leave(),
+            }
+        }
+    }
+    pub(super) fn motion(&mut self, x:f64, y:f64) {
+        let inside = self.size.is_some_and(|s|card_region(s).any(|(l,t,w,h)|
+            (l as f64..(l+w) as f64).contains(&x) && (t as f64..(t+h) as f64).contains(&y)));
+        if !inside || self.press.is_some_and(|(a,b)| (x-a).abs().max((y-b).abs()) > 8.) { self.press=None; }
+        self.position=inside.then_some((x,y));
+    }
+    pub(super) fn leave(&mut self) { self.position=None; self.press=None; }
+    pub(super) fn button(&mut self, down:bool) {
+        if down {
+            self.press=if self.held {None} else {self.position};
+        } else {
+            self.released |= self.held && self.press.take().is_some() && self.position.is_some();
+        }
+        self.held=down;
+    }
+    // Let the compositor finish its implicit button sequence. Never route a late release.
+    pub(super) fn done(&mut self, control:&NoticeControl, expired:bool) -> bool {
+        if expired || control.stopped() || self.draining.is_some() {
+            self.leave();
+            return !self.held || self.draining.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(2);
+        }
+        if self.released { control.click(); return true; }
+        false
     }
 }
 
@@ -421,6 +489,7 @@ fn present(
         cue,
     } = launch;
     let qh = queue.handle();
+    let _seat:Option<wl_seat::WlSeat> = if control.interactive {registry.bind(&qh,5).ok()} else {None};
     let surface = compositor.create_surface(&qh, ());
     let role = shell.get_layer_surface(
         &surface,
@@ -461,7 +530,8 @@ fn present(
         keymap: None,
         keyboard_focused: false,
         wants_keyboard: false,
-        cursor: None,
+        notice_pointer: Some(CardPointer::default()),
+        cursor: if control.interactive {arrow_cursor(shm,compositor,&qh).ok()} else {None},
         closed: false,
         dismiss: false,
         keyboard_entered: false,
@@ -473,7 +543,7 @@ fn present(
     let mut visible_frame = None;
     let mut presented = false;
     let mut _audio: Option<CuePlayback> = None;
-    while !control.stopped() && !host.closed {
+    while !host.closed {
         registry.dispatch_pending()?;
         if selected
             .as_ref()
@@ -489,13 +559,24 @@ fn present(
         if mapped && start.is_none() {
             start = Some(now);
         }
-        if start.is_some_and(|s| now >= s + notice_window(achievement)) {
-            break;
+        let card = host.notice_pointer.as_mut().unwrap();
+        if card.done(control, start.is_some_and(|s| now >= s + notice_window(achievement))) { break; }
+        if let Some(layer) = host.layer.as_ref() {
+            let size = layer.size.filter(|_| presented && control.interactive && host.pointer.is_some());
+            if card.size != size {
+                card.leave();
+                card.size = size;
+                let region = compositor.create_region(&qh, ());
+                for (x,y,w,h) in size.into_iter().flat_map(card_region) { region.add(x,y,w,h); }
+                layer.surface.set_input_region(Some(&region));
+                region.destroy();
+                layer.surface.commit();
+            }
         }
         slint::platform::update_timers_and_animations();
         let lift=start.filter(|_|achievement).map_or(0.,|start|slide_lift(now.saturating_duration_since(start)));
         view.set_lift(lift);
-        if draw_notice(&mut host, shm, compositor, &qh)? && visible_frame.is_none() {
+        if draw_notice(&mut host, shm, &qh)? && visible_frame.is_none() {
             if let Some(layer)=host.layer.as_ref() {
                 if !achievement || layer.size.is_some_and(|(_,h)|pulse_card_top(lift).ceil()<f64::from(h)) {
                     visible_frame=Some(layer.frames.saturating_add(1));
@@ -537,7 +618,6 @@ pub(super) fn notice_window(achievement: bool) -> Duration {
 fn draw_notice(
     host: &mut Host,
     shm: &wl_shm::WlShm,
-    compositor: &wl_compositor::WlCompositor,
     qh: &QueueHandle<Host>,
 ) -> Result<bool> {
     let Some(layer) = host
@@ -577,9 +657,6 @@ fn draw_notice(
         (),
     );
     pool.destroy();
-    let region = compositor.create_region(qh, ());
-    layer.surface.set_input_region(Some(&region));
-    region.destroy();
     layer.surface.attach(Some(&buffer), 0, 0);
     layer.surface.damage(0, 0, width as i32, height as i32);
     layer.surface.frame(qh, layer.surface.clone());
@@ -619,6 +696,29 @@ impl SlideView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notice_click_wayland_primary_inside_cancel_drag_timeout_and_stop() {
+        use wl_pointer::ButtonState::{Pressed,Released};
+        for case in ["valid","margin","corner","leave","drag","expired","stopped","other","no-press","passive","hidden"] {
+            let control=NoticeControl{interactive:case!="passive",..Default::default()};
+            if case!="hidden" {control.shown();}
+            let mut card=CardPointer{size:Some((380,100)),..Default::default()};
+            let (x,y)=match case {"margin"=>(378.,50.),"corner"=>(4.,4.),_=>(60.,60.)};
+            card.motion(x,y);
+            if case!="no-press" {card.wayland_button(if case=="other" {0x111}else{0x110},WEnum::Value(Pressed));}
+            assert!(!card.done(&control,false));
+            match case {
+                "leave"=>card.leave(),"drag"=>card.motion(100.,50.),
+                "expired"=>assert!(!card.done(&control,true)),
+                "stopped"=>control.stopped.store(true,Ordering::Release), _=>{}
+            }
+            card.motion(60.,60.);
+            card.wayland_button(0x110,WEnum::Value(Released));
+            card.done(&control,false);
+            assert_eq!(control.clicked.load(Ordering::Acquire),case=="valid","{case}");
+        }
+    }
 
     fn avatar() -> AvatarPixels {
         let pixels = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(2, 2);

@@ -97,8 +97,12 @@ impl Placement {
             top: self.top.clamp(0, bounds.1.saturating_sub(size.1) as i32),
         }
     }
-    fn wayland(self, side: Side) -> (zwlr_layer_surface_v1::Anchor, (i32, i32, i32, i32)) {
+    fn wayland(self, side: Side, centered: bool) -> (zwlr_layer_surface_v1::Anchor, (i32, i32, i32, i32)) {
         use zwlr_layer_surface_v1::Anchor;
+        // Let the compositor center on its chosen output, including fractional scaling.
+        if centered {
+            return (Anchor::empty(), (0, 0, 0, 0));
+        }
         match side {
             Side::Left => (Anchor::Top | Anchor::Left, (self.top, 0, 0, self.edge)),
             Side::Right => (Anchor::Top | Anchor::Right, (self.top, self.edge, 0, 0)),
@@ -193,6 +197,19 @@ pub(crate) struct OutgoingInvite {
     pub can_cancel: bool,
     pub recipient: String,
     pub send_label: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct GameDialog {
+    pub id: String,
+    pub heading: String,
+    pub prompt: String,
+    pub subtitle: String,
+    pub search: String,
+    pub confirm: String,
+    pub enabled: bool,
+    pub valid: bool,
+    pub people: Vec<(i32, Person, bool)>,
 }
 
 pub(crate) const OWN_PROFILE: i32 = -1;
@@ -292,11 +309,15 @@ pub(crate) struct Panel {
     pub message_label: String,
     pub invite_label: String,
     pub incoming: Vec<IncomingInvite>,
+    pub friend_invites: std::collections::HashMap<i32,IncomingInvite>,
+    pub reveal_invite: i32,
+    pub reveal_epoch: u64,
     pub chat_incoming: Vec<IncomingInvite>,
     pub incoming_title: String,
     pub accept_label: String,
     pub incoming_failure: String,
     pub outgoing: Vec<OutgoingInvite>,
+    pub game_dialog: Option<GameDialog>,
     pub recipients: Vec<String>,
     pub outgoing_failure: String,
     pub cancel_label: String,
@@ -379,13 +400,16 @@ pub(crate) enum Action {
     AcceptIncoming(i32),
     StageOutgoing(i32, String),
     SubmitOutgoing(i32, bool),
+    GameSearch(String, String),
+    GamePick(String, i32),
     Send(i32, String),
 }
 
 slint::slint! {
     import { ComboBox } from "std-widgets.slint";
     struct OutgoingRow { token: int, title: string, phase: string, choosing: bool, can-choose: bool, can-send: bool, can-cancel: bool, recipient: string, send-label: string }
-    struct FriendRow { token: int, name: string, presence: string, online: bool, initials: string, tint: color, picture: image, picture-loaded: bool }
+    struct FriendRow { token: int, name: string, presence: string, online: bool, initials: string, tint: color, picture: image, picture-loaded: bool, pinned: bool, offer: int, can-join: bool, actions-above: int }
+    struct GameChoice { index: int, person: FriendRow, selected: bool }
     struct RelationshipRow {token:int,label:string}
     struct PartyRow {token:int,label:string,enabled:bool,member-name:string,member-detail:string,member-role:string,control:string,checked:bool,speaking:bool,portrait:FriendRow,dismiss:int,dismiss-label:string}
     struct ConversationRow { token:int, name:string, preview:string,time:string, unread:bool, portrait:FriendRow }
@@ -508,8 +532,22 @@ slint::slint! {
         in property <[IncomingRow]> chat-incoming;
         in property <string> incoming-title;
         in property <string> accept-label;
+        in property <int> action-count;
+        private property <int> expanded-rows: root.alternate-people ? 0 : root.action-count;
         in property <string> incoming-failure;
         in property <[OutgoingRow]> outgoing;
+        in property <string> game-request;
+        in property <string> game-heading;
+        in property <string> game-prompt;
+        in property <string> game-subtitle;
+        in property <string> game-search-label;
+        in property <string> game-confirm;
+        in property <bool> game-enabled;
+        in property <bool> game-valid;
+        in property <[GameChoice]> game-choices;
+        callback game-search(string, string);
+        callback game-pick(string, int);
+        changed game-request => { game-input.text = ""; game-list.content-y = 0px; }
         in property <[string]> recipients;
         in property <string> outgoing-failure;
         in property <string> cancel-label;
@@ -623,7 +661,7 @@ slint::slint! {
         callback stage-outgoing(int, string);
         callback submit-outgoing(int, bool);
         callback send(int, string);
-        public function focus-compose() { if root.recipient-visit > 0 { recipient-input.focus(); } else { input.focus(); } }
+        public function focus-compose() { if root.game-request != "" { game-input.focus(); } else if root.recipient-visit > 0 { recipient-input.focus(); } else { input.focus(); } }
         // The repeater can finish wrapping after the initial model update.
         // Stay anchored through layout changes until the reader scrolls up.
         private property <bool> follow-chat: true;
@@ -635,6 +673,9 @@ slint::slint! {
         out property <length> history-offset: history.content-y;
         changed history-end => { if root.follow-chat { history.content-y = root.history-end; } }
         public function scroll-end() { root.follow-chat = true; history.content-y = root.history-end; }
+        public function reveal-invitation(pinned: bool) {
+            friends-list.content-y = pinned ? max(friends-list.height - friends-list.content-height, 0px - root.incoming-height - root.outgoing-height) : 0px;
+        }
         private property <length> pane-w: root.chat-open && root.width >= 560px ? clamp(root.width * 0.425, 236px, 320px) : root.width - 8px;
         private property <bool> pair: root.chat-open && root.width >= 560px;
         private property <bool> show-people: root.recipient-visit == 0 && !root.profile-open && !root.party-open && !root.inbox-open && (!root.chat-open || root.pair);
@@ -768,10 +809,10 @@ slint::slint! {
             }
             Text { x:parent.notice ? 14px : parent.width - 140px; y:parent.notice ? (parent.tools ? 86px : 44px) : 7px; width:parent.notice ? parent.width - 28px : 96px; height:34px;
                 text:root.alternate-people ? root.directory-status : root.summary; color:#b4b8bf; font-size:12px; font-weight:500; vertical-alignment:center; horizontal-alignment:parent.notice ? left : right; wrap:word-wrap; overflow:elide; }
-            Flickable {
+            friends-list := Flickable {
                 x:14px; y:(parent.tools ? 93px : 49px) + (parent.notice ? 32px : 0px); width:parent.width - 28px;
                 height: max(1px,parent.height - self.y - (root.alternate-people ? 8px : footer-height));
-                content-width: self.width; content-height: max(self.height, root.incoming-height + root.outgoing-height + root.visible-people.length * 49px);
+                content-width: self.width; content-height: max(self.height, root.incoming-height + root.outgoing-height + root.visible-people.length * 49px + root.expanded-rows * 48px);
                 if root.incoming-height > 0px: Text {
                     x: 7px; y: 0px; width: parent.width - 14px; height: 20px;
                     text: root.incoming-title; color: #f5f5f5; font-size: 13px; font-weight: 600; overflow: elide;
@@ -817,9 +858,9 @@ slint::slint! {
                     text: root.outgoing-failure; color: #d9c6bc; font-size: 11px; wrap: word-wrap; overflow: elide;
                 }
                 for person[i] in root.visible-people: Rectangle {
-                    x: 0px; y: root.incoming-height + root.outgoing-height + i * 49px; width: parent.width; height: 46px;
-                    background: person.token == root.selected ? #30343a : row-hit.has-hover ? #343840 : transparent;
-                    border-radius:8px; border-width:person.token == root.selected ? 2px : 0px; border-color:#a0bb98;
+                    x: 0px; y: root.incoming-height + root.outgoing-height + i * 49px + person.actions-above * 48px; width: parent.width; height: person.offer > 0 ? 94px : 46px;
+                    background: person.pinned || person.token == root.selected ? #30343a : row-hit.has-hover ? #343840 : transparent;
+                    border-radius:8px; border-width:person.pinned ? 1px : person.token == root.selected ? 2px : 0px; border-color:person.pinned ? #00cc6a : #a0bb98;
                     // Alternate directories render from their own token space,
                     // so they never bind the Friends roster picture map.
                     if root.alternate-people: Avatar { x: 5px; y: 6px; width: 34px; height: 34px; initials: person.initials; tint: person.tint; online: person.online; }
@@ -835,9 +876,16 @@ slint::slint! {
                     activate => { if root.alternate-people { root.directory-profile(person.token); } else if self.direct-chat { root.open-chat(person.token); } else { root.select(person.token); } }
                     accessible-action-default => { self.activate(); }
                     row-hit := TouchArea { private property <int> down;
-                        x:0px; width:root.alternate-people ? parent.width : parent.width - parent.invite-width - 39px;
+                        x:0px; y:0px; height:46px; width:root.alternate-people ? parent.width : parent.width - parent.invite-width - 39px;
                         pointer-event(ev) => { if ev.kind == PointerEventKind.down { self.down = person.token; } }
                         clicked => { if self.down == person.token { parent.activate(); } }
+                    }
+                    if person.offer > 0: BarButton {
+                        x:8px; y:51px; width:parent.width - 16px; height:34px; label:root.accept-label;
+                        active:true; enabled:person.can-join; target:person.offer;
+                        accessible-role:button; accessible-label:root.accept-label;
+                        accessible-action-default => { if person.can-join { root.accept-incoming(person.offer); } }
+                        clicked => { root.accept-incoming(person.offer); }
                     }
                     if !root.alternate-people: BarButton {
                         x:parent.width - parent.invite-width - 39px; y:6px; width:32px; height:34px; neutral:true; has-icon:true; show-label:false; target:person.token;
@@ -1033,7 +1081,51 @@ slint::slint! {
                 }
             }
         }
-
+        // Share the existing Guide surface and keyboard lease. The modal
+        // consumes pointer input, leaving the previous pane and draft intact.
+        Rectangle {
+            visible: root.game-request != ""; x:frame.x; y:frame.y; width:frame.width; height:frame.height;
+            border-radius:12px; border-width:1px; border-color:#44484f; background:#24262a; clip:true;
+            TouchArea {}
+            Rectangle { x:1px; y:1px; width:parent.width - 2px; height:52px; border-radius:11px; background:#1a1b1e;
+                Image { x:13px; y:13px; width:26px; height:26px; source:root.brand; }
+                Text { x:49px; width:parent.width - 96px; height:parent.height; text:root.game-heading; color:#f5f5f5; font-size:17px; font-weight:700; vertical-alignment:center; overflow:elide; }
+                Rectangle { x:parent.width - 45px; y:6px; width:39px; height:39px; border-radius:8px; background:game-exit.has-hover ? #30343a : transparent;
+                    accessible-label:root.cancel-label; accessible-role:button;
+                    accessible-action-default => { root.game-pick(root.game-request,-1); }
+                    Image { x:11px; y:11px; width:17px; height:17px; source:@image-url("../assets/icons/x.svg"); colorize:#b4b8bf; }
+                    game-exit := TouchArea { enabled:root.game-enabled; clicked => { root.game-pick(root.game-request,-1); } }
+                }
+            }
+            Rectangle { x:14px; y:65px; width:parent.width - 28px; height:34px; border-radius:8px; border-width:1px; border-color:root.typing ? #00cc6a : #44484f; background:#1a1b1e; clip:true;
+                Image { x:10px; y:9px; width:16px; height:16px; source:@image-url("../assets/icons/search.svg"); colorize:#b4b8bf; }
+                Text { x:35px; width:parent.width - 44px; height:parent.height; visible:game-input.text == ""; text:root.can-compose ? root.game-search-label : root.keyboard-unavailable; color:#b4b8bf; font-size:13px; vertical-alignment:center; overflow:elide; }
+                game-input := TextInput { x:35px; width:parent.width - 44px; height:parent.height; color:#f5f5f5; font-size:13px; vertical-alignment:center; single-line:true; read-only:!root.typing || !root.game-enabled;
+                    edited => { game-list.content-y = 0px; root.game-search(root.game-request,self.text); }
+                }
+                TouchArea { enabled: root.can-compose && !root.typing; clicked => { root.compose(); } }
+            }
+            Text { x:15px; y:106px; width:parent.width - 30px; height:24px; text:root.game-subtitle; color:#f5f5f5; font-size:14px; font-weight:600; overflow:elide; }
+            game-list := Flickable { x:8px; y:135px; width:parent.width - 16px; height:max(1px,parent.height - self.y - 62px);
+                content-width:self.width; content-height:max(self.height, game-note.height + root.game-choices.length * 52px);
+                game-note := Text { x:7px; y:0px; width:parent.width - 14px; height:root.game-prompt == "" ? 0px : self.preferred-height + 10px; text:root.game-prompt; color:#b4b8bf; font-size:13px; wrap:word-wrap; }
+                for entry[i] in root.game-choices: Rectangle {
+                    y:game-note.height + i * 52px; width:parent.width; height:49px; border-radius:8px;
+                    background:entry.selected ? #303640 : game-hit.has-hover ? #343840 : transparent;
+                    border-width:entry.selected ? 1px : 0px; border-color:#00cc6a;
+                    accessible-role:button; accessible-label:entry.person.name;
+                    accessible-action-default => { root.game-pick(root.game-request,entry.index); }
+                    Avatar { x:7px; y:7px; width:34px; height:34px; initials:entry.person.initials; tint:entry.person.tint; online:entry.person.online; picture:entry.person.picture; picture-loaded:entry.person.picture-loaded; }
+                    Text { x:51px; y:entry.person.presence == "" ? 14px : 5px; width:parent.width - 63px; height:20px; text:entry.person.name; color:#f5f5f5; font-size:14px; font-weight:700; overflow:elide; }
+                    Text { x:51px; y:25px; width:parent.width - 63px; height:18px; text:entry.person.presence; color:#b4b8bf; font-size:12px; overflow:elide; }
+                    game-hit := TouchArea { enabled:root.game-enabled; clicked => { root.game-pick(root.game-request,entry.index); } }
+                }
+            }
+            HorizontalLayout { x:14px; y:parent.height - 49px; width:parent.width - 28px; height:35px; spacing:8px;
+                BarButton { label:root.game-confirm; active:true; enabled:root.game-enabled && root.game-valid; clicked => { root.game-pick(root.game-request,-2); } }
+                BarButton { label:root.cancel-label; enabled:root.game-enabled; clicked => { root.game-pick(root.game-request,-1); } }
+            }
+        }
     }
 }
 
@@ -1043,6 +1135,10 @@ struct Mailbox {
     actions: VecDeque<Action>,
     stopped: bool,
     frames: usize,
+}
+
+fn game_picker(panel: Option<&Panel>) -> bool {
+    panel.is_some_and(|p| p.game_dialog.is_some())
 }
 
 pub(crate) struct Worker {
@@ -1112,8 +1208,12 @@ impl Worker {
     }
     #[cfg(test)]
     pub(crate) fn fixture_mapped() -> Self {
+        Self::fixture_opening(1)
+    }
+    #[cfg(test)]
+    pub(crate) fn fixture_opening(frames: usize) -> Self {
         let mailbox = Arc::new(Mutex::new(Mailbox {
-            frames: 1,
+            frames,
             ..Default::default()
         }));
         let state = Arc::clone(&mailbox);
@@ -1226,6 +1326,7 @@ impl Drop for Layer {
 }
 
 struct Host {
+    notice_pointer: Option<notice::CardPointer>,
     layer: Option<Layer>,
     pointer: Option<wl_pointer::WlPointer>,
     pointer_position: Option<LogicalPosition>,
@@ -1323,9 +1424,12 @@ impl Dispatch<wl_seat::WlSeat, ()> for Host {
                 if pointer.version() >= 3 {
                     pointer.release();
                 }
-                host.cancel_pointer();
+                if let Some(card) = &mut host.notice_pointer {
+                    card.leave();
+                    card.button(false);
+                } else { host.cancel_pointer(); }
             }
-            if caps.contains(wl_seat::Capability::Keyboard) {
+            if host.notice_pointer.is_none() && caps.contains(wl_seat::Capability::Keyboard) {
                 if host.keyboard.is_none() {
                     host.keyboard = Some(seat.get_keyboard(qh, ()));
                 }
@@ -1476,6 +1580,21 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Host {
         _: &QueueHandle<Self>,
     ) {
         if host.pointer.as_ref() != Some(pointer) || host.layer.is_none() {
+            return;
+        }
+        if let Some(card) = &mut host.notice_pointer {
+            match event {
+                wl_pointer::Event::Enter { serial,surface,surface_x,surface_y,.. }
+                    if host.layer.as_ref().is_some_and(|l|l.surface==surface) => {
+                        if let Some(cursor)=&host.cursor {pointer.set_cursor(serial,Some(cursor),1,1);}
+                        card.leave();
+                        card.motion(surface_x,surface_y);
+                    }
+                wl_pointer::Event::Leave {..} => card.leave(),
+                wl_pointer::Event::Motion {surface_x,surface_y,..} => card.motion(surface_x,surface_y),
+                wl_pointer::Event::Button {button,state,..} => card.wayland_button(button,state),
+                _ => {}
+            }
             return;
         }
         let window = host.window.window();
@@ -1723,6 +1842,12 @@ fn push_action(mailbox: &Mutex<Mailbox>, action: Action) {
         if state.stopped {
             return;
         }
+        if let Action::GameSearch(id, _) = &action {
+            if matches!(state.actions.back(),Some(Action::GameSearch(last,_)) if id==last) {
+                *state.actions.back_mut().unwrap() = action;
+                return;
+            }
+        }
         if let Action::EditRecipient(visit, _) = &action {
             if matches!(state.actions.back(),Some(Action::EditRecipient(last,_)) if visit==last) {
                 *state.actions.back_mut().unwrap() = action;
@@ -1776,6 +1901,7 @@ fn friend(person: &Person) -> FriendRow {
         tint: slint::Color::from_rgb_u8(r, g, b),
         picture: slint::Image::default(),
         picture_loaded: false,
+        ..Default::default()
     }
 }
 
@@ -1999,23 +2125,34 @@ fn apply_panel(view: &GuideView, panel: &Panel, previous: Option<&Panel>) {
     view.set_selected(panel.selected);
     view.set_chat_available(panel.chat_available);
     if previous.is_none_or(|old| {
-        old.people != panel.people || old.friend_pictures != panel.friend_pictures
+        old.people != panel.people || old.friend_pictures != panel.friend_pictures || old.friend_invites != panel.friend_invites
     }) {
+        let mut actions = 0;
         view.set_people(crate::ui::models::sync_control_rows(view.get_people(),
             panel
                 .people
                 .iter()
-                .map(|person| roster(person, &panel.friend_pictures,34))
-                .collect(), |a,b| a.token == b.token));
+                .map(|person| {
+                    let mut row = roster(person, &panel.friend_pictures,34);
+                    row.actions_above = actions;
+                    if let Some(offer) = panel.friend_invites.get(&person.token) {
+                        row.presence = offer.detail.as_str().into();
+                        row.pinned = true; row.offer = offer.token; row.can_join = offer.enabled;
+                        if offer.token > 0 { actions += 1; }
+                    }
+                    row
+                }).collect(), |a,b| a.token == b.token && a.pinned==b.pinned && a.offer==b.offer && a.can_join==b.can_join));
+        view.set_action_count(actions);
     }
     view.set_incoming_title(panel.incoming_title.as_str().into());
     view.set_accept_label(panel.accept_label.as_str().into());
     view.set_incoming_failure(panel.incoming_failure.as_str().into());
-    if previous.is_none_or(|old| old.incoming != panel.incoming) {
+    if previous.is_none_or(|old| old.incoming != panel.incoming || old.friend_invites != panel.friend_invites) {
         view.set_incoming(ModelRc::new(VecModel::from(
             panel
                 .incoming
                 .iter()
+                .filter(|offer| !panel.friend_invites.values().any(|pin|pin.token==offer.token))
                 .map(|offer| IncomingRow {
                     token: offer.token,
                     title: offer.title.as_str().into(),
@@ -2031,6 +2168,21 @@ fn apply_panel(view: &GuideView, panel: &Panel, previous: Option<&Panel>) {
         }).collect::<Vec<_>>())));
     }
     view.set_cancel_label(panel.cancel_label.as_str().into());
+    if previous.is_none_or(|old| old.game_dialog != panel.game_dialog || old.friend_pictures != panel.friend_pictures) {
+        let empty = GameDialog::default();
+        let dialog = panel.game_dialog.as_ref().unwrap_or(&empty);
+        view.set_game_request(dialog.id.as_str().into());
+        view.set_game_heading(dialog.heading.as_str().into());
+        view.set_game_prompt(dialog.prompt.as_str().into());
+        view.set_game_subtitle(dialog.subtitle.as_str().into());
+        view.set_game_search_label(dialog.search.as_str().into());
+        view.set_game_confirm(dialog.confirm.as_str().into());
+        view.set_game_enabled(dialog.enabled);
+        view.set_game_valid(dialog.valid);
+        view.set_game_choices(ModelRc::new(VecModel::from(dialog.people.iter().map(|(index, person, selected)| GameChoice {
+            index: *index, person: roster(person, &panel.friend_pictures, 34), selected: *selected,
+        }).collect::<Vec<_>>())));
+    }
     view.set_outgoing_failure(panel.outgoing_failure.as_str().into());
     if previous.is_none_or(|old| old.recipients != panel.recipients) {
         view.set_recipients(ModelRc::new(VecModel::from(
@@ -2099,6 +2251,12 @@ fn apply_panel(view: &GuideView, panel: &Panel, previous: Option<&Panel>) {
     } else {
         view.set_messages(ModelRc::default());
         view.set_sending(false);
+    }
+    let pinned = |p:&Panel| p.friend_invites.values().any(|r| r.token == panel.reveal_invite);
+    if panel.reveal_invite > 0 && panel.incoming.iter().any(|r| r.token == panel.reveal_invite)
+        && previous.is_none_or(|old| old.reveal_epoch != panel.reveal_epoch || pinned(old) != pinned(panel)
+            || !old.incoming.iter().any(|r|r.token == panel.reveal_invite)) {
+        view.invoke_reveal_invitation(pinned(panel));
     }
 }
 
@@ -2241,6 +2399,10 @@ fn scene(mailbox: &Arc<Mutex<Mailbox>>, side: Side) -> Result<Scene> {
         }
     });
     let submit = mailbox.clone();
+    let search = mailbox.clone();
+    view.on_game_search(move |id, text| push_action(&search, Action::GameSearch(id.into(), text.chars().take(128).collect())));
+    let pick = mailbox.clone();
+    view.on_game_pick(move |id, index| push_action(&pick, Action::GamePick(id.into(), index)));
     view.on_submit_outgoing(move |token, send| {
         push_action(&submit, Action::SubmitOutgoing(token, send))
     });
@@ -2291,13 +2453,13 @@ fn run(mailbox: &Arc<Mutex<Mailbox>>, side: Side, process: Option<GuideProcess>)
         close,
         compose,
     } = scene(mailbox, side)?;
-    if mailbox
-        .lock()
-        .map_err(|_| "Overlay owner is unavailable")?
-        .stopped
-    {
-        return Ok(());
-    }
+    let mut centered = {
+        let state = mailbox.lock().map_err(|_| "Overlay owner is unavailable")?;
+        if state.stopped {
+            return Ok(());
+        }
+        game_picker(state.update.as_ref())
+    };
     let surface = compositor.create_surface(&qh, ());
     let role = shell.get_layer_surface(
         &surface,
@@ -2311,10 +2473,10 @@ fn run(mailbox: &Arc<Mutex<Mailbox>>, side: Side, process: Option<GuideProcess>)
     let initial_bounds = registry.bounds(selected.as_ref().map(|(id, _)| *id));
     let mut desired = Placement::default();
     let mut placed = initial_bounds.map_or(desired, |b| desired.clamped(b, (WIDTH, HEIGHT)));
-    let (anchor, (top, right, bottom, left)) = placed.wayland(side);
+    let (anchor, (top, right, bottom, left)) = placed.wayland(side, centered);
     role.set_anchor(anchor);
     role.set_margin(top, right, bottom, left);
-    role.set_exclusive_zone(0);
+    role.set_exclusive_zone(if centered { -1 } else { 0 });
     // Opening the Guide deliberately focuses it while mapped, so ordinary
     // focus-bound game pointer locks can release. Unmapping returns focus.
     role.set_keyboard_interactivity(zwlr_layer_surface_v1::KeyboardInteractivity::Exclusive);
@@ -2336,13 +2498,14 @@ fn run(mailbox: &Arc<Mutex<Mailbox>>, side: Side, process: Option<GuideProcess>)
         pointer_position: None,
         drag_anchor: None,
         drag_delta: None,
-        movable: initial_bounds.is_some(),
+        movable: !centered && initial_bounds.is_some(),
         window,
         keyboard: None,
         keymap: None,
         keyboard_focused: false,
         wants_keyboard: false,
         cursor: Some(cursor),
+        notice_pointer: None,
         closed: false,
         dismiss: false,
         keyboard_entered: false,
@@ -2385,6 +2548,7 @@ fn run(mailbox: &Arc<Mutex<Mailbox>>, side: Side, process: Option<GuideProcess>)
                     .and_then(|p: &Panel| p.chat.as_ref())
                     .map(|c| c.token)
                 || panel.recipient.visit != previous.as_ref().map_or(0, |p| p.recipient.visit)
+                || panel.game_dialog.as_ref().map(|d| &d.id) != previous.as_ref().and_then(|p| p.game_dialog.as_ref().map(|d| &d.id))
             {
                 compose.set(false);
                 host.stop_typing();
@@ -2393,9 +2557,9 @@ fn run(mailbox: &Arc<Mutex<Mailbox>>, side: Side, process: Option<GuideProcess>)
             previous = Some(panel);
         }
         let chat = previous.as_ref().is_some_and(|panel| {
-            panel.chat.is_some() && !panel.party.open && panel.profile.is_none() && panel.party.input_note.is_none()
+            panel.game_dialog.is_none() && panel.chat.is_some() && !panel.party.open && panel.profile.is_none() && panel.party.input_note.is_none()
         });
-        let recipient = previous.as_ref().is_some_and(|p| p.recipient.visit > 0);
+        let recipient = previous.as_ref().is_some_and(|p| p.recipient.visit > 0 || p.game_dialog.is_some());
         let can_compose = (chat || recipient) && host.keymap.is_some() && host.keyboard_focused;
         if compose.replace(false) && can_compose {
             host.wants_keyboard = true;
@@ -2414,7 +2578,13 @@ fn run(mailbox: &Arc<Mutex<Mailbox>>, side: Side, process: Option<GuideProcess>)
         if let Some(layer) = host.layer.as_mut() {
             let requested_width = if chat { CHAT_WIDTH } else { WIDTH };
             let bounds = registry.bounds(selected.as_ref().map(|(id, _)| *id));
-            host.movable = bounds.is_some();
+            let changed = centered != game_picker(previous.as_ref());
+            if changed {
+                centered = !centered;
+                host.drag_anchor = None;
+                host.drag_delta = None;
+            }
+            host.movable = !centered && bounds.is_some();
             let size_changed = requested_width != layer.requested_width;
             if size_changed {
                 layer.requested_width = requested_width;
@@ -2428,9 +2598,13 @@ fn run(mailbox: &Arc<Mutex<Mailbox>>, side: Side, process: Option<GuideProcess>)
                 }
             }
             let next = bounds.map_or(placed, |b| desired.clamped(b, (requested_width, HEIGHT)));
-            if size_changed || next != placed {
+            if changed || size_changed || next != placed {
                 placed = next;
-                let (_, (top, right, bottom, left)) = placed.wayland(side);
+                let (anchor, (top, right, bottom, left)) = placed.wayland(side, centered);
+                if changed {
+                    layer.role.set_anchor(anchor);
+                    layer.role.set_exclusive_zone(if centered { -1 } else { 0 });
+                }
                 layer.role.set_margin(top, right, bottom, left);
                 layer.surface.commit();
             }
@@ -2807,6 +2981,77 @@ mod tests {
     }
 
     #[test]
+    fn game_invite_dark_dialog_renders_both_modes_and_routes_confirm_cancel() {
+        let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        slint::platform::set_platform(Box::new(SoftwarePlatform(window.clone()))).unwrap();
+        let view = GuideView::new().unwrap();
+        set_brand(&view);
+        window.set_size(PhysicalSize::new(WIDTH, HEIGHT));
+        view.show().unwrap();
+        let action = Rc::new(Cell::new(99));
+        let hit = action.clone();
+        view.on_game_pick(move |id,token| { assert_eq!(id,"test"); hit.set(token); });
+        let click = |x,y| {
+            let position = LogicalPosition::new(x,y);
+            for event in [WindowEvent::PointerMoved {position},
+                WindowEvent::PointerPressed {position,button: PointerEventButton::Left},
+                WindowEvent::PointerReleased {position,button: PointerEventButton::Left}] {
+                view.window().dispatch_event(event);
+            }
+            action.replace(99)
+        };
+        let lang = crate::i18n::Lang::new("en");
+        let mut panel = sample_panel();
+        panel.cancel_label = lang.t("ui.cancel_19766ed");
+        for (name,generic,valid) in [("invite",false,false),("invite-ready",false,true),("players",true,true),("invite-many",false,true)] {
+            let many=name=="invite-many";
+            panel.game_dialog=Some(GameDialog {
+                id:"test".into(), heading:lang.t(if generic {"native.choose_players"} else {"social.invite_to_game_1da866"}),
+                prompt:if generic {"Choose teammates for this round.".into()} else {String::new()},
+                subtitle:if generic {lang.t_values("native.player_limits",&[("count","2"),("min","1"),("max","3")])} else if many { lang.t_values("native.invite_count",&[("count","2")]) } else {lang.t("ui.friends_bd104d1")},
+                search:lang.t(if generic {"native.search_players_676cd67146"} else {"social.party_search_friends"}),
+                confirm:lang.t("native.picker_confirm"), enabled:true, valid,
+                people:[("River Fox","Online · In a lobby"),("Amber Coast","Online"),("Skyward","Last seen yesterday"),("Green Valley","Offline")].into_iter().enumerate().map(|(i,(name,presence))|
+                    (i as i32,Person {token:i as i32,name:name.into(),presence:presence.into(),online:i<2},valid && (i==0 || (generic || many) && i==2))).collect(),
+            });
+            apply_panel(&view,&panel,None);
+            view.set_can_compose(true);
+            view.window().dispatch_event(WindowEvent::PointerExited);
+            slint::platform::update_timers_and_animations();
+            if !generic { assert_eq!(click(90.,164.),0); }
+            assert_eq!(click(75.,HEIGHT as f32 - 40.),if valid {-2} else {99});
+            assert_eq!(click(WIDTH as f32 - 75.,HEIGHT as f32 - 40.),-1);
+            assert_eq!(click(WIDTH as f32 - 30.,30.),-1);
+        }
+    }
+
+    #[test]
+    fn friend_pin_overlay_render_and_hit_exact_targets() {
+        use slint::Model;
+        let window=MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        slint::platform::set_platform(Box::new(SoftwarePlatform(window.clone()))).unwrap();
+        let view=GuideView::new().unwrap();set_brand(&view);
+        window.set_size(PhysicalSize::new(WIDTH,HEIGHT));view.show().unwrap();
+        let mut panel=sample_panel();panel.people.clear();panel.invite_reason.clear();
+        for (i,name) in ["Lišák","Klára","ModrýBod","Jirka"].iter().enumerate(){
+            panel.people.push(Person {token:10+i as i32,name:name.to_string(),presence:if i<3 {"Online"}else{"Offline"}.into(),online:i<3});
+        }
+        panel.heading="Přátelé".into();panel.summary="3 online".into();panel.selected=11;panel.invite_label="Pozvat".into();
+        let lang=crate::i18n::Lang::new("cs");panel.accept_label=lang.t("native.join_fd30fe681b");
+        let offer=IncomingInvite {token:14400,title:"Fixture Game".into(),detail:"Zve tě do hry Fixture Game".into(),enabled:true};
+        panel.incoming.push(offer.clone());panel.friend_invites.insert(10,offer);
+        let clicked=Rc::new(Cell::new(0));let out=clicked.clone();view.on_accept_incoming(move|token|out.set(token));
+        let click=|x,y| {let position=LogicalPosition::new(x,y);view.window().dispatch_event(WindowEvent::PointerMoved{position});
+            view.window().dispatch_event(WindowEvent::PointerPressed{position,button:PointerEventButton::Left});
+            view.window().dispatch_event(WindowEvent::PointerReleased{position,button:PointerEventButton::Left});};
+        apply_panel(&view,&panel,None);assert_eq!(view.get_incoming().row_count(),0);
+        click(65.,177.);assert_eq!(clicked.get(),14400);
+        let old=panel.clone();panel.incoming.clear();let preview=panel.friend_invites.get_mut(&10).unwrap();
+        preview.token=0;preview.enabled=false;apply_panel(&view,&panel,Some(&old));
+        clicked.set(0);click(65.,131.);assert_eq!(clicked.get(),0);assert_eq!(view.get_action_count(),0);
+    }
+
+    #[test]
     fn native_overlay_friends_rows_paint_the_loaded_avatar_and_clear_it_on_change() {
         let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
         slint::platform::set_platform(Box::new(SoftwarePlatform(window.clone()))).unwrap();
@@ -3054,6 +3299,22 @@ mod tests {
                 Action::NewChat
             ]
         );
+    }
+
+    #[test]
+    fn guide_game_picker_wayland_preserves_other_placements() {
+        use zwlr_layer_surface_v1::Anchor;
+        let mut panel = Panel::default();
+        panel.recipient.visit = 1;
+        let p = Placement { edge: 82, top: 55 };
+        for side in [Side::Left, Side::Right] {
+            let normal = p.wayland(side, game_picker(Some(&panel)));
+            assert_ne!(normal.0, Anchor::empty());
+            panel.game_dialog = Some(GameDialog::default());
+            assert_eq!(p.wayland(side, game_picker(Some(&panel))), (Anchor::empty(), (0, 0, 0, 0)));
+            panel.game_dialog = None;
+            assert_eq!(p.wayland(side, game_picker(Some(&panel))), normal);
+        }
     }
 
     #[test]

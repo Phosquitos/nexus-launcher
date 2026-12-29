@@ -930,6 +930,26 @@ fn paint_social(ctrl: &mut Controller, ui: &App) {
         });
     }
     conversations.sort_by(|a,b| stamp(b).cmp(&stamp(a)));
+    // Promote the actual friend only in the normal Friends stream. Search,
+    // directories and recipient pickers own distinct models and ordering.
+    let mut pins = if merged && social.search.trim().is_empty() {
+        ctrl.friend_invitations(social.friends.iter().flat_map(|f| f.items("")).filter_map(|row|row.text("xuid")))
+    } else { Default::default() };
+    if pins.len() > 40 {
+        let visible = social.friends.iter().flat_map(|f| f.items("")).filter_map(|row|row.text("xuid"))
+            .filter(|id|pins.contains_key(*id)).take(40).collect::<std::collections::HashSet<_>>();
+        pins.retain(|id,_|visible.contains(id.as_str()));
+    }
+    let mut pinned_chats = std::collections::HashMap::new();
+    conversations.retain(|row| {
+        if row.text("type")==Some("OneToOne") && row.items("participants").len()==1 {
+            if let Some(peer)=row.items("participants")[0].as_str().filter(|peer|pins.contains_key(*peer)) {
+                pinned_chats.entry(peer).or_insert(row.text("id").unwrap_or(""));
+                return false;
+            }
+        }
+        true
+    });
     conversations.truncate(40);
     let covered = conversations.iter().filter(|row| row.text("type") == Some("OneToOne") && row.items("participants").len() == 1)
         .filter_map(|row| row.items("participants")[0].as_str()).collect::<std::collections::HashSet<_>>();
@@ -937,11 +957,16 @@ fn paint_social(ctrl: &mut Controller, ui: &App) {
     let remote = !social.choosing_chat && social.search.trim().is_empty() && social.lists.list != crate::controller::people_controller::List::Friends;
     let shown_people = if remote { social.lists.rows.as_ref() } else if social.search.trim().is_empty() { social.friends.as_ref() } else { social.people.as_ref() };
     if let Some(friends) = shown_people {
-        for (index, friend) in friends.items("").iter().filter(|row| !merged || !row.text("xuid").is_some_and(|id| covered.contains(id)))
-            .enumerate().take(if remote { 100 } else { 40 }) {
+        let mut ordered:Vec<_> = friends.items("").iter().filter(|row| !merged || !row.text("xuid").is_some_and(|id| covered.contains(id))).collect();
+        if !pins.is_empty() { ordered.sort_by_key(|row| !row.text("xuid").is_some_and(|id|pins.contains_key(id))); }
+        for (index, friend) in ordered.into_iter().enumerate().take(if remote { 100 } else { 40 }) {
+            let peer = friend.text("xuid").unwrap_or("");
+            let invite = pins.remove(peer);
             let (gamertag, suffix) = crate::domain::util::split_gamertag(friend.text("gamertag").unwrap_or(""));
             let image = ctrl.peek_avatar(friend.text("avatarUrl"));
             people.push(crate::generated::SocialPerson {
+                pinned: invite.is_some(), invite: invite.unwrap_or_default(),
+                conversation: pinned_chats.get(peer).copied().unwrap_or("").into(),
                 xuid: friend.text("xuid").unwrap_or("").into(),
                 initial: row_initial(&gamertag).into(),
                 gamertag: gamertag.into(),
@@ -958,7 +983,10 @@ fn paint_social(ctrl: &mut Controller, ui: &App) {
         }
     }
     ui.set_social_people_count(if merged && people.is_empty() && !conversations.is_empty() { Default::default() } else { people.len().to_string().into() });
-    ui.set_social_people(sync_control_rows(ui.get_social_people(),people,|a,b| a.xuid == b.xuid));
+    let same_operation = ui.get_social_invite_operation().as_str() == snapshot.child("gameOperation").and_then(|op|op.text("id")).unwrap_or("");
+    ui.set_social_people(sync_control_rows(ui.get_social_people(),people,|a,b| (!a.pinned || same_operation)
+        && a.xuid == b.xuid && a.pinned == b.pinned && a.conversation == b.conversation
+        && a.invite.id == b.invite.id && a.invite.enabled == b.invite.enabled));
     ctrl.paint_incoming_invites(ui);
     ctrl.paint_runtime_invite_picker(ui);
 

@@ -103,14 +103,22 @@ export component PersonRow inherits Rectangle {
         initial: person.initial;
         online: person.online;
     }
-    VerticalLayout {
+    if person.pinned && person.reason == "": Rectangle {
+        x: 64px; y: 12px; height: 48px;
+        width: parent.width - (person.party-id > 0 ? 154px : 114px);
+        Text { y: 3px; width: parent.width; height: 20px; vertical-alignment: center;
+            text: person.gamertag + person.suffix; color: #ffffff; font-size: 14px; font-weight: 700; overflow: elide; }
+        Text { y: 24px; width: parent.width; height: 21px; vertical-alignment: center;
+            text: person.invite.detail; color: Tokens.social-muted; font-size: 14px; overflow: elide; }
+    }
+    if !person.pinned || person.reason != "": VerticalLayout {
         x: 64px;
         width: parent.width - (person.party-id > 0 ? 170px : 116px);
         height: self.preferred-height;
         y: (parent.height - self.height) / 2;
         spacing: 4px;
         Text { text: person.gamertag + person.suffix; color: #ffffff; font-size: 14px; font-weight: 700; overflow: elide; }
-        Text { text: person.presence; color: Tokens.social-muted; font-size: 14px; overflow: elide; }
+        Text { text: person.pinned ? person.invite.detail : person.presence; color: Tokens.social-muted; font-size: 14px; overflow: elide; }
         Text { visible: person.reason != ""; text: person.reason; color: Tokens.social-muted; font-size: 12px; overflow: elide; }
     }
     if person.party-id > 0: SocialRowAction {
@@ -193,7 +201,7 @@ component ChatInviteCard inherits Rectangle {
     Text { x: 16px; y: 29px; width: parent.width - 32px; text: root.invite.title; color: #ffffff; font-size: 17px; font-weight: 650; overflow: elide; }
     if root.invite.id != "": SecondaryButton { x: 16px; y: 55px; label: root.join-label; focus-id: root.invite.focus-id; enabled: root.invite.enabled;
         clicked => { root.join-game(root.invite.id); } }
-    if root.invite.id == "": Text { x: 16px; y: 62px; width: parent.width - 32px; text: root.start-game-hint; color: Tokens.social-muted; font-size: 13px; overflow: elide; }
+    if root.invite.id == "": Text { x: 16px; y: 62px; width: parent.width - 32px; text: root.invite.preview-hint != "" ? root.invite.preview-hint : root.start-game-hint; color: Tokens.social-muted; font-size: 13px; overflow: elide; }
 }
 
 export component ChatView inherits Rectangle {
@@ -1140,6 +1148,27 @@ export component SocialPanel inherits Rectangle {
                     width: list-people-rows.visible-width - 32px;
                     height: self.preferred-height;
                     spacing: 0px;
+                    for person in root.people: Rectangle {
+                        height: !person.pinned ? 0px : person.invite.id == "" ? 79px : 121px;
+                        if person.pinned: Rectangle {
+                            x: 0px; y: 0px; width: parent.width; height: parent.height - 7px; background: #30343a;
+                            border-width: 1px; border-radius: 9px; border-color: #00cc6a;
+                            PersonRow {
+                                x: 0px; y: 0px; width: parent.width; height: 68px;
+                                person: person; actions-label: root.row-actions-label; party-label: root.profile-party-label;
+                                opened => { if person.conversation != "" { root.conversation-opened(person.conversation,person.xuid); } else { root.person-opened(person.xuid); } }
+                                menu => { root.person-menu(person.xuid); }
+                                party => { root.prepare-row-party(person.xuid); }
+                            }
+                            if person.invite.id != "": PrimaryButton {
+                                x: 10px; y: 69px; width: parent.width - 20px; control-height: 36px; label-size: 13px;
+                                label: root.invite-accept; enabled: person.invite.enabled; focus-id: person.invite.focus-id;
+                                accessible-role: button; accessible-label: self.label;
+                                accessible-action-default => { if self.enabled { root.accept-invite(person.invite.id); } }
+                                clicked => { root.accept-invite(person.invite.id); }
+                            }
+                        }
+                    }
                     for row in (root.stream-visible ? root.inbox : []): InboxRow {
                         conversation: row; actions-label: root.row-actions-label; party-label: root.profile-party-label;
                         opened => { root.conversation-opened(row.id, row.peer); }
@@ -1221,13 +1250,16 @@ export component SocialPanel inherits Rectangle {
                             text: root.invite-failure; color: Tokens.social-muted; font-size: 13px; wrap: word-wrap;
                         }
                     }
-                    for person[i] in root.people : PersonRow {
-                        person: person;
-                        actions-label: root.row-actions-label;
-                        party-label: root.profile-party-label;
-                        opened => { root.person-opened(person.xuid); }
-                        menu => { root.person-menu(person.xuid); }
-                        party => { root.prepare-row-party(person.xuid); }
+                    for person[i] in root.people : Rectangle {
+                        height: person.pinned ? 0px : 72px;
+                        if !person.pinned: PersonRow {
+                            width: parent.width; person: person;
+                            actions-label: root.row-actions-label;
+                            party-label: root.profile-party-label;
+                            opened => { root.person-opened(person.xuid); }
+                            menu => { root.person-menu(person.xuid); }
+                            party => { root.prepare-row-party(person.xuid); }
+                        }
                     }
                     if root.people-list-status != "": Text {
                         text: root.people-list-status; color: Tokens.social-muted; font-size: 14px; wrap: word-wrap;

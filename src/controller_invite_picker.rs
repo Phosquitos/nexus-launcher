@@ -4,7 +4,9 @@ use super::{
     game_invite_controller::{game_title, owner, Owner},
     App, Controller, Fields, Json, PickerState, Value, Wire,
 };
-use crate::core_game_invite::{valid_id, CANCEL, CHOOSE};
+use crate::core_game_invite::{valid_id, CANCEL, CHOOSE, PLAYERS};
+#[path = "controller_invite_dialog.rs"]
+mod dialog;
 use serde_json::json;
 use std::collections::HashMap;
 
@@ -16,13 +18,17 @@ const FAILURE: &str = "ui.the_invitation_could_not_be_processed_check_that_0e251
 
 struct Request {
     id: String,
+    players: Option<dialog::Players>,
+    many: bool,
+    outcome: Option<(f64, f64, f64)>,
+    query: String,
     phase: String,
     choice: Option<String>,
     committed: Option<&'static str>,
 }
 impl Request {
     fn choosing(&self) -> bool {
-        self.phase == "choosing" && self.committed.is_none()
+        matches!(self.phase.as_str(), "choosing" | "players") && self.committed.is_none()
     }
 }
 #[derive(Default)]
@@ -30,6 +36,8 @@ pub(super) struct RuntimeInvitePicker {
     owner: Option<Owner>,
     rows: Vec<Request>,
     reveal: bool,
+    opening: Option<std::time::Instant>,
+    visible: Option<String>,
     pending: Option<(String, String, &'static str)>,
     failed: bool,
     friends: Option<Json>,
@@ -58,7 +66,7 @@ impl Controller {
                     let Some(phase) = row.text("phase").filter(|phase| {
                         matches!(
                             *phase,
-                            "choosing" | "sending" | "sent" | "failed" | "cancelled"
+                            "choosing" | "players" | "sending" | "sent" | "failed" | "cancelled"
                         )
                     }) else {
                         continue;
@@ -70,15 +78,24 @@ impl Controller {
                         if let Some(index) = state.rows.iter().position(|row| row.id == id) {
                             state.rows.remove(index)
                         } else {
-                            state.reveal |= phase == "choosing";
+                            state.reveal |= matches!(phase, "choosing" | "players");
                             Request {
                                 id: id.into(),
+                                players: (phase == "players").then(|| dialog::Players::new(row)),
+                                many: row.flag("many") == Some(true),
+                                outcome: None,
+                                query: String::new(),
                                 phase: String::new(),
                                 choice: None,
                                 committed: None,
                             }
                         };
+                    if view.players.is_some() != (phase == "players") { continue; }
                     view.phase = phase.into();
+                    view.outcome = match (row.number("accepted"), row.number("attempted"), row.number("total")) {
+                        (Some(a), Some(n), Some(t)) if view.many && matches!(phase,"sent"|"failed") => Some((a,n,t)),
+                        _ => None,
+                    };
                     if phase != "choosing" {
                         view.choice = None;
                         view.committed = None;
@@ -108,16 +125,61 @@ impl Controller {
     }
 
     pub(crate) fn advance_runtime_invite_picker(&mut self, ui: &App, wire: &Wire) -> bool {
-        if !self.runtime_picker_supported() {
+        self.advance_picker_with(ui, wire, Self::open_picker_guide)
+    }
+
+    pub(super) fn advance_picker_with(&mut self, ui: &App, wire: &Wire, open: impl FnOnce(&mut Self, &App)) -> bool {
+        let owned = self.guide.as_ref().is_some_and(|g| g.picker_owned);
+        if !self.runtime_picker_supported() || !self.runtime_invites.rows.iter().any(Request::choosing) {
+            self.runtime_invites.opening = None;
+            self.runtime_invites.visible = None;
+            self.runtime_invites.reveal = false;
+            if owned && self.guide_open() {
+                self.stop_guide();
+                self.paint(ui);
+            }
             return false;
         }
-        if !std::mem::take(&mut self.runtime_invites.reveal)
-            || !self.runtime_invites.rows.iter().any(Request::choosing)
-        {
+        if let Some(id) = self.runtime_invites.visible.take() {
+            if self.guide_open() {
+                self.runtime_invites.visible = self.runtime_invites.rows.iter().find(|r| r.choosing()).map(|r| r.id.clone());
+            } else if self.runtime_request_can_act(&id) {
+                // Back/close while an actual dialog was on screen is a cancel,
+                // not permission to send or to focus the desktop instead.
+                self.dialog_action(ui, wire, &id, -1);
+                self.runtime_invites.reveal = self.runtime_invites.rows.iter().any(|r| r.id != id && r.choosing());
+                return false;
+            }
+        }
+        let fresh = std::mem::take(&mut self.runtime_invites.reveal);
+        if !fresh && self.runtime_invites.opening.is_none() {
             return false;
+        }
+        if self.runtime_invites.opening.is_none() && self.guide.is_none() && self.guide_enabled() {
+            open(self, ui);
         }
         if self.guide_mapped() {
+            self.runtime_invites.opening = None;
+            self.runtime_invites.visible = self.runtime_invites.rows.iter().find(|r| r.choosing()).map(|r| r.id.clone());
             self.load_runtime_picker_friends(ui, wire);
+            return false;
+        }
+        // A worker is not a visible surface yet. Try only once per reveal;
+        // a failed map must still leave the original request reachable.
+        if self.guide_open() {
+            let started = self.runtime_invites.opening.get_or_insert_with(std::time::Instant::now);
+            if started.elapsed() < std::time::Duration::from_secs(5) {
+                return false;
+            }
+            if owned {
+                self.stop_guide();
+            }
+        }
+        self.runtime_invites.opening = None;
+        if let Some(id) = self.runtime_invites.rows.iter().find(|r| r.choosing() && r.players.is_some()).map(|r| r.id.clone()) {
+            // The desktop invitation form cannot express caller constraints.
+            self.dialog_action(ui, wire, &id, -1);
+            self.runtime_invites.reveal = self.runtime_invites.rows.iter().any(|r| r.id != id && r.choosing());
             return false;
         }
         self.show_invite_friends(ui, wire);
@@ -234,7 +296,7 @@ impl Controller {
         let placeholder = self.lang.t("friends.friend");
         if self.runtime_picker_supported() {
             let title = game_title(&self.snapshot).unwrap_or("");
-            for (index, row) in self.runtime_invites.rows.iter().enumerate() {
+            for (index, row) in self.runtime_invites.rows.iter().filter(|r| r.players.is_none()).enumerate() {
                 let phase = row.committed.unwrap_or(&row.phase);
                 let phase_label = match phase {
                     "choosing" => "ui.choose_a_friend_below_then_send_an_invitation_27e80a3",
@@ -250,7 +312,10 @@ impl Controller {
                 rows.push(crate::generated::RuntimePickerRow {
                     id: row.id.as_str().into(),
                     title: title.into(),
-                    phase: self.lang.t(phase_label).into(),
+                    phase: match row.outcome {
+                        Some((a,n,t)) => self.lang.t_values("native.invite_outcome", &[("accepted",&a.to_string()),("attempted",&n.to_string()),("total",&t.to_string())]),
+                        None => self.lang.t(phase_label),
+                    }.into(),
                     choosing: row.choosing(),
                     enabled,
                     can_choose: enabled && !options.is_empty(),
@@ -296,6 +361,7 @@ impl Controller {
             && !ui.get_social_in_detail()
             && self.current_input_scope(ui).starts_with("social:")
             && self.runtime_request_can_act(id)
+            && self.runtime_invites.rows.iter().any(|r| r.id == id && r.players.is_none())
     }
     fn runtime_request_can_act(&self, id: &str) -> bool {
         self.runtime_picker_supported()
@@ -341,7 +407,7 @@ impl Controller {
         self.stage_runtime_choice(ui, id, value, label);
     }
     pub(super) fn stage_runtime_choice(&mut self, ui: &App, id: &str, value: &str, label: bool) {
-        if !self.runtime_request_can_act(id) {
+        if !self.runtime_request_can_act(id) || self.runtime_invites.rows.iter().any(|r| r.id == id && r.players.is_some()) {
             return;
         }
         let options = self.recipient_options();
@@ -372,7 +438,7 @@ impl Controller {
         self.submit_runtime_choice(ui, wire, id, invite);
     }
     pub(super) fn submit_runtime_choice(&mut self, ui: &App, wire: &Wire, id: &str, invite: bool) {
-        if !self.runtime_request_can_act(id) {
+        if !self.runtime_request_can_act(id) || self.runtime_invites.rows.iter().any(|r| r.id == id && r.players.is_some()) {
             return;
         }
         let owner = self.runtime_invites.owner.as_ref().unwrap();
@@ -387,10 +453,8 @@ impl Controller {
             else {
                 return;
             };
-            if !self
-                .recipient_options()
-                .iter()
-                .any(|(key, _)| key == recipient)
+            let options = self.recipient_options();
+            if recipient.len() > 8192 || !recipient.split(',').all(|peer| options.iter().any(|(key, _)| key == peer))
             {
                 return;
             }
