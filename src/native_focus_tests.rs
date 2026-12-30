@@ -1829,18 +1829,24 @@ fn compiled_scene_routes_actual_select_hit_to_its_original_callback(){
  // Notification-state.ts semantics: exact update/version ack, incoming IDs only
  // once the selected conversation is actually visible, never merely on click.
  ctrl.borrow_mut().apply_snapshot(&ui,&serde_json::json!({"auth":{"player":"notice-fixture"},"settings":{"firstRunCompleted":true},"games":[{"id":"scene-game","title":"Inert scene game","path":"/unexecuted/scene-game","installState":"ready"}],"gameUpdates":{"scene-game":{"available":true,"latestVersion":"2"}}}));ctrl.borrow_mut().intent(&ui,&wire,"native-scene-fixture",&crate::domain::connection::Connection::Ready,"notifications-toggle","","");frame();assert_eq!(ui.get_unread_count(),1);let row=ui.get_notices().row_data(0).unwrap();assert_eq!(row.target,"scene-game");ctrl.borrow_mut().focus_moved(&ui,row.focus_id);let generation=ctrl.borrow().paint_generation;let rect=ctrl.borrow().activation_rect(row.focus_id,generation,&ui).unwrap();crate::app::activate_scene_control(&ui,row.focus_id,rect);assert_eq!(ctrl.borrow().detail.id,"scene-game");assert!(!ui.get_notifications_open());assert_eq!(ui.get_unread_count(),0);ctrl.borrow_mut().pad_action(&ui,&wire,crate::input::PadAction::Back);frame();
- {let mut c=ctrl.borrow_mut();c.notifications.inbox=Some(crate::domain::json::Json::from_value(&serde_json::json!([{"type":"OneToOne","participants":["1234567890123456"],"unread":true,"lastMessage":{"id":"notice-message-1"},"gamertag":"Inert notice peer"}])));c.paint(&ui);}ctrl.borrow_mut().intent(&ui,&wire,"native-scene-fixture",&crate::domain::connection::Connection::Ready,"notifications-toggle","","");frame();let row=ui.get_notices().row_data(0).unwrap();assert_eq!(row.kind,"message");ctrl.borrow_mut().focus_moved(&ui,row.focus_id);let generation=ctrl.borrow().paint_generation;let rect=ctrl.borrow().activation_rect(row.focus_id,generation,&ui).unwrap();crate::app::activate_scene_control(&ui,row.focus_id,rect);assert!(ui.get_social_open());assert_eq!(ctrl.borrow().social.selected.as_deref(),Some("1234567890123456"));assert_eq!(ui.get_unread_count(),1,"Opening a notice must NOT acknowledge unseen incoming messages");ctrl.borrow_mut().social.conversation=Some(crate::domain::json::Json::from_value(&serde_json::json!([{"id":"notice-message-1","text":"Inert incoming message"}])));ctrl.borrow_mut().advance_notifications(&ui,&wire,false,true);assert_eq!(ui.get_unread_count(),1);
+ {let mut c=ctrl.borrow_mut();c.notifications.inbox=Some(crate::domain::json::Json::from_value(&serde_json::json!([{"type":"OneToOne","participants":["1234567890123456"],"unread":true,"lastMessage":{"id":"notice-message-1","sender":"1234567890123456","mine":false},"gamertag":"Inert notice peer"}])));c.paint(&ui);}ctrl.borrow_mut().intent(&ui,&wire,"native-scene-fixture",&crate::domain::connection::Connection::Ready,"notifications-toggle","","");frame();
+  assert!(ui.get_notices().iter().all(|n|n.kind!="message"));assert_eq!(ui.get_unread_count(),0);
+  assert_eq!(ui.get_unread_message_peers().row_count(),1);
+  ctrl.borrow_mut().intent(&ui,&wire,"native-scene-fixture",&crate::domain::connection::Connection::Ready,"notifications-close","","");
+  {let mut c=ctrl.borrow_mut();c.social_open=true;c.social.identity=c.notifications.account.clone();c.social.inbox=c.notifications.inbox.clone();
+   c.intent(&ui,&wire,"native-scene-fixture",&crate::domain::connection::Connection::Ready,"social-open-chat","1234567890123456","");}
+  assert!(ui.get_social_open());assert_eq!(ctrl.borrow().social.selected.as_deref(),Some("1234567890123456"));assert_eq!(ui.get_unread_message_peers().row_count(),1,"Opening the bell or an unloaded chat must NOT acknowledge unseen incoming messages");ctrl.borrow_mut().social.conversation=Some(crate::domain::json::Json::from_value(&serde_json::json!([{"id":"notice-message-1","text":"Inert incoming message"}])));ctrl.borrow_mut().advance_notifications(&ui,&wire,false,true);assert_eq!(ui.get_unread_message_peers().row_count(),1);
   while request_frames.try_recv().is_ok(){}
   {let mut c=ctrl.borrow_mut();c.implemented.push("xbox-social-inbox".into());c.notifications.next=None;}
-  ctrl.borrow_mut().advance_notifications(&ui,&wire,true,false);assert_eq!(ui.get_unread_count(),1,"Alt-Tab must not acknowledge a visible but unfocused chat");
+  ctrl.borrow_mut().advance_notifications(&ui,&wire,true,false);assert_eq!(ui.get_unread_message_peers().row_count(),1,"Alt-Tab must not acknowledge a visible but unfocused chat");
   let pending=request_frames.try_recv().expect("Unfocused visible windows can still refresh the inbox");
   let pending:serde_json::Value=serde_json::from_slice(&pending[4..]).unwrap();assert_eq!(pending["method"],"xbox-social-inbox");assert_eq!(pending["args"],serde_json::json!([]));
   let pending=pending["id"].as_str().unwrap();wire.complete_request(pending);ctrl.borrow_mut().response(&ui,&wire,pending,false,&serde_json::Value::Null,None);
-  ui.set_shutdown_pending(true);ctrl.borrow_mut().advance_notifications(&ui,&wire,true,true);assert_eq!(ui.get_unread_count(),1);ui.set_shutdown_pending(false);
+  ui.set_shutdown_pending(true);ctrl.borrow_mut().advance_notifications(&ui,&wire,true,true);assert_eq!(ui.get_unread_message_peers().row_count(),1);ui.set_shutdown_pending(false);
   {let mut c=ctrl.borrow_mut();c.dialog=Some(DialogState{kind:"fixture".into(),target:String::new(),title:"Covering dialog".into(),detail:String::new(),cancel:"Close".into(),confirm:None,danger:None,busy:false});c.paint(&ui);}
-  ctrl.borrow_mut().advance_notifications(&ui,&wire,true,true);assert_eq!(ui.get_unread_count(),1,"A covered chat is not visible to the user");
+  ctrl.borrow_mut().advance_notifications(&ui,&wire,true,true);assert_eq!(ui.get_unread_message_peers().row_count(),1,"A covered chat is not visible to the user");
   {let mut c=ctrl.borrow_mut();c.dialog=None;c.paint(&ui);}
-  ctrl.borrow_mut().advance_notifications(&ui,&wire,true,true);assert_eq!(ui.get_unread_count(),0);
+  ctrl.borrow_mut().advance_notifications(&ui,&wire,true,true);assert_eq!(ui.get_unread_message_peers().row_count(),0);
   ctrl.borrow_mut().advance_notifications(&ui,&wire,true,true);assert_eq!(ctrl.borrow().notifications.reads.iter().filter(|key|key.contains("notice-message-1")).count(),1);ctrl.borrow_mut().pad_action(&ui,&wire,crate::input::PadAction::Back);ctrl.borrow_mut().pad_action(&ui,&wire,crate::input::PadAction::Back);
   // The launch detail has no redundant log buttons; only a reviewed game report can open its folder.
   let (_log_fixture,log_profile,log_data)=crate::core_diagnostics::retained::fixture();
@@ -10580,21 +10586,27 @@ fn compiled_notifications_and_game_popup() {
         data["gameUpdates"][id]=json!({"available":true,"latestVersion":format!("1.{i}.124.0")});
     }
     c.apply_snapshot(&ui,&data);
-    let sender="1234567890123456";
-    let inbox=json!([{"type":"OneToOne","participants":[sender],"unread":true,"lastMessage":{"id":"a"},"gamertag":"Raven"},
-        {"type":"OneToOne","participants":["1234567890123458"],"unread":true,"lastMessage":{"id":"b"},"gamertag":"Mira North"}]);
+    for (count, name) in [(0,"zero"),(1,"one"),(9,"nine"),(10,"many")] {
+        let rows = (0..count).map(|i| {
+            let peer = (1000+i).to_string();
+            json!({"id":format!("chat-{i}"),"type":"OneToOne","participants":[peer],"unread":true,
+                "lastMessage":{"id":"a","sender":peer,"mine":false}})
+        }).collect::<Vec<_>>();
+        c.notifications.inbox=Some(Json::from_value(&json!(rows)));
+        c.paint(&ui);frame(name);
+        assert_eq!(ui.get_unread_conversations(), count);
+        assert_eq!(ui.get_unread_count(), 8);
+    }
+    let inbox=json!([{"type":"OneToOne","participants":["1234567890123456"],"unread":true,"lastMessage":{"id":"a","sender":"1234567890123456","mine":false}},
+        {"type":"OneToOne","participants":["1234567890123458"],"unread":true,"lastMessage":{"id":"b","sender":"1234567890123458","mine":false}}]);
     c.notifications.inbox=Some(Json::from_value(&inbox));
-    c.notifications.friends=Some(Json::from_value(&json!([{"xuid":"1234567890123457","gamertag":"Raven","avatarUrl":"fixture:other"},
-        {"xuid":sender,"gamertag":"Raven","avatarUrl":"fixture:peer"}])));
-    c.images().insert_fixture("nexus-thumb:nexus-avatar:fixture:other".into(),texture(24));
     c.notifications_open=true; c.paint(&ui);
     let row=|i|ui.get_notices().row_data(i).unwrap();
-    assert!(!row(0).loaded); assert_eq!(ui.get_message_count(),2);
-    c.images().insert_fixture("nexus-thumb:nexus-avatar:fixture:peer".into(),texture(60));
-    c.notifications.reads=ui.get_notices().iter().skip(6).map(|r|r.key.to_string()).collect();
+    assert!(ui.get_notices().iter().all(|n|n.kind=="update"));assert_eq!(ui.get_unread_message_peers().row_count(),2);
+    c.notifications.reads=ui.get_notices().iter().skip(4).map(|r|r.key.to_string()).collect();
     c.paint_artwork(&ui);frame("notifications");
-    assert_eq!(row(0).picture.size().width,60); assert!(!row(1).loaded);
-    assert!(row(2).loaded && !row(9).loaded && !row(9).unread); assert_eq!(ui.get_unread_count(),6);
+    assert!(row(0).loaded && !row(7).loaded && !row(7).unread);assert_eq!(ui.get_unread_count(),4);
+    assert_eq!(ui.get_unread_message_peers().row_count(),2);let next=row(1).key;
     let events=Rc::new(RefCell::new(Vec::new())); let out=events.clone();
     ui.on_intent(move|a,k,v|out.borrow_mut().push((a.to_string(),k.to_string(),v.to_string())));
     let click=|id| {
@@ -10608,10 +10620,15 @@ fn compiled_notifications_and_game_popup() {
     assert_eq!(click(first.focus_id).0,"notice-pick");
     let (a,k,v)=click(first.dismiss_id); assert_eq!(a,"notice-dismiss");assert_eq!(k,first.key.as_str());
     c.intent(&ui,&wire,"fixture",&Ready,&a,&k,&v); assert!(ui.get_notifications_open() && !ui.get_social_open());
-    assert_eq!(row(0).title,"Mira North");assert!(!row(0).loaded);
+    assert_eq!(row(0).key,next);assert_eq!(ui.get_unread_message_peers().row_count(),2);
+    c.intent(&ui,&wire,"fixture",&Ready,"notice-dismiss-all","","");
+    assert_eq!((ui.get_notices().row_count(),ui.get_unread_count()), (0,0));
+    assert_eq!(ui.get_unread_conversations(), 2);
+    c.notifications.viewed("1234567890123456", &Json::from_value(&json!([{"id":"a"}])));
+    c.paint(&ui);assert_eq!(ui.get_unread_conversations(), 1);
     data["auth"]["player"]=json!("Next"); c.apply_snapshot(&ui,&data);
-    c.notifications.inbox=Some(Json::from_value(&inbox)); c.notifications_open=true; c.paint(&ui);
-    assert!(!row(0).loaded,"a new owner must not inherit the previous friend's avatar");
+    assert_eq!(ui.get_unread_message_peers().row_count(),0);
+    assert!(c.notifications.inbox.is_none() && c.notifications.friends.is_none());
     c.notifications_open=false; c.paint(&ui);
     c.intent(&ui,&wire,"fixture",&Ready,"library-card-menu","1","645,226");
     assert!(ui.get_game_popup()); let menu=ui.get_menu_items();

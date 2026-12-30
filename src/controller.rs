@@ -4003,8 +4003,8 @@ impl Controller {
                 self.notifications.sync(&self.snapshot);
                 let Some(notice)=self.notifications.items(&self.snapshot).into_iter().find(|n|n.key==target)else{return;};
                 self.notifications_open=false;
-                 if notice.kind=="update"{if self.notifications.account.is_some(){self.notifications.remember([notice.key]);}self.intent(ui,wire,_profile,connection,"search-pick",&notice.target,"");}
-                else{if self.social.identity!=self.notifications.account{self.social=SocialState{identity:self.notifications.account.clone(),tab:"chats".into(),..SocialState::default()};}self.social.friends=self.notifications.friends.clone();self.social.inbox=self.notifications.inbox.clone();self.social_open=true;self.intent(ui,wire,_profile,connection,"social-open-chat",&notice.target,"");}
+                if self.notifications.account.is_some() { self.notifications.remember([notice.key]); }
+                self.intent(ui,wire,_profile,connection,"search-pick",&notice.target,"");
             }
             "notifications-close" => {
                 self.show_notifications(ui, wire, false);

@@ -8,7 +8,7 @@ import { ScrollView } from "std-widgets.slint";
 import { Tooltip } from "overlays.slint";
 import { Tokens } from "../tokens.slint";
 import { PrimaryButton, SecondaryButton, IconButton, Ring, Kind, Focus, Spinner, StatusDot, ProgressBar } from "../primitives.slint";
-import { GameArt, AccountAvatar, Gamerpic, Pill } from "../components.slint";
+import { GameArt, AccountAvatar, Pill } from "../components.slint";
 import { NavRow, RecentRow, Notice, QueuePreviewRow, SocialTab } from "../models.slint";
 
 // ---------------------------------------------------------------- sidebar
@@ -95,6 +95,18 @@ component QueueMeter inherits Rectangle {
         x: parent.width - self.width; width: self.preferred-width; height: parent.height;
         text: root.entry.marker; font-size: 10px; color: Tokens.muted; vertical-alignment: center;
     }
+}
+
+component UnreadBadge inherits Rectangle {
+    in property <int> unread-count;
+    visible: root.unread-count > 0;
+    width: max(19px, badge-text.preferred-width + 8px);
+    height: 19px;
+    border-radius: 9px;
+    background: Tokens.dark-selected;
+    border-width: 1px;
+    border-color: #272a30;
+    badge-text := Text { text: root.unread-count > 9 ? "9+" : root.unread-count; color: Tokens.dark-ink; font-size: 11px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
 }
 
 export component Sidebar inherits Rectangle {
@@ -193,18 +205,7 @@ export component Sidebar inherits Rectangle {
                 border-radius: 22px;
                 background: bell-area.has-hover ? Tokens.dark-hover : transparent;
                 Image { source: @image-url("../../assets/icons/bell.svg"); x: 12px; y: 12px; width: 19px; height: 19px; }
-                Rectangle {
-                    visible: root.unread-count > 0;
-                    x: parent.width - 20px;
-                    y: 3px;
-                    width: max(19px, badge-text.preferred-width + 8px);
-                    height: 19px;
-                    border-radius: 9px;
-                    background: Tokens.dark-selected;
-                    border-width: 1px;
-                    border-color: #272a30;
-                    badge-text := Text { text: root.unread-count > 9 ? "9+" : root.unread-count; color: Tokens.dark-ink; font-size: 11px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
-                }
+                UnreadBadge { x: parent.width - 20px; y: 3px; unread-count: root.unread-count; }
                 ring2 := Ring { id: root.bell-id; radius: parent.border-radius; }
                 bell-area := TouchArea { clicked => { Focus.request(root.bell-id, Kind.Button); root.bell-clicked(); } }
             }
@@ -439,12 +440,9 @@ export component QueuePreview inherits Rectangle {
 export component NotificationPanel inherits Rectangle {
     in property <[Notice]> notices;
     in property <int> unread;
-    in property <int> message-count;
-    in property <string> messages;
     in property <string> updates;
     in property <string> title;
     in property <string> empty;
-    in property <string> failed;
     in property <string> unsupported;
     in property <string> close-label;
     in property <int> close-id: 0;
@@ -458,7 +456,7 @@ export component NotificationPanel inherits Rectangle {
     callback closed;
 
     width: 468px;
-    height: max(96px, min(panel-max-height, header.height + (notices.length > 0 ? notice-rows.preferred-height + 16px : 48px) + (failed != "" ? 30px : 0px) + (unsupported != "" ? 30px : 0px)));
+    height: max(96px, min(panel-max-height, header.height + (notices.length > 0 ? notice-rows.preferred-height + 16px : 48px) + (unsupported != "" ? 30px : 0px)));
     background: #1c1e22;
     border-width: 1px;
     border-color: #404348;
@@ -507,7 +505,7 @@ export component NotificationPanel inherits Rectangle {
         }
     }
     Text {
-        visible: root.notices.length == 0 && root.failed == "" && root.unsupported == "";
+        visible: root.notices.length == 0 && root.unsupported == "";
         x: 16px;
         y: header.height + 8px;
         width: parent.width - 32px;
@@ -519,22 +517,22 @@ export component NotificationPanel inherits Rectangle {
     notice-list := ScrollView {
         PadScrollHook { layer: PadScrollLayer.notifications; advance(delta) => { notice-list.content-y = max(min(0px, notice-list.visible-height - notice-list.content-height), min(0px, notice-list.content-y - delta)); } }
         x: 8px; y: header.height + 8px; width: parent.width - 16px;
-        height: max(0px, parent.height - self.y - 8px - (root.failed != "" ? 30px : 0px) - (root.unsupported != "" ? 30px : 0px));
+        height: max(0px, parent.height - self.y - 8px - (root.unsupported != "" ? 30px : 0px));
         content-width: self.visible-width; content-height: notice-rows.preferred-height;
     notice-rows := VerticalLayout {
         width: notice-list.visible-width; height: self.preferred-height;
         spacing: 0px;
         for notice[i] in root.notices : entry := Rectangle {
-            private property <length> group-height: i == 0 || i == root.message-count ? 36px : 0px;
+            private property <length> group-height: i == 0 ? 36px : 0px;
             height: row.height + self.group-height;
             width: parent.width;
             if entry.group-height > 0px: Rectangle {
                 x: 16px; y: 0px; width: parent.width - 32px; height: entry.group-height;
                 section := Text { x: 0px; height: parent.height; width: min(self.preferred-width, parent.width - 48px);
-                    text: notice.kind == "message" ? root.messages : root.updates;
+                    text: root.updates;
                     color: #d1d4d7; font-size: 15px; font-weight: 650; vertical-alignment: center; overflow: elide; }
                 Text { x: section.width + 10px; height: parent.height; color: #acb0b7; font-size: 14px; vertical-alignment: center;
-                    text: notice.kind == "message" ? root.message-count : root.notices.length - root.message-count; }
+                    text: root.notices.length; }
             }
             row := Rectangle {
             y: entry.group-height;
@@ -542,15 +540,12 @@ export component NotificationPanel inherits Rectangle {
             width: parent.width;
             border-radius: 8px;
             background: notice-area.has-hover ? #35383d : transparent;
-            if notice.kind == "message" && notice.loaded: Gamerpic {
-                x: 16px; picture: notice.picture; loaded: true; gamerpic-size: 49px;
-            }
-            if notice.kind != "message" || !notice.loaded: Rectangle {
+            Rectangle {
                 x: 16px; width: 49px; height: 49px; clip: true;
-                border-radius: notice.kind == "message" ? 25px : 7px; background: #35383d;
+                border-radius: 7px; background: #35383d;
                 if notice.loaded: Image { source: notice.picture; width: 49px; height: 49px; image-fit: cover; }
                 if !notice.loaded: Image { width: 24px; height: 24px;
-                    source: notice.kind == "message" ? @image-url("../../assets/icons/circle-user-round.svg") : @image-url("../../assets/icons/arrow-down-to-line.svg"); }
+                    source: @image-url("../../assets/icons/arrow-down-to-line.svg"); }
             }
             notice-copy := VerticalLayout {
                 x: 79px;
@@ -562,7 +557,7 @@ export component NotificationPanel inherits Rectangle {
                 HorizontalLayout {
                     spacing: 6px;
                     Image { width: 15px; height: 15px; colorize: #acb0b7;
-                        source: notice.kind == "message" ? @image-url("../../assets/icons/message-circle.svg") : @image-url("../../assets/icons/arrow-down-to-line.svg"); }
+                        source: @image-url("../../assets/icons/arrow-down-to-line.svg"); }
                     Text { text: notice.detail; color: #acb0b7; font-size: 13px; wrap: word-wrap; horizontal-stretch: 1; }
                 }
             }
@@ -591,7 +586,6 @@ export component NotificationPanel inherits Rectangle {
         }
     }
     }
-    Text { visible: root.failed != ""; x: 16px; y: parent.height - (root.unsupported != "" ? 60px : 30px); width: parent.width - 32px; text: root.failed; color: Tokens.danger; font-size: 12px; wrap: word-wrap; }
     Text { visible: root.unsupported != ""; x: 16px; y: parent.height - 30px; width: parent.width - 32px; text: root.unsupported; color: Tokens.muted; font-size: 12px; wrap: word-wrap; }
 }
 
@@ -798,6 +792,7 @@ export component Topbar inherits Rectangle {
 // ----------------------------------------------------- social drawer toggle
 
 export component HeaderAction inherits Rectangle {
+    in property <int> unread;
     in property <string> label;
     in property <int> focus-id: Focus.pad ? 1065 : 1060;
     // Re-publish even when an input handoff does not change the bounds.
@@ -814,6 +809,7 @@ export component HeaderAction inherits Rectangle {
     border-color: ring.active ? white : #ffffff28;
     Image { visible: !root.busy; opacity: root.enabled ? 1 : 0.45; source: root.icon; width: 22px; height: 22px; }
     if busy: Spinner { spinner-size: 20px; }
+    UnreadBadge { x: parent.width - self.width; y: 0px; unread-count: root.unread; }
     ring := Ring { id: root.focus-id; enabled: root.enabled && !root.busy; radius: 26px; }
     hit := TouchArea { enabled: root.enabled && !root.busy; clicked => { Focus.request(root.focus-id, Kind.Button); root.clicked(); } }
     if hit.has-hover || ring.active: Rectangle {
@@ -824,6 +820,7 @@ export component HeaderAction inherits Rectangle {
 }
 
 export component SocialToggle inherits Rectangle {
+    in property <int> unread;
     in property <bool> open;
     in property <string> label;
     in property <int> focus-id: 0;
@@ -839,6 +836,7 @@ export component SocialToggle inherits Rectangle {
     Image { source: @image-url("../../assets/icons/copy.svg"); x: 12px; y: 13px; width: 18px; height: 18px; }
     toggle-caption := Text { x: 36px; y: 0px; width: self.preferred-width; height: parent.height; text: root.label; color: #f4f4f4; font-size: Tokens.control-font-size; font-weight: 600; vertical-alignment: center; }
     Image { source: @image-url("../../assets/icons/chevron-right.svg"); x: parent.width - 28px; y: 13px; width: 18px; height: 18px; }
+    UnreadBadge { x: parent.width - self.width; y: 0px; unread-count: root.unread; }
     ring := Ring { id: root.focus-id;  radius: Tokens.control-radius; }
     toggle-area := TouchArea { clicked => { Focus.request(root.focus-id, Kind.Button); root.clicked(); } }
 }

@@ -131,9 +131,9 @@ export component App inherits Window {
     in property <int> unread-count: 0;
     in property <[Notice]> notices;
     in property <string> notices-title;
-    in property <string> notices-messages;
+    in property <[string]> unread-message-peers;
     in property <string> notices-updates;
-    in property <int> message-count;
+    out property <int> unread-conversations: root.unread-message-peers.length;
     in property <string> notices-dismiss-label;
     in property <string> notices-clear-label;
     private property <{left: length, top: length, right: length, bottom: length}> bell-bounds;
@@ -145,7 +145,6 @@ export component App inherits Window {
             || (x >= p.left && x < p.right && y >= p.top && y < p.bottom);
     }
     in property <string> notices-empty;
-    in property <string> notices-failed;
     in property <string> notices-unsupported;
     in property <string> close-label;
 
@@ -1097,6 +1096,7 @@ export component App inherits Window {
                     panorama-outline(w, h, left, right, scale) => { return root.panorama-outline(w, h, left, right, scale); }
                     panorama-active: !root.search-open && !root.social-open && !root.notifications-open && !root.dialog-open && !root.picker-open && !root.first-run;
                     social-label: root.social-label;
+                    social-unread: root.unread-conversations;
                     social-clicked => { root.intent("social-toggle", "", ""); }
                     visible: root.page == "home" && !root.detail-open;
                     width: parent.width;
@@ -1169,6 +1169,7 @@ export component App inherits Window {
                 if root.page=="library": LibraryPage {
                     reduce-motion: root.reduce-motion;
                     social-label: root.social-label;
+                    social-unread: root.unread-conversations;
                     social-clicked => { root.intent("social-toggle", "", ""); }
                     scope: root.library-scope;
                     access: root.library-access;
@@ -1251,6 +1252,7 @@ export component App inherits Window {
 
                 if root.page=="store"&&!root.detail-open: StorePage {
                     social-label: root.social-label;
+                    social-unread: root.unread-conversations;
                     social-clicked => { root.intent("social-toggle", "", ""); }
                     x: 0px;
                     y: 0px;
@@ -2006,7 +2008,7 @@ export component App inherits Window {
         // Keep the entire scrolling form clear, including the last diagnostics action.
         if root.settings-social: HeaderAction {
             x: parent.width - self.width - 12px; y: (Tokens.topbar-height - self.height) / 2;
-            label: root.social-label; focus-id: 1060;
+            label: root.social-label; unread: root.unread-conversations; focus-id: 1060;
             clicked => { root.intent("social-toggle", "", ""); }
         }
         // Pointer-only shortcut. A controller opens/closes Social with View.
@@ -2014,7 +2016,7 @@ export component App inherits Window {
             x: parent.width - self.width - 12px;
             y: parent.height - self.height - 12px;
             open: root.social-open;
-            label: root.social-label;
+            label: root.social-label; unread: root.unread-conversations;
             focus-id: 1060;
             clicked => { root.intent("social-toggle", "", ""); }
         }
@@ -2057,12 +2059,9 @@ export component App inherits Window {
                 y: 0px;
                 notices: root.notices;
                 unread: root.unread-count;
-                message-count: root.message-count;
-                messages: root.notices-messages;
                 updates: root.notices-updates;
                 title: root.notices-title;
                 empty: root.notices-empty;
-                failed: root.notices-failed;
                 unsupported: root.notices-unsupported;
                 close-label: root.close-label;
                 close-id: 1070;
