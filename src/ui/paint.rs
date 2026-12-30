@@ -309,24 +309,7 @@ fn popup_cover(ctrl: &mut Controller, game: &GameVm) -> Option<slint::Image> {
 
 fn notice_picture(ctrl: &mut Controller, games: &[GameVm], notice: &crate::notifications::Item) -> Option<slint::Image> {
     if !ctrl.notifications_open { return None; }
-    if notice.kind == "update" {
-        return popup_cover(ctrl, games.iter().find(|game| game.id == notice.target)?);
-    }
-    // The notification poll owns these Social rows across player, Store and
-    // backend changes. Never look up an avatar by label or by repeater index.
-    let state = &ctrl.notifications;
-    state.scope.as_ref()?;
-    let peer = notice.target.as_str();
-    let url = state.friends.as_ref().and_then(|rows| rows.items("").iter()
-        .find(|row| row.text("xuid") == Some(peer)))
-        .and_then(|row| row.text("avatarUrl")).filter(|url| !url.is_empty())
-        .or_else(|| state.inbox.as_ref()?.items("").iter().find(|row| {
-            let peers = row.items("participants");
-            row.text("type") == Some("OneToOne") && peers.len() == 1 && peers[0].as_str() == Some(peer)
-                && row.child("lastMessage").and_then(|m| m.text("id"))
-                    .is_some_and(|id| crate::notifications::message_key(peer, id) == notice.key)
-        })?.text("avatarUrl"))?.to_owned();
-    ctrl.peek_avatar(Some(&url))
+    popup_cover(ctrl, games.iter().find(|game| game.id == notice.target)?)
 }
 
 fn recent_game_detail(t: &crate::i18n::Lang, game: &GameVm) -> String {
@@ -462,24 +445,21 @@ pub fn paint(ctrl: &mut Controller, ui: &App, textures_only: bool) {
     ui.set_search_loading(ctrl.global_suggestions_loading());
     ui.set_notices_title(t.t("notifications.title").into());
     ui.set_notices_empty(t.t("notifications.empty").into());
+    let peers = ctrl.notifications.unread_message_peers();
+    ui.set_unread_message_peers(model(peers.into_iter().map(slint::SharedString::from).collect()));
     let notices=ctrl.notifications.items_for(&snapshot, games);
     ui.set_unread_count(notices.iter().filter(|n|n.unread).count() as i32);
-    ui.set_notices_failed(if ctrl.notifications.failed{t.t("notifications.refresh_failed")}else{String::new()}.into());
     let mut unavailable=Vec::new();
-    if ctrl.notifications.account.is_some()&&!ctrl.implemented("xbox-social-inbox"){unavailable.push(t.t("notifications.unsupported"));}
     if !ctrl.implemented("check-game-updates"){unavailable.push(t.text("Game update notifications are not available in the native service yet."));}
-    if ctrl.notifications.account.is_some()&&ctrl.notifications.inbox.is_none()&&!ctrl.notifications.failed&&ctrl.implemented("xbox-social-inbox"){unavailable.push(t.text("Loading notifications..."));}
     ui.set_notices_unsupported(unavailable.join(" ").into());
-    ui.set_notices_messages(t.t("native.messages_04d7b48339").into());
     ui.set_notices_updates(t.t("notifications.game_updates").into());
-    ui.set_message_count(notices.iter().filter(|n| n.kind == "message").count() as i32);
     let rows = notices.into_iter().enumerate().map(|(index,n)| {
         let picture = ctrl.notifications_open.then(|| notice_picture(ctrl, games, &n)).flatten();
         crate::generated::Notice {
             key:n.key.into(), target:n.target.into(), kind:n.kind.into(),
             loaded:picture.is_some(), picture:picture.unwrap_or_default(),
             title:if n.title.is_empty(){t.t("notifications.player")}else{n.title}.into(),
-            detail:if n.kind=="message"{t.t("notifications.message")}else{n.detail}.into(),
+            detail:n.detail.into(),
             unread:n.unread, focus_id:15100+index as i32, dismiss_id:21000+index as i32,
         }
     }).collect();
@@ -1955,7 +1935,8 @@ fn paint_detail(ctrl: &mut Controller, ui: &App) {
     ui.set_detail_open(detail.open);
     // Key the viewport to navigation, not to asynchronously refreshed metadata.
     ui.set_detail_view_key(if detail.open {
-        serde_json::json!([detail.kind, detail.id, detail.product_id]).to_string().into()
+        let game_id = if detail.kind == "catalog" { "" } else { detail.id.as_str() };
+        serde_json::json!([detail.kind, game_id, detail.product_id]).to_string().into()
     } else { Default::default() });
     ui.set_achievements_dialog_open(detail.open && detail.achievements_open);
     let cloud=if detail.open&&detail.kind=="game"{ctrl.detail_cloud.for_game(&snapshot,&detail.id)}else{None};
@@ -3429,6 +3410,9 @@ fn paint_overlays(ctrl: &mut Controller, ui: &App) {
             gamescope_label: t.t("ui.run_in_gamescope_58f2d35").into(),
             gamescope_args_label: t.t("ui.gamescope_options_cb81326").into(),
             launch_options_label: t.t("ui.launch_options_5dfe538").into(),
+            launch_options_example: t.t_values("ui.launch_options_example", &[
+                ("command", "PROTON_ENABLE_WAYLAND=1 gamemoderun %command% --launcher-skip"),
+            ]).into(),
             launch_options_help: t.text("NAME=value and wrappers before %command%, game arguments after it.").into(),
             dual_sense: controller_field(DUAL_SENSE, 5310, previous.dual_sense.options),
             dual_shock: controller_field(DUAL_SHOCK_4, 5311, previous.dual_shock.options),

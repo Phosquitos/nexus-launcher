@@ -55,12 +55,20 @@ PY
 symbols="/out/${name%.AppImage}.symbols.gz"
 gzip -9 -n -c "$app/usr/bin/nexus" > "$symbols"
 strip --strip-unneeded "$app/usr/bin/nexus"
+python3 - "$app/usr/bin/nexus" <<'PY'
+import sys
+from pathlib import Path
+cue = Path("/src/assets/audio/notification-017.pcm").read_bytes()
+if Path(sys.argv[1]).read_bytes().count(cue) != 1:
+    sys.exit("Expected exactly one embedded notification cue in the stripped launcher.")
+PY
 install -m644 /src/assets/icon.png "$app/$icon.png"
 install -m644 "$app/$icon.png" "$app/usr/share/icons/hicolor/512x512/apps/$icon.png"
 ln -s "$icon.png" "$app/.DirIcon"
 install -d -m755 "$app/usr/share/licenses/nexus"
 install -m644 /src/LICENSE /src/assets/icons/LICENSE-lucide.txt \
-    /src/assets/audio/achievement-unlocked.txt "$app/usr/share/licenses/nexus/"
+    /src/assets/audio/achievement-unlocked.txt /src/assets/audio/notification-cue-license.txt \
+    "$app/usr/share/licenses/nexus/"
 cat > "$app/AppRun" <<'SH'
 #!/bin/sh
 set -eu

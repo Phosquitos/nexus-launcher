@@ -298,11 +298,13 @@ mod tests {
         assert!(c.notifications.inbox.is_none());
         reply(&mut c,&first,&rows("baseline"));
         assert_eq!(delivered.get(),0);
-        assert_eq!(c.notifications.items(&c.snapshot).len(),1,"The silent baseline still populates the bell");
+        assert!(c.notifications.items(&c.snapshot).is_empty(),"Messages never populate the bell");
+        assert_eq!(ui.get_unread_count(),0);assert_eq!(c.notifications.unread_message_peers(), ["42"]);
         assert!(c.notifications.next.unwrap()>Instant::now()+Duration::from_secs(50));
         let second=next(&mut c);reply(&mut c,&second,&rows("new"));
         let repeat=next(&mut c);reply(&mut c,&repeat,&rows("new"));
         assert_eq!(delivered.get(),1);
+        assert_eq!(ui.get_unread_conversations(), 1, "A second incoming message in the same chat is not a second conversation");
         assert!(frames.try_recv().is_err(),"A hidden inbox poll must not add friends reads or any wire writes");
     }
 

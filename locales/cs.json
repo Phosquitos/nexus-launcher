@@ -635,6 +635,7 @@
   "ui.installations_started_from_store_will_appear_her_a8638da": "Tady se zobrazí instalace spuštěné z Obchodu.",
   "ui.installed_f8b32f4": "Nainstalováno",
   "ui.last_played_63abe4e": "Naposledy hráno",
+  "ui.launch_options_example": "Například: {{command}}",
   "ui.message_2f77668": "Napsat",
   "ui.my_library_d931dba": "Moje knihovna",
   "ui.nothing_in_the_queue_ef2b1ef": "Fronta je prázdná",

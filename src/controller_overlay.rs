@@ -772,8 +772,8 @@ impl Controller {
         // crosses into the Guide; no new inbox read, preview, or target.
         use slint::Model as _;
         let unread = guide.panel.inbox.available && guide.panel.chat_available
-            && ui.get_unread_count() > 0 && ui.get_notices().iter()
-                .any(|n| n.unread && n.kind == "message" && !self.relationship_blocks_message(n.target.as_str()));
+            && ui.get_unread_message_peers().iter()
+                .any(|peer| !self.relationship_blocks_message(peer.as_str()));
         if guide.panel.inbox.unread_hint != unread {
             let guide = self.guide.as_mut().unwrap();
             guide.panel.inbox.unread_hint = unread;

@@ -230,6 +230,7 @@ export component HomePage inherits Rectangle {
     pure callback panorama-outline(length, length, length, length, float) -> image;
     in property <bool> panorama-active: true;
     in property <string> social-label;
+    in property <int> social-unread;
     callback social-clicked;
     callback shelf-window(int, int, int);
     property <int> picks-first: picks-shelf.first;
@@ -310,7 +311,7 @@ export component HomePage inherits Rectangle {
             section := Rectangle {
                 height: tiles.y + tiles.height;
                 SectionLink { x: 0px; y: 0px; label: root.recent-title; focus-id: root.see-all-id; clicked => { root.see-all-clicked(); } }
-                HeaderAction { x: parent.width - self.width + (root.narrow ? 36px : 20px); y: -4px; label: root.social-label; clicked => { root.social-clicked(); } }
+                HeaderAction { x: parent.width - self.width + (root.narrow ? 36px : 20px); y: -4px; label: root.social-label; unread: root.social-unread; clicked => { root.social-clicked(); } }
                 tiles := Rectangle {
                     x: 0px; y: 58px; width: section.width;
                     property <bool> stacked: self.width < 880px && root.recent.length > 2;
