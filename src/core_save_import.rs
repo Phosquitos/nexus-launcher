@@ -885,23 +885,48 @@ fn host_dos_mapping(path: &Path, target: &Path) -> bool {
         [b'd'..=b'y', b':', b':'] => target
             .strip_prefix("/dev")
             .is_ok_and(|p| !p.as_os_str().is_empty()),
-        _ => name
-            .strip_prefix("com")
-            .and_then(|s| s.parse::<u16>().ok())
-            .is_some_and(|port| {
-                if !(1..=256).contains(&port) || name != format!("com{port}") {
-                    return false;
-                }
-                if port <= 32 && target == Path::new(&format!("/dev/ttyS{}", port - 1)) {
-                    return true;
-                }
-                // USB CDC serial devices can be assigned a higher COM port.
-                // Recognize only the literal device name; neither open the
-                // device nor consult its existence on the importing host.
-                target.to_str().and_then(|t| t.strip_prefix("/dev/ttyACM"))
-                    .and_then(|s| s.parse::<u8>().ok())
-                    .is_some_and(|id| target.as_os_str() == OsStr::new(&format!("/dev/ttyACM{id}")))
-            }),
+        _ => {
+            let serial = name
+                .strip_prefix("com")
+                .and_then(|s| s.parse::<u16>().ok())
+                .is_some_and(|port| {
+                    if !(1..=256).contains(&port) || name != format!("com{port}") {
+                        return false;
+                    }
+                    if port <= 32 && target == Path::new(&format!("/dev/ttyS{}", port - 1)) {
+                        return true;
+                    }
+                    // USB CDC serial devices can be assigned a higher COM port.
+                    // Recognize only the literal device name; neither open the
+                    // device nor consult its existence on the importing host.
+                    target.to_str().and_then(|t| t.strip_prefix("/dev/ttyACM"))
+                        .and_then(|s| s.parse::<u8>().ok())
+                        .is_some_and(|id| target.as_os_str() == OsStr::new(&format!("/dev/ttyACM{id}")))
+                });
+            // Wine numbers auto-detected /dev/lp0, /dev/lp1, ... from lpt1
+            // upward, skipping Wine\Ports reservations. Accept only canonical
+            // lptN (1..=256) to a literal /dev/lpD with D < N; other targets
+            // and mismatches are left to the normal import link checks.
+            let parallel = name
+                .strip_prefix("lpt")
+                .and_then(|s| s.parse::<u16>().ok())
+                .is_some_and(|port| {
+                    if !(1..=256).contains(&port) || name != format!("lpt{port}") {
+                        return false;
+                    }
+                    target
+                        .as_os_str()
+                        .as_encoded_bytes()
+                        .strip_prefix(b"/dev/lp")
+                        .and_then(|s| std::str::from_utf8(s).ok())
+                        .and_then(|s| s.parse::<u16>().ok())
+                        .is_some_and(|device| {
+                            device < port
+                                && target.as_os_str() == OsStr::new(&format!("/dev/lp{device}"))
+                        })
+                });
+            serial || parallel
+        }
     }
 }
 

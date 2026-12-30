@@ -771,6 +771,10 @@ fn real_proton_cache_modes_and_host_mappings_are_not_migrated() {
         ("d::", Path::new("/dev/sdc1")),
         ("com1", Path::new("/dev/ttyS0")),
         ("com33", Path::new("/dev/ttyACM0")),
+        ("lpt1", Path::new("/dev/lp0")),
+        ("lpt2", Path::new("/dev/lp0")),
+        ("lpt4", Path::new("/dev/lp3")),
+        ("lpt256", Path::new("/dev/lp255")),
     ] {
         symlink(target, source.join("dosdevices").join(key)).unwrap();
     }
@@ -806,6 +810,7 @@ fn real_proton_cache_modes_and_host_mappings_are_not_migrated() {
     let copy = compat.join("Legacy Proton fixture").join(PENDING);
     assert_eq!(fs::metadata(source.join("drive_c/windows")).unwrap().mode() & 0o777, 0o775);
     assert_eq!(fs::metadata(copy.join("drive_c/windows")).unwrap().mode() & 0o777, 0o700);
+    assert_eq!(fs::read(source.join(SLOT)).unwrap(), b"Save sentinel 0");
     assert_eq!(fs::read(copy.join(SLOT)).unwrap(), b"Save sentinel 0");
     assert_eq!(
         fs::read(outside.join("save.bin")).unwrap(),
@@ -828,11 +833,19 @@ fn real_proton_cache_modes_and_host_mappings_are_not_migrated() {
     assert_eq!(fs::read_link(&generated_alias).unwrap(), backing);
     assert!(copy.join("creation_sync_guard").is_file());
     assert!(!copy.parent().unwrap().join("tracked_files").exists());
-    for key in ["d:", "d::", "com1", "com33"] {
+    for key in ["d:", "d::", "com1", "com33", "lpt1", "lpt2", "lpt4", "lpt256"] {
         assert!(entry_exists(&source.join("dosdevices").join(key)).unwrap());
         assert!(!entry_exists(&copy.join("dosdevices").join(key)).unwrap());
     }
     assert_eq!(fs::read_link(source.join("dosdevices/com33")).unwrap(), Path::new("/dev/ttyACM0"));
+    for (key, target) in [
+        ("lpt1", "/dev/lp0"),
+        ("lpt2", "/dev/lp0"),
+        ("lpt4", "/dev/lp3"),
+        ("lpt256", "/dev/lp255"),
+    ] {
+        assert_eq!(fs::read_link(source.join("dosdevices").join(key)).unwrap(), Path::new(target));
+    }
     assert_eq!(
         fs::read_link(copy.join("dosdevices/c:")).unwrap(),
         Path::new("../drive_c")
@@ -858,6 +871,79 @@ fn extra_serial_ports_only_skip_literal_dosdevices_mappings_to_acm_devices() {
         ("drive_c/com33", "/dev/ttyACM0"),
     ] {
         assert!(link_path(Path::new(path), Path::new(target), Path::new("/old/pfx"), Path::new("/old/runtime"), Path::new("/old/home")).is_err(), "{path} -> {target}");
+    }
+}
+
+#[test]
+fn parallel_ports_only_skip_literal_dosdevices_mappings_to_lp_devices() {
+    assert!(matches!(
+        link_path(
+            Path::new("dosdevices/lpt1"),
+            Path::new("/dev/lp0"),
+            Path::new("/old/pfx"),
+            Path::new("/old/runtime"),
+            Path::new("/old/home"),
+        ),
+        Ok(CopyLink::HostMapping)
+    ));
+    for (path, target) in [
+        ("dosdevices/lpt2", "/dev/lp0"),
+        ("dosdevices/lpt2", "/dev/lp1"),
+        ("dosdevices/lpt4", "/dev/lp0"),
+        ("dosdevices/lpt4", "/dev/lp3"),
+        ("dosdevices/lpt256", "/dev/lp255"),
+    ] {
+        assert!(
+            host_dos_mapping(Path::new(path), Path::new(target)),
+            "{path} -> {target}"
+        );
+    }
+    for (path, target) in [
+        // A literal /dev/lpD target must use D < N; sparse or mismatched
+        // indices are not auto-generated Wine mappings.
+        ("dosdevices/lpt1", "/dev/lp1"),
+        ("dosdevices/lpt1", "/dev/lp3"),
+        ("dosdevices/lpt2", "/dev/lp2"),
+        ("dosdevices/lpt4", "/dev/lp4"),
+        ("dosdevices/lpt256", "/dev/lp256"),
+        // Nonstandard names: zero, leading zero, sign, case, colon, no number.
+        ("dosdevices/lpt0", "/dev/lp0"),
+        ("dosdevices/lpt01", "/dev/lp0"),
+        ("dosdevices/lpt+1", "/dev/lp0"),
+        ("dosdevices/LPT1", "/dev/lp0"),
+        ("dosdevices/lpt1:", "/dev/lp0"),
+        ("dosdevices/lpt", "/dev/lp0"),
+        // Out-of-range and overflowing port or device numbers.
+        ("dosdevices/lpt257", "/dev/lp255"),
+        ("dosdevices/lpt65536", "/dev/lp0"),
+        ("dosdevices/lpt99999999999999999999", "/dev/lp0"),
+        ("dosdevices/lpt1", "/dev/lp65536"),
+        // Other directories and arbitrary or non-literal external targets.
+        ("drive_c/lpt1", "/dev/lp0"),
+        ("dosdevices/sub/lpt1", "/dev/lp0"),
+        ("dosdevices/lpt1", "/dev/./lp0"),
+        ("dosdevices/lpt1", "/dev//lp0"),
+        ("dosdevices/lpt1", "/dev/lp0/"),
+        ("dosdevices/lpt1", "/dev/lp0/."),
+        ("dosdevices/lpt1", "/dev/subdir/lp0"),
+        ("dosdevices/lpt1", "/dev/lp00"),
+        ("dosdevices/lpt1", "/dev/lp+0"),
+        ("dosdevices/lpt1", "/dev/../lp0"),
+        ("dosdevices/lpt1", "/dev/ttyS0"),
+        ("dosdevices/lpt1", "/home/someone/lp0"),
+        ("dosdevices/lpt1", "/etc/passwd"),
+    ] {
+        assert!(
+            link_path(
+                Path::new(path),
+                Path::new(target),
+                Path::new("/old/pfx"),
+                Path::new("/old/runtime"),
+                Path::new("/old/home"),
+            )
+            .is_err(),
+            "{path} -> {target}"
+        );
     }
 }
 
