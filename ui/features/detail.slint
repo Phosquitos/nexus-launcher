@@ -577,7 +577,9 @@ export component GameDetailPage inherits Rectangle {
                     }
                 }
             }
-            Rectangle { height: 30px; background: transparent; }
+            if root.update-status != "" || root.problem != "" || root.compatibility-note != "" || root.operation-title != "": Rectangle {
+                height: 30px; background: transparent;
+            }
             if root.update-status != "": Text {
                 text: root.update-status;
                 color: root.update-tone == "error" ? Tokens.danger : root.update-tone == "ready" ? Tokens.green : Tokens.muted;

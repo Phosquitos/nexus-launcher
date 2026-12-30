@@ -1600,7 +1600,7 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 catalog_jobs.cancel_achievements();
                 if party.busy(){party.abandon(&data["auth"]);}
                 if let Some((_,_,job))=launching.take(){job.cancel();if let Ok(session)=job.finish(){play=Some(session);}}
-                if let Some(mut session)=play.take(){let _=session.stop();while matches!(session.poll(),Ok(None)){std::thread::sleep(std::time::Duration::from_millis(100));}}
+                if let Some(mut session)=play.take(){let _=session.stop();session.drain_after_disconnect();}
                 if let Some(active)=install.take(){active.settle_after_host_exit();}
                 return Ok(());
             },

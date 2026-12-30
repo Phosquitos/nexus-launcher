@@ -75,6 +75,8 @@ fn managed(value: &str) -> bool {
         && (matches!(value, "WINEPREFIX" | "WINEARCH" | "WINE_DLL_FILE_MAP" | "NEXUS_INVITE_PORT" | "NEXUS_INVITE_KEY")
             || value.starts_with("XODUS_")
             || value.starts_with("STEAM_COMPAT_")
+            || value.starts_with("PRESSURE_VESSEL_")
+            || value.starts_with("STEAM_LINUX_RUNTIME_")
             || value.starts_with("NEXUS_RUST_")
              || value.starts_with("NEXUS_GAME_"))
 }
@@ -462,11 +464,16 @@ impl Captured {
         }
         command.envs(&self.environment);
     }
+    #[cfg(test)]
     pub fn command(&self, proton: &Path, args: Vec<OsString>, overlay: &[PathBuf]) -> Command {
+        self.wrapped(&[], proton, args, overlay)
+    }
+    pub(crate) fn wrapped(&self, container: &[OsString], proton: &Path, args: Vec<OsString>, overlay: &[PathBuf]) -> Command {
         let mut words: Vec<OsString> = self.prefix.iter().map(OsString::from).collect();
+        words.extend_from_slice(container);
         if !self.explicit_preload && !overlay.is_empty() {
             words.extend([
-                self.shell.as_os_str().to_owned(),
+                if container.is_empty() { self.shell.as_os_str().to_owned() } else { "/bin/sh".into() },
                 "-c".into(),
                 OVERLAY.into(),
                 "nexus-steam-game".into(),

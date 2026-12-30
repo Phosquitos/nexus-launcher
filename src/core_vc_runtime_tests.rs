@@ -118,6 +118,11 @@ impl Fixture {
             server,
         }
     }
+    fn installer(&self) -> PathBuf {
+        let path = self._root.path().join("verified-installer.exe");
+        fs::write(&path, b"fixture-verified").unwrap();
+        path
+    }
     fn preserved(&self) {
         assert_eq!(fs::read(&self.save).unwrap(), b"preserve exact save bytes");
         assert_eq!(
@@ -131,9 +136,10 @@ fn zero_exit_is_not_installation_and_registered_version_is_required() {
     let f=Fixture::new("#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$WINEPREFIX/args\"\n[ \"$SteamAppId\" = 0 ] || exit 21\n[ -z \"${LD_PRELOAD-}${MANGOHUD-}${STEAM_SHADER_CACHE_PATH-}${XODUS_ACCOUNT_HASH-}\" ] || exit 22\nexit 0\n");
     let progress = Arc::new(Mutex::new(String::new()));
     let cancel = AtomicBool::new(false);
+    let installer = f.installer();
     execute(
         &f.plan,
-        Path::new("/verified-installer.exe"),
+        &installer,
         &[],
         &cancel,
         &progress,
@@ -142,10 +148,21 @@ fn zero_exit_is_not_installation_and_registered_version_is_required() {
     assert!(confirm(&f.plan.compat).is_err());
     assert_eq!(
         fs::read_to_string(f.plan.compat.join("pfx/args")).unwrap(),
-        "run\n/verified-installer.exe\n/install\n/quiet\n/norestart\n"
+        format!("run\n{}\n/install\n/quiet\n/norestart\n", installer.display())
     );
     fs::write(f.plan.compat.join("pfx/system.reg"), registry(VERSION)).unwrap();
     assert_eq!(confirm(&f.plan.compat).unwrap(), VERSION);
+    f.preserved();
+}
+#[test]
+fn altered_vc_image_never_reaches_proton() {
+    let f = Fixture::new("#!/bin/sh\n: > \"$WINEPREFIX/unwanted\"\n");
+    let installer = f.installer();
+    fs::write(&installer, b"changed").unwrap();
+    let status = run_quiet_prefix_installer(&f.plan, &installer, &[], &AtomicBool::new(false),
+        &Progress::default(), "Microsoft VC++").unwrap();
+    assert_eq!(status.code(), Some(125));
+    assert!(!f.plan.compat.join("pfx/unwanted").exists());
     f.preserved();
 }
 #[test]
@@ -164,7 +181,7 @@ fn cancellation_stops_late_process_and_waits_for_only_the_captured_prefix() {
     });
     let error = execute(
         &f.plan,
-        Path::new("/verified-installer.exe"),
+        &f.installer(),
         &[],
         &cancel,
         &Arc::new(Mutex::new(String::new())),

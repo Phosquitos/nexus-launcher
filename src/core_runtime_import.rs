@@ -356,6 +356,12 @@ fn payload_identity(root: &Path, work: &Work) -> io::Result<String> {
     Ok(format!("{:x}", h.finalize()))
 }
 pub(crate) fn rename_new(source: &Path, target: &Path) -> io::Result<()> {
+    rename_with_flags(source, target, nix::libc::RENAME_NOREPLACE)
+}
+pub(crate) fn exchange(source: &Path, target: &Path) -> io::Result<()> {
+    rename_with_flags(source, target, nix::libc::RENAME_EXCHANGE)
+}
+fn rename_with_flags(source: &Path, target: &Path, flags: u32) -> io::Result<()> {
     use std::{ffi::CString, os::unix::ffi::OsStrExt};
     let source = CString::new(source.as_os_str().as_bytes())
         .map_err(|_| invalid("Invalid staged runtime path"))?;
@@ -367,7 +373,7 @@ pub(crate) fn rename_new(source: &Path, target: &Path) -> io::Result<()> {
             source.as_ptr(),
             nix::libc::AT_FDCWD,
             target.as_ptr(),
-            nix::libc::RENAME_NOREPLACE,
+            flags,
         )
     };
     if result == 0 {
@@ -610,6 +616,8 @@ fn install(
         }
     }
     let (checked,canonical)=verified_payload(&stage,&snapshot,&selected,&target,&candidate,work)?;
+    work.phase(crate::steamrt::PHASE);
+    let _steamrt = crate::steamrt::acquire(&work.cancel, false, None)?;
     let mut state=Publication::default();
     let followers=retention::validate_followers(root,family,&checked.root,profile,&work.cancel)?;
     let result=publish_verified(root,family,PublishInput{checked:&checked,canonical,selected:&selected,target:&target,candidate:&candidate,old:old.as_deref(),local:true,followers:&followers},work,&mut state,||{

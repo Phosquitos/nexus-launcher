@@ -123,7 +123,8 @@ export component App inherits Window {
     in property <int> queue-preview-count;
     in property <string> queue-preview-more;
     private property <bool> queue-hovered: false;
-    private property <bool> settings-social: !root.booting && !root.pad && !root.detail-open && (root.page == "settings" || root.page == "downloads" || root.page == "release-notes");
+    private property <bool> header-social: !root.booting && !root.pad && (root.detail-open || root.page == "settings" || root.page == "downloads" || root.page == "release-notes");
+    private property <bool> floating-social: !root.booting && !root.pad && !root.header-social && root.page != "home" && root.page != "library" && root.page != "store";
     out property <bool> queue-preview-visible: root.queue-hovered && root.queue-preview-count > 0 && root.height >= 150px
         && !root.booting && !root.first-run && !root.pad && !root.dialog-open && !root.picker-open
         && !root.shutdown-pending && !root.notifications-open && !root.social-open && !root.gallery-open
@@ -1739,7 +1740,7 @@ export component App inherits Window {
                 init => { root.editing-search = false; }
                 x: 0px;
                 y: 0px;
-                width: parent.width - (root.settings-social ? 76px : 0px);
+                width: parent.width - (root.header-social ? 76px : 0px);
                 height: Tokens.topbar-height;
                 query: root.query;
                 placeholder: root.search-placeholder;
@@ -1780,13 +1781,12 @@ export component App inherits Window {
                 scrim := TouchArea { clicked => { root.intent("social-close", "", ""); } }
                 panel := Rectangle {
                     property <length> gap: root.expanded-profile || parent.width < 468px || parent.height < 630px ? 0px : 14px;
-                    property <bool> floating-toggle: !root.settings-social && (root.detail-open || (root.page != "home" && root.page != "library" && root.page != "store"));
                     x: root.expanded-profile ? 0px : drawer-host.entered ? parent.width - self.width - self.gap : parent.width;
                     animate x { duration: root.expanded-profile || root.reduce-motion ? 0ms : 180ms; easing: ease-out; }
                     y: self.gap;
                     // Keep a tappable strip of scrim even in narrow windows.
                     width: root.expanded-profile ? parent.width : min(max(0px, parent.width - 40px), Tokens.shelf-width);
-                    height: max(0px, parent.height - self.y - (root.pad ? root.pad-bottom-inset * 1px : root.expanded-profile ? 0px : self.floating-toggle ? 60px : self.gap));
+                    height: max(0px, parent.height - self.y - (root.pad ? root.pad-bottom-inset * 1px : root.expanded-profile ? 0px : root.floating-social ? 60px : self.gap));
                     border-radius: self.gap > 0px ? 24px : 0px;
                     background: transparent;
                     clip: true;
@@ -2006,13 +2006,13 @@ export component App inherits Window {
         }
 
         // Keep the entire scrolling form clear, including the last diagnostics action.
-        if root.settings-social: HeaderAction {
+        if root.header-social: HeaderAction {
             x: parent.width - self.width - 12px; y: (Tokens.topbar-height - self.height) / 2;
             label: root.social-label; unread: root.unread-conversations; focus-id: 1060;
             clicked => { root.intent("social-toggle", "", ""); }
         }
         // Pointer-only shortcut. A controller opens/closes Social with View.
-        if !root.settings-social && !root.booting && !root.pad && (root.detail-open || (root.page != "home" && root.page != "library" && root.page != "store")): SocialToggle {
+        if root.floating-social: SocialToggle {
             x: parent.width - self.width - 12px;
             y: parent.height - self.height - 12px;
             open: root.social-open;

@@ -322,6 +322,16 @@ impl GameService {
             .env("XODUS_SAVE_SYNC", "auto");
         Ok(())
     }
+    // A disconnected owner without positive tree completion must not send
+    // the usual SIGINT requesting a final upload, including from Drop.
+    pub(crate) fn abort_without_sync(mut self) {
+        self.finished=Some(false);
+        if self.child.try_wait().ok().flatten().is_none() {
+            let _=self.child.kill();
+            let _=self.child.wait();
+        }
+        if let Some(mut bridge)=self.bridge.take(){let _=bridge.stop();}
+    }
     pub fn begin_finish(&mut self) -> io::Result<()> {
         if self.stopping.is_some() {
             return Ok(());
@@ -388,6 +398,7 @@ impl GameService {
 }
 impl Drop for GameService {
     fn drop(&mut self) {
+        if self.finished.is_some() && self.bridge.is_none() {return;}
         let _ = self.begin_finish();
         let deadline = Instant::now()
             + if self.check_only {

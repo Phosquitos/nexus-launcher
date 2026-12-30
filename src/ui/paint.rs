@@ -2399,15 +2399,24 @@ fn paint_detail(ctrl: &mut Controller, ui: &App) {
 fn detail_operation(t: &crate::i18n::Lang, op: &Json) -> (String, String, &'static str) {
     let prerequisite = matches!(op.text("kind"), Some("vc-runtime" | "prerequisite"));
     let status = op.text("status");
-    let mut phase = op.text("phase").map(|phase| t.text(phase)).unwrap_or_default();
+    let phase = op.text("phase").map(|phase| t.text(phase)).unwrap_or_default();
     let title = match status {
         Some("failed") if prerequisite => t.t("ui.prerequisite_failed_6280cb4"),
         Some("failed") => t.t("ui.launch_failed_1755d50"),
         Some("complete") if prerequisite => t.t("ui.prerequisite_ready_69e19bb"),
         Some("complete") => t.t("ui.game_exited_f7bab8a"),
         Some("preparing" | "running" | "stopping" | "finalizing") if prerequisite => t.t("ui.installing_prerequisite_5a71466"),
-        Some("preparing") => t.t("ui.launching_game_1f36888"),
-        Some("running") => { phase.clear(); t.text("Game running") }
+        // Stop already conveys activity. Keep real prerequisite progress, not
+        // the routine SteamRT check. Never filter terminal errors by message.
+        Some("preparing") if op.text("phase") != Some(crate::steamrt::PHASE) => {
+            return (phase, String::new(), "neutral");
+        }
+        // An unconfirmed exit retains running status so Stop remains available.
+        Some("running") if !matches!(op.text("phase"), None | Some("" | "Game session is active." | "Running with offline license checks.")) => {
+            let recovery = matches!(op.text("phase"), Some(crate::steamrt::WAIT_FAILED | crate::steamrt::LOST));
+            return (phase, String::new(), if recovery { "error" } else { "neutral" });
+        }
+        Some("preparing" | "running") => return (String::new(), String::new(), "neutral"),
         Some("stopping") => t.text("Stopping game…"),
         Some("finalizing") => t.text("Finishing saves..."),
         _ => return (String::new(), String::new(), "neutral"),
@@ -2416,13 +2425,26 @@ fn detail_operation(t: &crate::i18n::Lang, op: &Json) -> (String, String, &'stat
 }
 
 #[test]
-fn detail_operation_renders_distinct_launch_and_play_states() {
+fn detail_operation_omits_routine_activity_but_keeps_progress_and_errors() {
     let t = crate::i18n::Lang::new("en");
-    for (status, label) in [("preparing", "Launching game"), ("running", "Game running"), ("stopping", "Stopping game…"), ("finalizing", "Finishing saves..."), ("failed", "Launch failed")] {
+    for (status, phase) in [("preparing", ""), ("preparing", crate::steamrt::PHASE), ("running", "Game session is active."), ("running", "Running with offline license checks.")] {
+        let op = Json::from_value(&serde_json::json!({"kind":"launch","status":status,"phase":phase}));
+        assert_eq!(detail_operation(&t, &op), (String::new(), String::new(), "neutral"));
+    }
+    for phase in [crate::steamrt::WAIT_FAILED, crate::steamrt::LOST] {
+        let op = Json::from_value(&serde_json::json!({"kind":"launch","status":"running","phase":phase}));
+        assert_eq!(detail_operation(&t, &op), (phase.to_owned(), String::new(), "error"));
+    }
+    let progress = "Downloading Microsoft VC++: 4 MiB";
+    let op = Json::from_value(&serde_json::json!({"kind":"launch","status":"preparing","phase":progress}));
+    assert_eq!(detail_operation(&t, &op).0, progress);
+    let op = Json::from_value(&serde_json::json!({"kind":"vc-runtime","status":"preparing","phase":progress}));
+    assert_eq!(detail_operation(&t, &op).1, progress);
+    for (status, label) in [("stopping", "Stopping game…"), ("finalizing", "Finishing saves..."), ("failed", "Launch failed")] {
         let op = Json::from_value(&serde_json::json!({"kind":"launch","status":status,"phase":"Game session is active."}));
         let (title, phase, tone) = detail_operation(&t, &op);
         assert_eq!(title, label);
-        assert_eq!(phase.is_empty(), status == "running");
+        assert_eq!(phase, "Game session is active.");
         assert_eq!(tone == "error", status == "failed");
     }
 }
