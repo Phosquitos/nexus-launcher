@@ -10,14 +10,13 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, Write},
     os::{
-        fd::AsRawFd,
         unix::{
-            fs::{symlink, DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+            fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
             process::CommandExt,
         },
     },
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -450,9 +449,18 @@ fn command(
     plan: &Shared,
     executable: &Path,
     display: &[(&'static str, std::ffi::OsString)],
+    verify_vc: bool,
 ) -> io::Result<Command> {
     plan.verify()?;
-    let mut command = Command::new(executable);
+    let mut command = if verify_vc {
+        #[cfg(not(test))]
+        let pin = SHA;
+        #[cfg(test)]
+        let pin = &format!("{:x}", Sha256::digest(b"fixture-verified"));
+        crate::steamrt::vc_helper(executable, pin)?
+    } else {
+        crate::steamrt::helper(executable)?
+    };
     command
         .env_clear()
         .envs(display.iter().map(|(k, v)| (*k, v)))
@@ -470,26 +478,10 @@ fn command(
     command
         .env("WINEDLLOVERRIDES", &plan.wine_overrides)
         .env("WINEDEBUG", "-all");
+    crate::steamrt::environment(&mut command, &plan.root, &plan.compat, false)?;
     Ok(command)
 }
-struct OwnedChild(Child);
-impl Drop for OwnedChild {
-    fn drop(&mut self) {
-        if self.0.try_wait().ok().flatten().is_none() {
-            let _ = nix::sys::signal::killpg(
-                nix::unistd::Pid::from_raw(self.0.id() as i32),
-                nix::sys::signal::Signal::SIGKILL,
-            );
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-}
-fn stop_group(child: &Child) {
-    let pid = nix::unistd::Pid::from_raw(child.id() as i32);
-    let _ = nix::sys::signal::killpg(pid, nix::sys::signal::Signal::SIGTERM);
-    let _ = nix::sys::signal::killpg(pid, nix::sys::signal::Signal::SIGKILL);
-}
+
 fn execute(
     plan: &Shared,
     installer: &Path,
@@ -520,8 +512,9 @@ pub(crate) fn run_quiet_prefix_installer(
         format!("Installing {component} into this game's Proton prefix..."),
     );
     let mut owner = crate::core_proton::ServerOwner::capture(plan, display)?;
-    let mut child = OwnedChild(
-        command(plan, &plan.root.join("proton"), display)?
+    owner.stage(if component == "Elytra" {"elytra"} else {"vc"});
+    let mut launch = command(plan, &plan.root.join("proton"), display, component == "Microsoft VC++")?;
+    launch
             .current_dir(installer.parent().ok_or_else(|| invalid("Missing private installer directory"))?)
             .args([
                 std::ffi::OsStr::new("run"),
@@ -529,34 +522,10 @@ pub(crate) fn run_quiet_prefix_installer(
                 std::ffi::OsStr::new("/install"),
                 std::ffi::OsStr::new("/quiet"),
                 std::ffi::OsStr::new("/norestart"),
-            ])
-            .spawn()?,
-    );
+            ]);
     let deadline = Instant::now() + Duration::from_secs(300);
-    let mut interrupted = false;
-    let status = loop {
-        if !interrupted && (cancel.load(Ordering::Acquire) || Instant::now() >= deadline) {
-            interrupted = true;
-            stop_group(&child.0);
-            phase(
-                progress,
-                format!("Stopping the owned {component} installer and waiting for its prefix to settle..."),
-            );
-        }
-        if let Some(status) = child.0.try_wait()? {
-            break status;
-        }
-        std::thread::sleep(Duration::from_millis(30));
-    };
-    let stopped = owner.settle(cancel, deadline)?;
-    check()?;
-    if interrupted || stopped || Instant::now() >= deadline {
-        return Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            format!("{component} installation timed out. The owned prefix was stopped before release."),
-        ));
-    }
-    Ok(status)
+    owner.run(&launch,Stdio::null(),cancel,deadline,||phase(progress,
+        format!("Stopping the owned {component} installer and waiting for its prefix to settle...")))
 }
 fn confirm(compat: &Path) -> io::Result<String> {
     installed(compat)?.filter(|v|at_least(v,VERSION)).ok_or_else(||invalid("The installer exited without registering the required Microsoft VC++ version. Installation was not marked complete."))
@@ -570,9 +539,19 @@ fn install_verified(
     progress: &Progress,
 ) -> io::Result<String> {
     let staged = tempfile::Builder::new().prefix(".nexus-vc-run-").tempdir_in(beneath(cache))?;
-    // Wine receives an .exe name, backed by the exact verified, open inode.
+    // Inside pressure-vessel a /proc/<core>/fd symlink can be unreadable
+    // (EACCES). Copy only from the verified descriptor, never a cache lookup.
+    // The admitted writer verifies the staged bytes again before exec.
     let installer = staged.path().canonicalize()?.join("vc_redist.x64.exe");
-    symlink(format!("/proc/{}/fd/{}", std::process::id(), file.as_raw_fd()), &installer)?;
+    {
+        let mut source = file.try_clone()?;
+        source.rewind()?;
+        let mut copy = OpenOptions::new().create_new(true).write(true).mode(0o600).open(&installer)?;
+        if io::copy(&mut source.take(MAX_INSTALLER + 1), &mut copy)? > MAX_INSTALLER {
+            return Err(invalid("The VC++ installer exceeds its limit"));
+        }
+        copy.sync_all()?;
+    }
     execute(plan, &installer, display, cancel, progress)?;
     let current = confirm(&plan.compat)?;
     check(cancel)?;
@@ -675,20 +654,32 @@ fn run(
     {
         return Err(invalid("The desktop display is unavailable"));
     }
+    phase(progress, crate::steamrt::PHASE);
+    let _steamrt = crate::steamrt::acquire(cancel, false, None)?;
     phase(progress, "Preparing the captured Proton prefix...");
     if let Some(proposed) = title_prefix.as_ref() {
         check(cancel)?;
         crate::core_proton::reserve_title_prefix(profile, &lease, game, &original, proposed)?;
     }
-    let prepared = crate::core_proton::prepare(context, &home, &display, cancel, None)?;
-    let plan = Shared::capture(
+    // Manual VC installation has no runner directory. Keep only fixed stage
+    // and numeric status records, never raw installer output or arguments.
+    let trace=tempfile::NamedTempFile::new_in(beneath(&lease))?;
+    let retain=|e:&io::Error| {
+        if e.kind()!=io::ErrorKind::Interrupted && crate::core_game_diagnostic_history::keep(&lease,&context.game_id,trace.path()).is_err() {
+            eprintln!("[nexus] The prerequisite diagnostic log could not be retained");
+        }
+    };
+    let prepared = crate::core_proton::prepare_traced(context, &home, &display, cancel, None,Some(trace.as_file().try_clone()?)).inspect_err(retain)?;
+    let mut plan = Shared::capture(
         &context.runtime.root,
         &context.paths.compatibility,
         &home,
         prepared.host_libraries,
         prepared.wine_overrides.clone(),
     )?;
-    let current = install_verified(&plan, &cache, &file, &display, cancel, progress)?;
+    plan.writer_lease=Some(prepared._prefix_lease.clone());
+    plan.prefix_log=Some(Arc::new(trace.as_file().try_clone()?));
+    let current = install_verified(&plan, &cache, &file, &display, cancel, progress).inspect_err(retain)?;
     drop(prepared);
     Ok(json!({"status":"complete","changed":true,"version":current}))
 }

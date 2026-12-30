@@ -565,54 +565,9 @@ fn cancelled(cancel: &std::sync::atomic::AtomicBool) -> io::Result<()> {
         Ok(())
     }
 }
-/// Keeps a prefix writer's exact server alive through cancellation/error cleanup.
-/// The caller must hold the prefix lease longer than this owner.
-pub(crate) struct ServerOwner {
-    plan: crate::play_context::Shared,
-    server: File,
-    display: Vec<(&'static str, std::ffi::OsString)>,
-    armed: bool,
-}
-impl ServerOwner {
-    pub fn capture(plan: &crate::play_context::Shared, display: &[(&'static str,std::ffi::OsString)]) -> io::Result<Self> {
-        Ok(Self { server: plan.server_file()?, plan: plan.clone(), display: display.to_vec(), armed: true })
-    }
-    fn spawn(&self, arg: &str) -> io::Result<OwnedHelper> {
-        use std::os::{fd::AsRawFd,unix::process::CommandExt};
-        let path=format!("/proc/{}/fd/{}",std::process::id(),self.server.as_raw_fd());
-        let mut command=Command::new(path);
-        command.env_clear().envs(self.display.iter().map(|(k,v)|(*k,v))).arg(arg).process_group(0)
-            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-        environment(&mut command,&self.plan.root,&self.plan.compat,&self.plan.home,self.plan.host_libraries)?;
-        command.env("WINEDLLOVERRIDES",&self.plan.wine_overrides).env("WINEDEBUG","-all");
-        Ok(OwnedHelper { child:command.spawn()?, group:true })
-    }
-    pub fn settle(&mut self, cancel: &std::sync::atomic::AtomicBool, deadline: Instant) -> io::Result<bool> {
-        let mut waiter=self.spawn("-w")?;let mut stop=None;let mut stopping=false;let mut cleanup_deadline=None;
-        loop {
-            if let Some(status)=waiter.child.try_wait()? {
-                if !status.success(){return Err(invalid("The captured prefix could not confirm that Wine exited"));}
-                self.armed=false;return Ok(stopping || cancel.load(std::sync::atomic::Ordering::Acquire));
-            }
-            if !stopping && (cancel.load(std::sync::atomic::Ordering::Acquire)||Instant::now()>=deadline) {
-                stop=Some(self.spawn("-k")?);stopping=true;cleanup_deadline=Some(Instant::now()+Duration::from_secs(10));
-            }
-            if cleanup_deadline.is_some_and(|d|Instant::now()>=d){return Err(invalid("Waiting for the captured prefix to stop"));}
-            let _=&stop;std::thread::sleep(Duration::from_millis(30));
-        }
-    }
-}
-impl Drop for ServerOwner {
-    fn drop(&mut self) {
-        // Never release the caller's lease and claim completion while an owned
-        // Wine installer may still write the registry. Retry the captured fd,
-        // not a newly selected family or another game's server.
-        while self.armed {
-            let stop=std::sync::atomic::AtomicBool::new(true);
-            if self.settle(&stop,Instant::now()).is_err(){std::thread::sleep(Duration::from_millis(100));}
-        }
-    }
-}
+#[path = "core_proton_recovery.rs"]
+mod recovery;
+pub(crate) use recovery::ServerOwner;
 struct OwnedHelper {
     child: std::process::Child,
     group: bool,
@@ -631,53 +586,33 @@ impl Drop for OwnedHelper {
         }
     }
 }
-/// Optional locale registry work uses the same owned process-group policy as
-/// prefix initialization, never launch tools or another runtime's wineserver.
-pub(crate) fn run_locale(
-    mut command: Command,
-    cancel: &std::sync::atomic::AtomicBool,
-) -> io::Result<bool> {
-    cancelled(cancel)?;
-    use std::os::unix::process::CommandExt;
-    command
-        .process_group(0)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let mut helper = OwnedHelper {
-        child: command.spawn()?,
-        group: true,
-    };
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        cancelled(cancel)?;
-        if let Some(status) = helper.child.try_wait()? {
-            return Ok(status.success());
-        }
-        if Instant::now() >= deadline {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "Game locale synchronization timed out.",
-            ));
-        }
-        std::thread::sleep(Duration::from_millis(40));
-    }
-}
+
 fn prefix_idle(
     context: &Context,
     home: &Path,
     host: bool,
+    display: &[(&'static str, std::ffi::OsString)],
     cancel: &std::sync::atomic::AtomicBool,
+    trace: Option<&File>,
 ) -> io::Result<()> {
     cancelled(cancel)?;
     let prefix = context.paths.compatibility.join("pfx");
-    if !prefix.exists() {
-        return Ok(());
-    }
-    let mut command = Command::new(context.runtime.root.join("files/bin/wineserver"));
+    // Validate the container even for a brand new prefix, before arming any
+    // Wine writer. A failed bwrap startup must not enter the cleanup loop.
+    let existing = prefix.try_exists()?;
+    recovery::note(trace, if existing {"preflight-wait"} else {"preflight-container"}, 0);
+    let mut command = if existing {
+        let mut waiter = crate::steamrt::helper(context.runtime.root.join("files/bin/wineserver"))?;
+        waiter.arg("-w");
+        waiter
+    } else {
+        crate::steamrt::helper("/bin/true")?
+    };
+    use std::os::unix::process::CommandExt;
     command
         .env_clear()
-        .arg("-w")
+        .envs(display.iter().map(|(k, v)| (*k, v)))
+        .process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -688,22 +623,26 @@ fn prefix_idle(
         home,
         host,
     )?;
+    crate::steamrt::environment(&mut command, &context.runtime.root, &context.paths.compatibility, false)?;
     // -w is only a waiter: it does not start or terminate a Wine server.
     let mut waiter = OwnedHelper {
-        child: command.spawn()?,
-        group: false,
+        child: command.spawn().inspect_err(|e|recovery::note(trace,"preflight-spawn",e.raw_os_error().unwrap_or(-1)))?,
+        group: true,
     };
-    let deadline = Instant::now() + Duration::from_millis(250);
+    let deadline = Instant::now() + crate::steamrt::probe_timeout(true);
     loop {
         cancelled(cancel)?;
-        if let Some(status) = waiter.child.try_wait()? {
+        if let Some(status) = waiter.child.try_wait().inspect_err(|e|recovery::note(trace,"preflight-error",e.raw_os_error().unwrap_or(-1)))? {
+            recovery::note(trace,"preflight-exit",recovery::status(status));
             return if status.success() {
                 Ok(())
             } else {
-                Err(invalid("The existing Wine prefix could not be checked"))
+                Err(invalid(crate::steamrt::START_FAILED))
             };
         }
         if Instant::now() >= deadline {
+            recovery::note(trace,"preflight-timeout",0);
+            if !existing { return Err(invalid(crate::steamrt::START_FAILED)); }
             return Err(invalid("This game's prefix already has an active Wine session. Close that session before playing here."));
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -720,7 +659,7 @@ fn wine_overrides(metadata: &Value) -> String {
     value
 }
 pub(crate) struct Prepared {
-    pub _prefix_lease: File,
+    pub _prefix_lease: std::sync::Arc<File>,
     _runtime_lease: Option<File>,
     pub host_libraries: bool,
     pub wine_overrides: String,
@@ -732,6 +671,13 @@ pub(crate) fn prepare(
     display: &[(&'static str, std::ffi::OsString)],
     cancel: &std::sync::atomic::AtomicBool,
     bootstrap_stderr: Option<File>,
+) -> io::Result<Prepared> {
+    let trace=bootstrap_stderr.as_ref().map(File::try_clone).transpose()?;
+    prepare_traced(context,home,display,cancel,bootstrap_stderr,trace)
+}
+pub(crate) fn prepare_traced(
+    context: &Context, home: &Path, display: &[(&'static str, std::ffi::OsString)],
+    cancel: &std::sync::atomic::AtomicBool, bootstrap_stderr: Option<File>, trace: Option<File>,
 ) -> io::Result<Prepared> {
     cancelled(cancel)?;
     let runtime_lease=crate::core_runtime_import::managed_runtime_root(&context.runtime.root)
@@ -769,11 +715,12 @@ pub(crate) fn prepare(
         &context.identity,
         context.runtime.prefix_schema,
     )?;
-    prefix_idle(context, home, host, cancel)?;
+
     let (compat, relaxed) = ensure(&root, &context.data_root, relative, owner, root_info.mode() & 0o020 != 0)?;
-    compat
-        .try_lock()
-        .map_err(|_| invalid("This game prefix is already in use by another launcher session"))?;
+    let compat = recovery::acquire(compat, &context.paths.compatibility, &context.runtime.root,
+        display, cancel, trace.as_ref())?;
+    // Check existing owners under the same lease used for every mutation.
+    prefix_idle(context, home, host, display, cancel, trace.as_ref())?;
     private(&compat, owner)?;
     cancelled(cancel)?;
     if managed_named {
@@ -795,13 +742,14 @@ pub(crate) fn prepare(
     rebase(&prefix, &context.runtime, &compat)?;
     let bootstrap=missing(&context.paths.compatibility.join("pfx"));
     if bootstrap {
-        let mut command = Command::new(context.runtime.root.join("proton"));
+        recovery::note(trace.as_ref(),"bootstrap",0);
+        let mut command = crate::steamrt::helper(context.runtime.root.join("proton"))?;
         command
             .env_clear()
             .envs(display.iter().map(|(k, v)| (*k, v)))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(bootstrap_stderr.map_or_else(Stdio::null, Stdio::from))
+            .stderr(Stdio::null())
             .args(["run", "cmd", "/c", "exit"]);
         environment(
             &mut command,
@@ -810,27 +758,13 @@ pub(crate) fn prepare(
             home,
             host,
         )?;
-        let bootstrap_plan=crate::play_context::Shared::capture(&context.runtime.root,&context.paths.compatibility,home,host,wine_overrides(&metadata))?;
+        crate::steamrt::environment(&mut command, &context.runtime.root, &context.paths.compatibility, false)?;
+        let mut bootstrap_plan=crate::play_context::Shared::capture(&context.runtime.root,&context.paths.compatibility,home,host,wine_overrides(&metadata))?;
+        bootstrap_plan.writer_lease=Some(compat.clone());
         let mut bootstrap_owner=ServerOwner::capture(&bootstrap_plan,display)?;
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-        let mut helper = OwnedHelper {
-            child: command.spawn()?,
-            group: true,
-        };
+        bootstrap_owner.log=trace;
         let deadline = Instant::now() + Duration::from_secs(90);
-        let status = loop {
-            cancelled(cancel)?;
-            if let Some(status) = helper.child.try_wait()? {
-                break status;
-            }
-            if Instant::now() >= deadline {
-                return Err(invalid(
-                    "Proton prefix preparation timed out. The prefix location was not changed.",
-                ));
-            }
-            std::thread::sleep(Duration::from_millis(40));
-        };
+        let status=bootstrap_owner.run(&command,bootstrap_stderr.map_or_else(Stdio::null,Stdio::from),cancel,deadline,||{})?;
         if !status.success() {
             return Err(io::Error::new(io::ErrorKind::InvalidData, format!(
                 "Proton exited during prefix initialization ({status}). The existing prefix location was kept."
@@ -839,10 +773,7 @@ pub(crate) fn prepare(
         if missing(&context.paths.compatibility.join("pfx")) {
             return Err(invalid("Proton finished without installing all required prefix modules. The existing prefix location was kept."));
         }
-        if bootstrap_owner.settle(cancel,deadline)? {
-            cancelled(cancel)?;
-            return Err(invalid("Proton prefix preparation timed out while settling Wine"));
-        }
+
     }
     private(&compat, owner)?;
     private(&prefix, owner)?;
@@ -1093,7 +1024,11 @@ mod tests {
         let error = prepare(&fresh, test.path(), &[], &std::sync::atomic::AtomicBool::new(false), Some(log)).err().unwrap();
         assert!(error.to_string().contains("exit status: 34"), "{error}");
         assert!(!error.to_string().contains("glibc.i686"));
-        assert_eq!(fs::read_to_string(path).unwrap(),"/lib/ld-linux.so.2: could not open\n");
+        let diagnostic = fs::read_to_string(path).unwrap();
+        assert!(diagnostic.contains("[Nexus] prefix stage=writer-done status=34\n"));
+        assert!(diagnostic.contains("[Nexus] prefix stage=wait-exit status=0\n"));
+        let child_lines: Vec<_> = diagnostic.lines().filter(|s| !s.starts_with("[Nexus] ")).collect();
+        assert_eq!(child_lines, ["/lib/ld-linux.so.2: could not open"]);
         assert_eq!(fs::read(save).unwrap(),saved);
 
     }

@@ -555,6 +555,7 @@ pub(crate) fn sync_prefix(
     display: &[(&'static str, std::ffi::OsString)],
     cancel: &std::sync::atomic::AtomicBool,
 ) -> io::Result<Vec<&'static str>> {
+    let mut unconfirmed=false;
     let result = (|| -> io::Result<Vec<&'static str>> {
         let check = || {
             if cancel.load(std::sync::atomic::Ordering::Acquire) {
@@ -615,7 +616,7 @@ pub(crate) fn sync_prefix(
             }
             return Ok(Vec::new());
         }
-        let mut command = Command::new(plan.root.join("proton"));
+        let mut command = crate::steamrt::helper(plan.root.join("proton"))?;
         command
             .env_clear()
             .envs(display.iter().map(|(k, v)| (*k, v)))
@@ -629,7 +630,13 @@ pub(crate) fn sync_prefix(
         plan.environment(&mut command)?;
         locale.apply(&mut command)?;
         command.env("WINEUSERLOCALE", &target);
-        if !crate::core_proton::run_locale(command, cancel)? {
+        crate::steamrt::environment(&mut command, &plan.root, &plan.compat, false)?;
+        let mut owner=crate::core_proton::ServerOwner::capture(plan,display)?;
+        owner.stage("locale");
+        let deadline=std::time::Instant::now()+std::time::Duration::from_secs(60);
+        let outcome=owner.run(&command,std::process::Stdio::null(),cancel,deadline,||{});
+        unconfirmed=owner.unconfirmed();
+        if !outcome?.success() {
             return Ok(vec!["The prefix user locale could not be updated; the game may use its previous language."]);
         }
         check()?;
@@ -647,7 +654,7 @@ pub(crate) fn sync_prefix(
         }
         Ok(Vec::new())
     })();
-    match result{Ok(warnings)=>Ok(warnings),Err(e)if e.kind()==io::ErrorKind::Interrupted=>Err(e),Err(_)=>Ok(vec!["The managed prefix language could not be synchronized; existing language data was left in place."])}
+    match result{Ok(warnings)=>Ok(warnings),Err(e)if e.kind()==io::ErrorKind::Interrupted || unconfirmed=>Err(e),Err(_)=>Ok(vec!["The managed prefix language could not be synchronized; existing language data was left in place."])}
 }
 pub(crate) fn sync_unreal(
     prefix: &Path,

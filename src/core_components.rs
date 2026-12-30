@@ -65,12 +65,27 @@ fn asset_error(error: ureq::Error) -> io::Error {
 }
 pub(crate) fn asset_response(url:&str,archive:bool,cancel:&AtomicBool)->io::Result<ureq::http::Response<ureq::Body>> {
     check(cancel)?;
+    let client=asset_client(archive);
+    github_response(client,url,archive,cancel)
+}
+fn asset_client(archive: bool) -> ureq::Agent {
     let config=ureq::Agent::config_builder().https_only(true).max_redirects(0)
         .timeout_global(Some(Duration::from_secs(if archive {900} else {20})))
         .timeout_connect(Some(Duration::from_secs(8))).timeout_resolve(Some(Duration::from_secs(8)))
         .timeout_recv_response(Some(Duration::from_secs(8))).timeout_recv_body(Some(Duration::from_secs(if archive {880} else {10})))
         .timeout_per_read(Some(Duration::from_secs(3))).build();
-    let client=ureq::Agent::new_with_config(config);
+    ureq::Agent::new_with_config(config)
+}
+pub(crate) fn steamrt_response() -> io::Result<impl Read> {
+    let response = asset_client(true).get(crate::steamrt::URL)
+        .header("User-Agent",concat!("Nexus-native/",env!("CARGO_PKG_VERSION")))
+        .call().map_err(io::Error::other)?;
+    if response.status().as_u16() != 200 {
+        return Err(io::Error::other(ureq::Error::StatusCode(response.status().as_u16())));
+    }
+    Ok(response.into_body().into_reader())
+}
+fn github_response(client:ureq::Agent,url:&str,archive:bool,cancel:&AtomicBool)->io::Result<ureq::http::Response<ureq::Body>> {
     let mut next=url::Url::parse(url).map_err(|_|invalid("Invalid runtime release URL"))?;
     if next.scheme()!="https" || !next.username().is_empty() || next.password().is_some() || next.port().is_some()
         || !matches!(next.host_str(),Some("api.github.com"|"github.com")) {

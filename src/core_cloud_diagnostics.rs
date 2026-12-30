@@ -18,6 +18,9 @@ enum Problem {
 #[derive(Default)]
 pub(crate) struct Diagnostics {
     problem: Option<Problem>,
+    // A launch failure, not a conflict or a failed final upload. Do not
+    // introduce a new cloud acknowledgment gate on a successful run.
+    pub(crate) preparation_failed: bool,
     resolver_seen: bool,
     reason: Option<&'static str>,
     code: Option<u32>,
@@ -115,6 +118,10 @@ impl Diagnostics {
             return false;
         }
         let line = line.trim().to_ascii_lowercase();
+        if line == "proton: cloud save preparation failed; local files were retained." {
+            self.preparation_failed = true;
+            return false;
+        }
         if result_after(&line, "nexus-saves: conflict-resolution hr=")
             .is_some_and(|(hr, tail)| hr == 0x8083000a && tail == " backups=retained")
         {
