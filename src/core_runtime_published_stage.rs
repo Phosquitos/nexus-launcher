@@ -78,7 +78,7 @@ fn prepare_with<R:Read>(profile:&Path,approval:&ApprovedRelease,work:&Work,
         work.check()?;
         root.check()?;
         crate::core_entitlements::lease_owner(profile,&lease).map_err(|_|invalid("The launcher profile changed"))?;
-        if crate::core_runtime::configured_root(&crate::core::snapshot(profile)?)?!=root.path {
+        if crate::core_runtime::configured_root(&crate::core::runtime_root_view(profile)?)?!=root.path {
             return Err(core_components::stale("The approved runtime folder changed"));
         }
         Ok(())

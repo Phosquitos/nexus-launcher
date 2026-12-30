@@ -15,6 +15,7 @@ use std::{
 pub(crate) const METHODS: &[&str] = &["game-content"];
 pub(crate) const TRANSFER_BUSY: &str = "GAME_CONTENT_TRANSFER_BUSY";
 pub(crate) const INSTALL_ACTIVE: &str = "ownedInstallActive";
+pub(crate) const PREVIEW: &str = "game-content-titles";
 fn check(cancel: &AtomicBool) -> io::Result<()> {
     if cancel.load(Ordering::Acquire) {
         Err(io::Error::new(
@@ -88,19 +89,53 @@ pub(crate) fn queued_target(profile:&Path,id:&str)->io::Result<(String,bool)> {
     if saved["origin"]=="import" {
         return Ok((crate::core_import_content::queued_target(profile,id)?,true));
     }
+    browse_target(profile, id, &saved)
+}
+
+fn browse_target(profile: &Path, id: &str, saved: &Value) -> io::Result<(String,bool)> {
+    if saved["origin"] == "import" {
+        return Ok((crate::core_import_content::browse_target(profile, saved)?, true));
+    }
     use sha2::{Digest,Sha256};
     let owner=fs::metadata("/proc/self")?.uid();
     let lease=profile_directory(profile,owner)?;
     let (receipt,base)=crate::core_install_state::parent_game(&lease,owner,id)?;
-    let (_,path)=crate::core_play::game_path(profile,&saved)?;
+    let (_,path)=crate::core_play::game_path(profile,saved)?;
     let location=crate::core_game_libraries::recorded(profile,&lease,owner,&receipt["library"])?;
-    if !location.path.to_str().is_some_and(|s|s.len()<190&&!s.contains(';')) || !crate::core_package_plan::content_id(receipt["content"].as_str().unwrap_or("")) {
+    if !location.path.to_str().is_some_and(|s|s.len()<190&&!s.contains(';')) {
+        return Err(invalid("Choose a shorter library path without semicolons for managed add-ons."));
+    }
+    if !crate::core_package_plan::content_id(receipt["content"].as_str().unwrap_or("")) {
         return Err(invalid("This game's library or original package cannot bind a separate add-on"));
     }
     let m=base.metadata()?;
     let receipt_stamp=crate::core_install_state::receipt_version(&lease,owner,id)?;
-    let binding=json!(["native-content-parent",id,path,m.dev(),m.ino(),receipt_stamp,signature(&saved)]);
+    let binding=json!(["native-content-parent",id,path,m.dev(),m.ino(),receipt_stamp,signature(saved)]);
     Ok((format!("{:x}",Sha256::digest(binding.to_string().as_bytes())),false))
+}
+
+struct Preview {
+    owner: String,
+    configured: String,
+    scope: Arc<StoreReadScope>,
+    selection: Value,
+    titles: Vec<Value>,
+}
+
+// Surface only known, localized causes. Never relay filesystem error details.
+fn location_message(error: &io::Error) -> Option<&'static str> {
+    match error.to_string().as_str() {
+        "The imported game has no recorded content data root" => Some("The imported game has no recorded content data root"),
+        "Choose a shorter library path without semicolons for managed add-ons." => Some("Choose a shorter library path without semicolons for managed add-ons."),
+        "This game's library or original package cannot bind a separate add-on" => Some("The base game's package binding is unavailable"),
+        _ => None,
+    }
+}
+
+// Only an unbound installation can finish with the same request's display
+// proof. Keep time for the final identity checks; never extend its expiry.
+fn display_only(bound: bool, binding: Option<&str>, proof: &crate::core_entitlements::LibraryProof) -> bool {
+    !bound && binding.is_some() && proof.expiry > chrono::Utc::now() + chrono::Duration::seconds(12)
 }
 
 fn read(
@@ -110,14 +145,17 @@ fn read(
     account: &str,
     observe_only: bool,
     cancel: Arc<AtomicBool>,
+    preview: std::sync::mpsc::Sender<Preview>,
 ) -> io::Result<VerifiedPlan> {
     check(&cancel)?;
     let owner = fs::metadata("/proc/self")?.uid();
     let id = saved["id"]
         .as_str()
         .ok_or_else(|| invalid("Missing game identity"))?;
-    let scope = StoreReadScope::capture(profile);
-    let target=queued_target(profile,id).ok();
+    let scope = StoreReadScope::capture(profile).map(Arc::new);
+    let target = browse_target(profile, id, saved);
+    let location_error = target.as_ref().err().and_then(location_message);
+    let target = target.ok();
     let (_, path) = crate::core_play::game_path(profile, saved)?;
     let dir = directory(&path)?;
     let before = dir.metadata()?;
@@ -142,26 +180,46 @@ fn read(
     };
     let (proof, binding) = proof_for_browse(&[])?;
     check(&cancel)?;
-    let mut discovery = crate::core_content_catalog::discover_content(
-        &base,
-        saved["offerProductId"].as_str(),
-        &installed,
-        &proof,
-        cancel.clone(),
-    )?;
-    check(&cancel)?;
-    // Preserve the normal feed when the optional public reverse lookup is unavailable.
     let managed = matches!(target, Some((_, false)));
-    if managed {
-        let _ = discovery.include_downloads(cancel.clone());
+    let discovery = std::thread::scope(|threads| -> io::Result<_> {
+        let lookup = managed.then(|| threads.spawn(|| crate::core_content_catalog::download_ids(
+            saved["storeId"].as_str().unwrap(), &market, cancel.clone())));
+        let publish = |titles: Vec<Value>| {
+            if let Some(scope) = &scope {
+                let _ = preview.send(Preview {owner: account.into(), configured: configured.into(),
+                    scope: scope.clone(), selection: signature(saved), titles});
+            }
+        };
+        let mut shown = Vec::new();
+        let mut discovery = crate::core_content_catalog::discover_with_titles(
+            &base, saved["offerProductId"].as_str(), &installed, &proof, cancel.clone(),
+            |titles| { shown = titles.clone(); publish(titles); },
+        )?;
         check(&cancel)?;
-    }
-    // Network discovery can outlive the initial entitlement snapshot. Re-query the
-    // real SDK, never turn bundle membership into a grant or reuse expired rights.
-    let ids = if managed { discovery.download_checks(&proof) } else { Vec::new() };
+        let titles = discovery.titles();
+        let empty = titles.is_empty();
+        if !empty && titles != shown { publish(titles); }
+        // Optional public lookup must never displace the normal feed on failure.
+        if let Some(Ok(Ok(ids))) = lookup.map(|job| job.join()) {
+            check(&cancel)?;
+            let _ = discovery.include_downloads(ids, cancel.clone());
+            if empty { publish(discovery.titles()); }
+        }
+        Ok(discovery)
+    })?;
+    check(&cancel)?;
+    // Every installable target still needs post-discovery checks. Without a
+    // target there are no direct checks, so avoid re-fetching the same feed
+    // when it is fresh and the final Store binding can be checked locally.
+    let ids = if target.is_some() { discovery.download_checks(&proof) } else { Vec::new() };
     let mut batches = ids.chunks(32);
-    let (mut current, current_binding) = proof_for_browse(batches.next().unwrap_or_default())?;
-    if binding != current_binding { return Err(invalid("The Store session changed during add-on discovery")); }
+    let mut current = if display_only(target.is_some(), binding.as_deref(), &proof) {
+        proof
+    } else {
+        let (current, current_binding) = proof_for_browse(batches.next().unwrap_or_default())?;
+        if binding != current_binding { return Err(invalid("The Store session changed during add-on discovery")); }
+        current
+    };
     for batch in batches {
         check(&cancel)?;
         let (extra, extra_binding) = proof_for_browse(batch)?;
@@ -179,17 +237,11 @@ fn read(
     }
     check(&cancel)?;
     let mut items = discovery.items(&current, &installed)?;
-    let target=target.filter(|key|queued_target(profile,id).as_ref().ok()==Some(key));
-    let install_supported=target.is_some()&&current.entries.get(saved["storeId"].as_str().unwrap()).is_some_and(|(kind,until)|matches!(*kind,"owned"|"gamepass")&&*until>chrono::Utc::now());
-    for item in &mut items{if install_supported&&item["status"]=="available"&&matches!(item["access"].as_str(),Some("owned"|"gamepass")){item["installable"]=json!(true);item["note"]=json!("A unique related PC package and current account licenses were verified. Install-time licensing is checked again.");}}
-
     let latest = game(profile, id)?;
+    let target = target.filter(|key| browse_target(profile, id, &latest).as_ref().ok() == Some(key));
+    let reason = location_error.or(apply_access(&mut items, target.is_some(), &current, saved["storeId"].as_str().unwrap()));
     let info = fs::symlink_metadata(&path)?;
-    let current_market = crate::core_entitlements::effective_market(
-        snapshot(profile)?["settings"]["market"]
-            .as_str()
-            .unwrap_or("neutral"),
-    );
+    let current_market = crate::core_entitlements::effective_market(&crate::core_market::current(profile)?);
     if signature(&latest) != signature(saved)
         || installed_products(profile, &latest, id, owner)? != installed
         || !info.is_dir()
@@ -208,15 +260,30 @@ fn read(
         ));
     }
     check(&cancel)?;
-    let plan = json!({"gameId":id,"checkedAt":current.checked_at,"expiresAtMs":current.expiry.timestamp_millis(),"runtimeSupported":install_supported,"runtimeReason":if install_supported{Value::Null}else{json!("This installation has no verified content binding or base access. Existing files were kept; no license was unlocked.")},"items":items});
+    let plan = json!({"gameId":id,"checkedAt":current.checked_at,"expiresAtMs":current.expiry.timestamp_millis(),"runtimeSupported":reason.is_none(),"runtimeReason":reason,"items":items});
     Ok(VerifiedPlan{owner:current.account,market,plan,target:target.map(|(key,_)|key),scope})
+}
+fn apply_access(items: &mut [Value], bound: bool, proof: &crate::core_entitlements::LibraryProof, base: &str) -> Option<&'static str> {
+    let now = chrono::Utc::now();
+    let reason = if !bound {
+        Some("Nexus could not verify where to install add-ons for this game. Check the game and content folders, then refresh. No files were changed.")
+    } else if proof.expiry <= now || !proof.entries.get(base).is_some_and(|(kind, until)| matches!(*kind,"owned"|"gamepass") && *until > now) {
+        Some("Nexus could not verify Store access to the base game. Check the game edition in your library, then refresh. Add-on licenses are checked separately.")
+    } else { None };
+    for item in items {
+        if reason.is_none() && item["status"] == "available" && matches!(item["access"].as_str(), Some("owned"|"gamepass")) {
+            item["installable"] = json!(true);
+            item["note"] = json!("A unique related PC package and current account licenses were verified. Install-time licensing is checked again.");
+        }
+    }
+    reason
 }
 pub(crate) struct VerifiedPlan {
     pub owner:String,
     market:String,
     pub plan:Value,
     target:Option<String>,
-    scope: Option<StoreReadScope>,
+    scope: Option<Arc<StoreReadScope>>,
 }
 impl VerifiedPlan {
     pub(crate) fn visible_in(&self, profile: &Path, configured: &str) -> bool {
@@ -238,6 +305,7 @@ impl VerifiedPlan {
 }
 struct Job {
     id: String,
+    preview: std::sync::mpsc::Receiver<Preview>,
     cancel: Arc<AtomicBool>,
     observe_only: bool,
     worker: Option<JoinHandle<io::Result<VerifiedPlan>>>,
@@ -279,7 +347,7 @@ impl Service {
         &mut self,
         profile: &Path,
         request: &str,
-        id: &str,
+        selected: &Value,
         configured: &str,
         account: &str,
         observe_only: bool,
@@ -287,7 +355,8 @@ impl Service {
         if self.busy() {
             return Err(invalid("A related-content lookup is already running"));
         }
-        let saved = game(profile, id)?;
+        let selected = signature(selected);
+        let (sender, preview) = std::sync::mpsc::channel();
         let profile = PathBuf::from(profile);
         let market = configured.to_owned();
         let account = account.to_owned();
@@ -295,14 +364,30 @@ impl Service {
         let signal = cancel.clone();
         let worker = std::thread::Builder::new()
             .name("nexus-game-content".into())
-            .spawn(move || read(&profile, &saved, &market, &account, observe_only, signal))?;
+            .spawn(move || {
+                let saved = game(&profile, selected["id"].as_str().unwrap_or_default())?;
+                if signature(&saved) != selected { return Err(invalid("The game or Store context changed. Refresh content.")); }
+                read(&profile, &saved, &market, &account, observe_only, signal, sender)
+            })?;
         self.job = Some(Job {
             id: request.into(),
+            preview,
             cancel,
             observe_only,
             worker: Some(worker),
         });
         Ok(())
+    }
+    pub fn preview(&self, profile: &Path, data: &Value) -> Option<Value> {
+        let job = self.job.as_ref()?;
+        let preview = job.preview.try_recv().ok()?;
+        if job.cancel.load(Ordering::Acquire) || preview.titles.is_empty()
+            || crate::core_install_queue::waiting::Waiting::account(&data["auth"])? != preview.owner
+            || data["settings"]["market"].as_str().unwrap_or("neutral") != preview.configured
+            || !preview.scope.market_current(profile, &preview.configured)
+            || !data["games"].as_array()?.iter().any(|g| g["id"] == preview.selection["id"]
+                && g["installState"] == "ready" && signature(g) == preview.selection) { return None; }
+        Some(json!({"request":job.id,"gameId":preview.selection["id"],"items":preview.titles}))
     }
     pub fn poll(&mut self) -> Option<(String, io::Result<VerifiedPlan>)> {
         if !self
@@ -328,6 +413,59 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_a_fresh_unbound_display_with_session_binding_can_skip_a_duplicate_feed() {
+        let mut proof = crate::core_entitlements::LibraryProof {
+            account: "fixture".into(), market: "CZ".into(), checked_at: String::new(),
+            expiry: chrono::Utc::now() + chrono::Duration::seconds(60),
+            entries: Default::default(), purchased_roots: Default::default(),
+        };
+        let binding = Some("license:00000000-0000-0000-0000-000000000001:");
+        assert!(display_only(false, binding, &proof));
+        assert!(!display_only(true, binding, &proof));
+        assert!(!display_only(false, None, &proof));
+        for remaining in [10, 0, -1] {
+            proof.expiry = chrono::Utc::now() + chrono::Duration::seconds(remaining);
+            assert!(!display_only(false, binding, &proof));
+        }
+        assert_eq!(location_message(&invalid("private filesystem detail")), None);
+        for message in ["The imported game has no recorded content data root",
+            "Choose a shorter library path without semicolons for managed add-ons.",
+            "This game's library or original package cannot bind a separate add-on"] {
+            let reason = location_message(&invalid(message)).unwrap();
+            assert_ne!(crate::i18n::Lang::new("cs").text(reason),reason);
+        }
+    }
+
+    #[test]
+    fn content_base_and_target_are_independent_of_addon_access() {
+        let now = chrono::Utc::now();
+        let until = now + chrono::Duration::minutes(1);
+        let base = "AAA000000001";
+        let addon = "BBB000000002";
+        let mut proof = crate::core_entitlements::LibraryProof {
+            account: "fixture".into(), market: "CZ".into(), checked_at: String::new(), expiry: until,
+            entries: [(addon.into(), ("gamepass", until))].into(), purchased_roots: Default::default(),
+        };
+        let mut items = [json!({"productId":addon,"access":"gamepass","status":"available","installable":false})];
+        let access = apply_access(&mut items, true, &proof, base).unwrap();
+        assert_eq!(items[0]["installable"],false);
+        for entry in [("other",until),("owned",now)] {
+            proof.entries.insert(base.into(),entry);
+            assert_eq!(apply_access(&mut items,true,&proof,base),Some(access));
+        }
+        proof.entries.insert(base.into(),("gamepass",until));
+        let location = apply_access(&mut items, false, &proof, base).unwrap();
+        assert_ne!(access, location);
+        assert_eq!(items[0]["installable"],false);
+        for message in [access,location] {
+            assert_ne!(crate::i18n::Lang::new("cs").text(message),message);
+            assert_eq!(crate::i18n::Lang::new("de").text(message),message);
+        }
+        assert!(apply_access(&mut items,true,&proof,base).is_none());
+        assert_eq!(items[0]["installable"],true);
+    }
+
+    #[test]
     fn read_admission_excludes_only_overlapping_transfer_targets() {
         let game = json!({"id":"installed","storeId":"AAA000000001","offerProductId":"AAA000000002","path":"/library/Chosen"});
         for row in [json!({"gameId":"installed","kind":"update"}), json!({"id":"installed"}),
@@ -343,7 +481,7 @@ mod tests {
 
     #[test]
     fn only_a_browse_that_may_renew_blocks_the_next_transfer() {
-        let mut job = Job { id:"read".into(), cancel:Arc::new(AtomicBool::new(false)), observe_only:true, worker:None };
+        let mut job = Job { id:"read".into(), preview:std::sync::mpsc::channel().1, cancel:Arc::new(AtomicBool::new(false)), observe_only:true, worker:None };
         let signal = job.cancel.clone();
         let mut service = Service::default();
         service.job = Some(job);

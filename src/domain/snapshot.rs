@@ -139,7 +139,7 @@ pub fn games(snapshot: &Json) -> Vec<GameVm> {
 }
 
 pub fn game(snapshot: &Json, id: &str) -> Option<GameVm> {
-    snapshot.items("games").iter().filter_map(GameVm::from_json).find(|game| game.id == id)
+    snapshot.items("games").iter().filter(|row|row.text("id")==Some(id)).find_map(GameVm::from_json)
 }
 
 /// Only the Core's verified installed families are selectable, never the
@@ -336,6 +336,11 @@ fn recovered_queue_requires_distinct_core_permission() {
     assert_eq!(row.control_method(), None);
 }
 
+pub fn active_downloads(snapshot: &Json) -> Vec<DownloadVm> {
+    snapshot.items("downloads").iter().filter(|row| matches!(row.text("status"), Some("running"|"paused"|"queued")))
+        .filter_map(DownloadVm::from_json).collect()
+}
+
 pub fn downloads(snapshot: &Json) -> Vec<DownloadVm> {
     snapshot.items("downloads").iter().filter_map(DownloadVm::from_json).collect()
 }
@@ -376,21 +381,25 @@ pub fn xbox_recent_key(key: &str) -> bool {
 /// Merge recorded launches with the signed-in player's Xbox title history.
 /// A catalog match or matching installed Xbox TitleId can promote a history
 /// entry to an installed row. A name match can only hide an older duplicate.
-pub fn home_recent<'a>(snapshot: &Json, xbox: Option<&Json>, xbox_product: impl Fn(u32) -> Option<&'a str>, installed_title: impl Fn(&GameVm) -> Option<u32>) -> Vec<GameVm> {
+pub fn played_history<'a>(snapshot: &Json, xbox: Option<&Json>, xbox_product: impl Fn(u32) -> Option<&'a str>, installed_title: impl Fn(&GameVm) -> Option<u32>) -> Vec<GameVm> {
+    merge_history(&games(snapshot), xbox, xbox_product, installed_title)
+}
+
+pub(crate) fn merge_history<'a>(installed: &[GameVm], xbox: Option<&Json>, xbox_product: impl Fn(u32) -> Option<&'a str>, installed_title: impl Fn(&GameVm) -> Option<u32>) -> Vec<GameVm> {
     let parse = |value: &str| chrono::DateTime::parse_from_rfc3339(value).ok();
     let name_key = |name: &str| {
         let name = name.trim().to_lowercase();
         name.strip_suffix(" - windows").or_else(|| name.strip_suffix(" (windows)")).unwrap_or(&name).to_owned()
     };
-    let mut entries = recently_played(snapshot).into_iter().filter_map(|g| Some((parse(g.last_played.as_deref()?)?, g))).collect::<Vec<_>>();
-    let installed = games(snapshot);
+    let mut entries = installed.iter().filter_map(|g| Some((parse(g.last_played.as_deref()?)?, g.clone()))).collect::<Vec<_>>();
+    entries.sort_by(|a,b| b.0.cmp(&a.0));
     use std::collections::{HashMap, HashSet};
     let mut local_by_name = HashMap::new();
     for (i,(_,game)) in entries.iter().enumerate() {
         local_by_name.entry(name_key(&game.title)).and_modify(|index|*index=None).or_insert(Some(i));
     }
     let mut installed_by_name: HashMap<String, Option<&GameVm>> = HashMap::new();
-    for local in &installed {
+    for local in installed {
         if !local.ready() || local.id.is_empty() || xbox_recent_key(&local.id) { continue; }
         installed_by_name.entry(name_key(&local.title)).and_modify(|value|*value=None).or_insert(Some(local));
     }
@@ -458,7 +467,7 @@ pub fn home_recent<'a>(snapshot: &Json, xbox: Option<&Json>, xbox_product: impl 
         }
     }
     entries.sort_by(|a,b| b.0.cmp(&a.0));
-    entries.into_iter().take(3).map(|(_,game)|game).collect()
+    entries.into_iter().map(|(_,game)|game).collect()
 }
 /// Source `recentlyInstalledGames` (renderer/home-shelves.ts).
 pub fn recently_installed(snapshot: &Json) -> Vec<GameVm> {
@@ -758,11 +767,21 @@ pub(crate) fn component_plan_expired(plan:&Json)->bool {
             .contains(&chrono::Utc::now().signed_duration_since(at).num_seconds())))
 }
 
-pub fn top_status(snapshot: &Json, t: &crate::i18n::Lang) -> Option<(String, String)> {
+pub struct TopStatus {
+    pub label: String,
+    pub tooltip: String,
+    pub update_available: bool,
+}
+
+pub fn top_status(snapshot: &Json, t: &crate::i18n::Lang) -> Option<TopStatus> {
     // Native Core publishes the reviewed plan into componentUpdates; legacy
     // fixture snapshots without that field retain the previous projection.
     if snapshot.flag("componentRestartRequired")==Some(true) {
-        return Some((t.t("ui.restart_available_cad1527"),t.t("native.restart_nexus_to_finish_the_component_upda_4ad417b779")));
+        return Some(TopStatus {
+            label: t.t("ui.restart_available_cad1527"),
+            tooltip: t.t("native.restart_nexus_to_finish_the_component_upda_4ad417b779"),
+            update_available: false,
+        });
     }
     if snapshot.child("componentUpdates").is_some() {
         let plan=pending_component_plan(snapshot)?;
@@ -770,7 +789,11 @@ pub fn top_status(snapshot: &Json, t: &crate::i18n::Lang) -> Option<(String, Str
             .filter_map(|item|Some(format!("{} {}",t.text(item.text("label")?),item.text("targetVersion")?.chars().take(80).collect::<String>())))
             .collect::<Vec<_>>();
         if updates.is_empty(){return None;}
-        return Some((t.t("ui.update_available_ff8b555"),t.t_values("home.available_updates",&[("updates",&updates.join(", "))])));
+        return Some(TopStatus {
+            label: t.t("ui.update_available_ff8b555"),
+            tooltip: t.t_values("home.available_updates", &[("updates", &updates.join(", "))]),
+            update_available: true,
+        });
     }
     let launcher = snapshot.child("launcherUpdate").cloned().unwrap_or_else(Json::object);
     let restart = launcher.bool_or("restartRequired", false);
@@ -817,7 +840,7 @@ pub fn top_status(snapshot: &Json, t: &crate::i18n::Lang) -> Option<(String, Str
         " ",
     );
     let label = if restart { t.t_values("ui.restart_available_cad1527", &[]) } else { t.t_values("ui.update_available_ff8b555", &[]) };
-    Some((label, title))
+    Some(TopStatus { label, tooltip: title, update_available: !restart })
 }
 
 pub fn stamp(value: &str) -> String {
@@ -879,7 +902,9 @@ mod tests {
             {"id":"nexus","installed":{},"updateAvailable":true,"available":{"version":"runtime-12"}},
             {"id":"nexus-cachyos","installed":{},"updateAvailable":true,"available":{"version":"cachyos-10"}}
         ]}}));
-        let (_, text) = top_status(&data, &pl).unwrap();
+        let status = top_status(&data, &pl).unwrap();
+        assert!(status.update_available);
+        let text = status.tooltip;
         assert!(text.contains("Środowisko uruchomieniowe Nexus 12"));
         assert!(text.contains("Środowisko uruchomieniowe CachyOS 10"));
         assert_eq!(crate::domain::util::runtime_family_label("custom", &pl), "custom");
@@ -892,12 +917,18 @@ mod tests {
             {"id":"backend","state":"deferred","label":"Nexus Backend","targetVersion":"9.1.0"},
             {"id":"runtime-nexus","state":"ready","label":"Standard runtime","targetVersion":"runtime-fixture"}
         ]}}});
-        let (badge,body)=top_status(&parse(&value),&lang).unwrap();
+        let TopStatus { label: badge, tooltip: body, update_available } = top_status(&parse(&value), &lang).unwrap();
+        assert!(update_available);
         assert!(badge.contains("Update"));assert!(body.contains("runtime-fixture"));assert!(!body.contains("9.1.0"));
         value["componentUpdates"]["running"]=true.into();assert!(top_status(&parse(&value),&lang).is_none());
         value["componentUpdates"]["running"]=false.into();value["componentUpdates"]["result"]=serde_json::json!({"planId":"one"});
         assert!(top_status(&parse(&value),&lang).is_none());
-        value["componentRestartRequired"]=true.into();assert!(top_status(&parse(&value),&lang).unwrap().0.contains("Restart"));
+        value["componentRestartRequired"]=true.into();
+        let status = top_status(&parse(&value), &lang).unwrap();
+        assert!(status.label.contains("Restart") && !status.update_available);
+        let legacy = parse(&serde_json::json!({"launcherUpdate":{"restartRequired":true},
+            "backend":{"releaseAvailable":true,"updateAvailable":true,"releaseVersion":"1.0"}}));
+        assert!(!top_status(&legacy, &lang).unwrap().update_available);
     }
 
 
@@ -926,7 +957,7 @@ mod tests {
             {"id":"older","title":"Earlier","lastPlayedAt":"2026-11-01T10:00:00Z"},
             {"id":"latest","title":"Latest","lastPlayed":"2026-11-22T10:00:00Z"}
         ]}));
-        let ids:Vec<_>=recently_played(&snapshot).into_iter().map(|g|g.id).collect();assert_eq!(ids,vec!["latest","older"]);assert_eq!(home_recent(&snapshot,None,|_|None,|_|None)[0].id,"latest");
+        let ids:Vec<_>=recently_played(&snapshot).into_iter().map(|g|g.id).collect();assert_eq!(ids,vec!["latest","older"]);assert_eq!(played_history(&snapshot,None,|_|None,|_|None)[0].id,"latest");
     }
     #[test]
     fn newer_xbox_history_updates_the_installed_card_before_catalog_identity_resolves(){
@@ -936,7 +967,7 @@ mod tests {
         let xbox=parse(&serde_json::json!([
             {"titleId":"1234","name":"Age of Empires II: Definitive Edition","lastPlayed":"2026-12-10T18:50:00Z","imageUrl":"https://store-images.s-microsoft.com/image/x"}
         ]));
-        let recent=home_recent(&snapshot,Some(&xbox),|_: u32| None,|game| (game.id=="aoe").then_some(1234u32));
+        let recent=played_history(&snapshot,Some(&xbox),|_: u32| None,|game| (game.id=="aoe").then_some(1234u32));
         assert_eq!(recent.len(),1);
         assert_eq!(recent[0].id,"aoe");
         assert_eq!(recent[0].last_played.as_deref(),Some("2026-12-10T18:50:00Z"));
@@ -949,7 +980,7 @@ mod tests {
         let xbox=parse(&serde_json::json!([
             {"titleId":"1234","name":"Age of Empires II: Definitive Edition","lastPlayed":"2026-12-10T18:50:00Z","imageUrl":"https://store-images.s-microsoft.com/image/x"}
         ]));
-        let recent=home_recent(&snapshot,Some(&xbox),|_: u32| None,|game| (game.id=="aoe").then_some(1234u32));
+        let recent=played_history(&snapshot,Some(&xbox),|_: u32| None,|game| (game.id=="aoe").then_some(1234u32));
         assert_eq!(recent.len(),1);
         assert_eq!(recent[0].id,"aoe");
         assert_eq!(recent[0].last_played.as_deref(),Some("2026-12-10T18:50:00Z"));
@@ -962,7 +993,7 @@ mod tests {
         let xbox=parse(&serde_json::json!([
             {"titleId":"9999","name":"Age of Empires II: Definitive Edition","lastPlayed":"2026-12-09T18:50:00Z"}
         ]));
-        let recent=home_recent(&snapshot,Some(&xbox),|_: u32| None,|game| (game.id=="aoe").then_some(1234u32));
+        let recent=played_history(&snapshot,Some(&xbox),|_: u32| None,|game| (game.id=="aoe").then_some(1234u32));
         assert_eq!(recent.len(),2);
         assert!(recent.iter().any(|game| game.id=="xbox-recent:9999"));
     }

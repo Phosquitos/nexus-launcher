@@ -1,5 +1,6 @@
+import { HeaderAction } from "shell.slint";
 import { PadScrollHook, PadScrollLayer } from "../primitives.slint";
-import { KeyboardTextInput } from "../primitives.slint";
+import { SearchField } from "../primitives.slint";
 // Library (ui-inventory S-03): page header with update-check/import actions,
 // filter bar (access, play state, Game Pass order, search, refresh), the merged
 // installed/account grid and the source pagination + notes. Card hover/select
@@ -7,150 +8,89 @@ import { KeyboardTextInput } from "../primitives.slint";
 
 import { Tokens } from "../tokens.slint";
 
-import { DesktopSelect, PrimaryButton, SecondaryButton, CatalogAction, Ring, Kind, Focus, Spinner, SelectControl, CheckField } from "../primitives.slint";
-import { GameArt, Pill, Tag } from "../components.slint";
+import { IconButton, SecondaryButton, Ring, Kind, Focus, Spinner, SelectControl } from "../primitives.slint";
+import { GridCover } from "../components.slint";
 import { GameCard, LibraryRow } from "../models.slint";
 
-// Installed game card (`library-card` in `.catalog-card`): square cover,
-// title/publisher/license block, status footer and the card menu button.
-export component LibraryGameCard inherits Rectangle {
-    in property <GameCard> card;
-    callback opened;
-    callback menu-opened;
-
-    background: (card.focus-id > 0 && Focus.focused == card.focus-id) || hover-hit.has-hover ? #24272b : Tokens.card-background;
-    border-width: 1px;
-    border-color: card.focus-id > 0 && Focus.focused == card.focus-id ? #5a5f66 : (hover-hit.has-hover ? #50555b : Tokens.card-border);
-    border-radius: Tokens.card-radius;
-    // square cover + 71px text block + 34px status + margins
-    height: root.width - 2px + 132px;
-    horizontal-stretch: 1.0;
-    vertical-stretch: 0.0;
-
-    cover-side := Rectangle {
-        width: parent.width - 2px;
-        height: parent.width - 2px;
-        x: 1px;
-        y: 1px;
-        GameArt { width: parent.width; height: parent.height; source: card.art; loaded: card.loaded; fit: card.fit; }
-    }
-    VerticalLayout {
-        x: 11px;
-        width: parent.width - 22px;
-        y: root.width + 10px;
-        height: 60px;
-        spacing: 4px;
-        Text { text: card.title; color: Tokens.text; font-size: 13px; font-weight: 650; overflow: elide; }
-        Text { text: card.subtitle; color: #9da2a8; font-size: 10px; overflow: elide; }
-        Text { text: card.line3; color: #c6c9cc; font-size: 10px; overflow: elide; }
-    }
-    Rectangle {
-        x: 11px;
-        y: root.width + 80px;
-        width: parent.width - 22px;
-        height: 34px;
-        background: transparent;
-        Image {
-            source: @image-url("../../assets/icons/circle-alert.svg");
-            visible: card.status-tone == "amber";
-            x: 0px; y: 10px; width: 14px; height: 14px;
-        }
-        Image {
-            source: @image-url("../../assets/icons/folder-open.svg");
-            visible: card.status-tone == "grey";
-            x: 0px; y: 10px; width: 14px; height: 14px;
-        }
-        Image {
-            source: @image-url("../../assets/icons/check.svg");
-            visible: card.status-tone == "green";
-            x: 0px; y: 10px; width: 14px; height: 14px;
-        }
-        Text { x: 21px; width: parent.width - 21px; height: parent.height; text: card.status; color: #b8bec6; font-size: 11px; vertical-alignment: center; }
-    }
-    Rectangle {
-        x: parent.width - 38px;
-        y: 8px;
-        width: 28px;
-        height: 28px;
-        border-radius: 4px;
-        background: menu-hit.has-hover ? #464b52 : #17191cd9;
-        border-width: 1px;
-        border-color: #ffffff33;
-        Image { source: @image-url("../../assets/icons/ellipsis.svg"); x: 5px; y: 5px; width: 17px; height: 17px; }
-        ring1_LibraryGameCard := Ring { id: card.menu-id; radius: 4px; }
-        menu-hit := TouchArea { clicked => { Focus.request(card.menu-id, Kind.Button); root.menu-opened(); } }
-    }
-    // Status footer (installed games).
-    ring2_LibraryGameCard := Ring { id: card.focus-id; radius: Tokens.card-radius; }
-    hover-hit := TouchArea {
-        width: parent.width;
-        height: parent.height - 44px;
-        clicked => { Focus.request(card.focus-id, Kind.Card); root.opened(); }
+// Stretch only the centre of a pre-rendered capsule. The software renderer
+// can reuse both end caps without a blur pass or distortion of the glow.
+export component Capsule inherits Rectangle {
+    in property <image> art;
+    in property <length> bleed;
+    private property <length> cap: min(self.width / 2, self.height / 2) + bleed;
+    for i in 3: Image {
+        source: root.art; image-fit: fill;
+        x: i == 0 ? -root.bleed : i == 1 ? root.cap - root.bleed : root.width + root.bleed - root.cap;
+        y: -root.bleed; height: root.height + 2 * root.bleed;
+        width: i == 1 ? root.width + 2 * root.bleed - root.cap * 2 : root.cap;
+        source-clip-x: i == 0 ? 0 : i == 1 ? root.art.height / 2 : root.art.width - root.art.height / 2;
+        source-clip-width: i == 1 ? root.art.width - root.art.height : root.art.height / 2;
+        source-clip-height: root.art.height;
     }
 }
 
-// Not-yet-installed account product (`LibraryProductCard`).
-export component LibraryProductCard inherits Rectangle {
-    in property <GameCard> card;
-    callback opened;
-    callback install;
-
-    background: hover-hit.has-hover ? #24272b : Tokens.card-background;
-    border-width: 1px;
-    border-color: hover-hit.has-hover ? #50555b : Tokens.card-border;
-    border-radius: Tokens.card-radius;
-    height: root.width - 2px + 132px;
-    horizontal-stretch: 1.0;
-    vertical-stretch: 0.0;
-
-    cover-side := Rectangle {
-        width: parent.width - 2px;
-        height: parent.width - 2px;
-        x: 1px;
-        y: 1px;
-        GameArt { width: parent.width; height: parent.height; source: card.art; loaded: card.loaded; }
-        Rectangle {
-            x: 8px; y: 8px; width: 24px; height: 18px;
-            background: #0f1113e6;
-            border-width: 1px; border-color: #ffffff2e;
-            Text { x: 0px; width: parent.width; height: parent.height; text: card.badge; color: card.badge-tone == "ok" ? #b6d5a5 : #e4ad67; font-size: 8px; font-weight: 800; horizontal-alignment: center; vertical-alignment: center; }
-        }
-    }
-    VerticalLayout {
-        x: 11px;
-        width: parent.width - 22px;
-        y: root.width + 10px;
-        height: 60px;
-        spacing: 4px;
-        Text { text: card.title; color: Tokens.text; font-size: 13px; font-weight: 650; overflow: elide; }
-        Text { text: card.subtitle; color: #9da2a8; font-size: 10px; overflow: elide; }
-        Text { text: card.line3; color: #c6c9cc; font-size: 10px; overflow: elide; }
-    }
-    Rectangle {
-        x: 10px;
-        y: root.width + 80px;
-        width: parent.width - 20px;
-        height: 34px;
-        border-radius: 5px;
-        border-width: 1px;
-        border-color: #ffffff29;
-        background: install-hit.has-hover && card.action-enabled ? #388e35 : #34383d;
-        opacity: card.action-enabled ? 1.0 : 0.42;
-        Text { x: 0px; width: parent.width; height: parent.height; text: card.action; color: install-hit.has-hover && card.action-enabled ? #ffffff : Tokens.text; font-size: 11px; font-weight: 650; horizontal-alignment: center; vertical-alignment: center; }
-        ring1_LibraryProductCard := Ring { id: card.action-id; radius: 5px; }
-        install-hit := TouchArea { enabled: card.action-enabled; clicked => { Focus.request(card.action-id, Kind.Button); root.install(); } }
-    }
-    ring2_LibraryProductCard := Ring { id: card.focus-id; radius: Tokens.card-radius; }
-    hover-hit := TouchArea {
-        width: parent.width;
-        height: parent.height - 44px;
-        clicked => { Focus.request(card.focus-id, Kind.Card); root.opened(); }
-    }
+// Animate selection weights, not pixel coordinates: resizing follows the layout
+// immediately, even midway through a reversal. Buttons never move or lose focus.
+export component TabMarker inherits Rectangle {
+    in property <int> index;
+    in property <length> first;
+    in property <length> second: first;
+    in property <length> third: first;
+    in property <length> gap;
+    in property <length> inset;
+    in property <bool> reduce-motion;
+    in property <bool> raised: true;
+    private property <float> middle: index == 1 ? 1 : 0;
+    private property <float> last: index == 2 ? 1 : 0;
+    animate middle { duration: Tokens.route-motion-duration; easing: ease-out; }
+    animate last { duration: Tokens.route-motion-duration; easing: ease-out; }
+    private property <float> b: reduce-motion ? (index == 1 ? 1 : 0) : middle;
+    private property <float> c: reduce-motion ? (index == 2 ? 1 : 0) : last;
+    x: inset + b * (first + gap) + c * (first + second + 2 * gap);
+    y: inset;
+    width: first + b * (second - first) + c * (third - first);
+    height: 44px;
+    border-radius: self.height / 2;
+    background: raised ? transparent : #44454a;
+    if raised: Capsule { bleed: 5px; art: root.height == 48px ? @image-url("../../assets/library-depth/art-100-selected-48.png") : @image-url("../../assets/library-depth/art-100-selected-44.png"); }
 }
 
-// Filter bar: label above each control (`.library-filters label`), 36px
-// controls, 44px square refresh.
+export component Choice inherits Rectangle {
+    in property <string> label;
+    in property <bool> selected;
+    in property <int> focus-id;
+    callback clicked;
+    accessible-role: button; accessible-label: root.label;
+    border-radius: self.height / 2;
+    in property <bool> raised: false;
+    private property <bool> tab: self.height == 48px;
+    private property <bool> hot: hit.has-hover && !Focus.pad;
+    background: raised ? transparent : selected ? #e1e3e5 : hit.has-hover ? Tokens.dark-hover : Tokens.dark-control;
+    border-width: raised ? 0px : ring.active ? 2px : 1px; border-color: ring.active ? white : #ffffff26;
+    if raised && !selected && (hot || (Focus.pad && ring.active)): Capsule { art: root.tab ? @image-url("../../assets/library-depth/art-100-hover-48.png") : @image-url("../../assets/library-depth/art-100-hover-44.png"); }
+    if raised && !Focus.pad && ring.active: Capsule { bleed: 16px; art: root.tab ? @image-url("../../assets/library-depth/art-100-focus-48.png") : @image-url("../../assets/library-depth/art-100-focus-44.png"); }
+    Text {
+        x: 5px; width: parent.width - 10px; height: parent.height;
+        vertical-alignment: center; horizontal-alignment: center; text: root.label; overflow: elide;
+        font-size: root.raised ? (root.tab ? 15px : 14px) : 13px;
+        font-weight: !root.raised ? 650 : root.selected ? 670 : 560;
+        color: root.raised ? (ring.active || root.hot || root.selected ? #f7f7f8 : #d5d6da) : root.selected ? #232428 : Tokens.text;
+    }
+    ring := Ring { id: root.focus-id; radius: root.height / 2; opacity: root.raised ? 0 : 1; }
+    hit := TouchArea { clicked => { Focus.request(root.focus-id, Kind.Button); root.clicked(); } }
+}
+
 export component LibraryFilters inherits Rectangle {
+    in property <bool> expanded;
+    in property <bool> compact;
+    in property <bool> alphabetical;
+    in property <string> filters-label;
+    in property <string> order-label;
+    in property <string> large-label;
+    in property <string> compact-label;
+    in property <string> count;
+    in property <int> scope;
+    callback choice(string,string);
     in property <bool> suspend-selects: false;
     in property <string> access-label;
     in property <string> access-value;
@@ -175,9 +115,6 @@ export component LibraryFilters inherits Rectangle {
     in property <int> search-id: 0;
     in property <int> refresh-id: 0;
     callback access-opened;
-    callback access-selected(string);
-    callback play-selected(string);
-    callback sort-selected(string);
     callback play-opened;
     callback sort-opened;
     callback edited(string);
@@ -187,183 +124,192 @@ export component LibraryFilters inherits Rectangle {
     property <length> access-width: min(130px, (root.width - 25px) / (root.show-sort ? 3 : 2));
     property <length> play-width: min(139px, (root.width - 25px) / (root.show-sort ? 3 : 2));
     property <length> sort-width: min(180px, root.width - root.access-width - root.play-width - 20px);
-    property <length> search-start: root.access-width + root.play-width + 20px + (root.show-sort ? root.sort-width + 10px : 0px);
-    property <bool> wrap-search: root.width - root.search-start < 208px;
-    property <length> field-y: root.wrap-search ? 76px : 0px;
-    height: root.field-y + 65px;
+    property <bool> more: root.expanded;
+    property <length> search-start: root.scope == 1 ? 54px : 156px;
+    property <length> field-y: root.more ? 76px : 0px;
+    height: root.field-y + 44px;
     horizontal-stretch: 1.0;
-
-    VerticalLayout {
+    IconButton {
+        x: 0px; y: root.field-y; focus-id: 2222; active: root.more; dark: true;
+        dark-active-fill: self.hovered ? #f2f3f5 : #e1e3e5;
+        accessible-role: button; accessible-label: root.filters-label;
+        for i in [0,1]: Rectangle {
+            x: 13px; y: 17px + i * 10px; width: 18px; height: 1px; background: root.more ? #232428 : Tokens.text;
+            Rectangle { x: i == 0 ? 2px : 10px; y: -3px; width: 7px; height: 7px; border-radius: 4px; background: root.more ? #e1e3e5 : Tokens.dark-control; border-color: root.more ? #232428 : Tokens.text; border-width: 1px; }
+        }
+        clicked => { root.choice("library-filters", ""); }
+    }
+    if root.scope != 1: Choice { x: 54px; y: root.field-y; width: 92px; height: 44px; border-radius: 9px; label: root.order-label; selected: root.alphabetical; focus-id: 2223; clicked => { root.choice("library-order", ""); } }
+    if root.width > 720px: Text { x: parent.width - 240px; y: root.field-y; width: 130px; height: 44px; text: root.count; horizontal-alignment: right; vertical-alignment: center; font-size: 14px; color: #c6cccd; overflow: elide; }
+    for n[i] in [2,3]: IconButton {
+        x: parent.width - 92px + i * 48px; y: root.field-y; focus-id: 2224 + i;
+        dark: true; active: root.compact == (i == 1);
+        dark-active-fill: self.hovered ? #f2f3f5 : #e1e3e5;
+        accessible-role: button; accessible-label: i == 0 ? root.large-label : root.compact-label;
+        accessible-checked: self.active;
+        for k in n * n: Rectangle { x: 14px + Math.mod(k,n) * (18px / n); y: 14px + Math.floor(k / n) * (18px / n); width: 18px / n - 1.5px; height: self.width; background: parent.active ? #232428 : Tokens.text; border-radius: 1px; }
+        clicked => { root.choice("library-density", i == 0 ? "large" : "compact"); }
+    }
+    if root.more: VerticalLayout {
         x: 0px; y: 0px; width: root.access-width; height: self.preferred-height;
         spacing: 5px;
         Text { text: root.access-label; color: #b8bec6; font-size: 11px; height: 16px; }
-        if root.pad: SelectControl { value: root.access-value; focus-id: root.access-id; control-width: root.access-width; control-height: 44px; opened => { root.access-opened(); } }
-        if !root.pad && !root.suspend-selects: DesktopSelect { min-width: 0px; height: 44px; model: root.access-options; current-value: root.access-value; selected(value) => { root.access-selected(value); } }
-        if !root.pad && root.suspend-selects: SelectControl { value: root.access-value; control-width: root.access-width; control-height: 44px; enabled: false; }
+        SelectControl { enabled: !root.suspend-selects; dark: true; value: root.access-value; focus-id: root.access-id; control-width: root.access-width; control-height: 44px; opened => { root.access-opened(); } }
     }
-    VerticalLayout {
+    if root.more: VerticalLayout {
         x: root.access-width + 10px; y: 0px; width: root.play-width; height: self.preferred-height;
         spacing: 5px;
         Text { text: root.play-label; color: #b8bec6; font-size: 11px; height: 16px; }
-        if root.pad: SelectControl { value: root.play-value; focus-id: root.play-id; control-width: root.play-width; control-height: 44px; opened => { root.play-opened(); } }
-        if !root.pad && !root.suspend-selects: DesktopSelect { min-width: 0px; height: 44px; model: root.play-options; current-value: root.play-value; selected(value) => { root.play-selected(value); } }
-        if !root.pad && root.suspend-selects: SelectControl { value: root.play-value; control-width: root.play-width; control-height: 44px; enabled: false; }
+        SelectControl { enabled: !root.suspend-selects; dark: true; value: root.play-value; focus-id: root.play-id; control-width: root.play-width; control-height: 44px; opened => { root.play-opened(); } }
     }
     if root.show-sort : VerticalLayout {
         x: root.access-width + root.play-width + 20px; y: 0px; width: root.sort-width; height: self.preferred-height;
         spacing: 5px;
         Text { text: root.sort-label; color: #b8bec6; font-size: 11px; height: 16px; }
-        if root.pad: SelectControl { value: root.sort-value; focus-id: root.sort-id; control-width: root.sort-width; control-height: 44px; opened => { root.sort-opened(); } }
-        if !root.pad && !root.suspend-selects: DesktopSelect { min-width: 0px; height: 44px; model: root.sort-options; current-value: root.sort-value; selected(value) => { root.sort-selected(value); } }
-        if !root.pad && root.suspend-selects: SelectControl { value: root.sort-value; control-width: root.sort-width; control-height: 44px; enabled: false; }
+        SelectControl { enabled: !root.suspend-selects; dark: true; value: root.sort-value; focus-id: root.sort-id; control-width: root.sort-width; control-height: 44px; opened => { root.sort-opened(); } }
     }
-    VerticalLayout {
-        x: root.wrap-search ? 0px : root.search-start;
+    field := VerticalLayout {
+        x: root.search-start;
         y: root.field-y;
-        width: root.width - self.x - 54px;
+        width: min(268px, root.width - self.x - 158px);
         height: self.preferred-height;
         spacing: 5px;
-            Text { text: root.search-label; color: #b8bec6; font-size: 11px; height: 16px; }
-            Rectangle {
-                height: 44px;
-                min-width: 80px;
-                horizontal-stretch: 1.0;
-                border-radius: Tokens.control-radius;
-                background: Tokens.input-background;
-                border-width: 1px;
-                border-color: !Focus.pad && Focus.focused == root.search-id ? #eeeeee : Tokens.control-border;
-                Image { x: 14px; y: 13px; width: 18px; height: 18px; source: @image-url("../../assets/icons/search.svg"); }
-                search-input := KeyboardTextInput {
-                    keyboard-id: root.search-id;
-                    x: 44px; y: 0px;
-                    width: parent.width - 58px;
-                    height: parent.height;
-                    text: root.query;
-                    single-line: true;
-                    color: #f1f3f5;
-                    font-size: Tokens.control-font-size;
-                    vertical-alignment: center;
-                    edited => { root.edited(self.text); }
-                }
-                Text {
-                    x: 44px; y: 0px;
-                    width: parent.width - 58px;
-                    height: parent.height;
-                    visible: search-input.text == "";
-                    text: root.search-placeholder;
-                    color: Tokens.muted;
-                    font-size: Tokens.control-font-size;
-                    vertical-alignment: center;
-                    wrap: no-wrap;
-                    overflow: elide;
-                }
-                sring := Ring { id: root.search-id; radius: 6px; }
-                // TextInput retains native caret placement and selection.
-            }
+
+        SearchField {
+            min-width: 80px;
+            focus-id: root.search-id;
+            text: root.query;
+            placeholder: root.search-placeholder;
+            edited(value) => { root.edited(value); }
         }
+    }
     Rectangle {
-        x: root.width - 44px;
-        y: root.field-y + 21px;
+        x: field.x + field.width + 10px;
+        y: root.field-y;
+        accessible-role: button; accessible-label: root.refresh-label;
         width: 44px;
         height: 44px;
                 border-radius: Tokens.control-radius;
-                background: refresh-hit.has-hover && root.refresh-enabled ? Tokens.secondary-hover : Tokens.secondary-background;
+                background: refresh-hit.pressed ? Tokens.dark-pressed : refresh-hit.has-hover && root.refresh-enabled ? Tokens.dark-hover : Tokens.dark-control;
                 border-width: 1px;
-                border-color: Tokens.control-border;
+                border-color: Tokens.dark-border;
                 opacity: root.refresh-enabled ? 1.0 : 0.5;
                 Image { visible: !root.refresh-busy; source: @image-url("../../assets/icons/refresh-cw.svg"); x: 13px; y: 13px; width: 18px; height: 18px; }
                 Spinner { visible: root.refresh-busy; spinner-size: 18px; x: 13px; y: 13px; }
-                rring := Ring { id: root.refresh-id; radius: 6px; enabled: root.refresh-enabled; }
+                rring := Ring { id: root.refresh-id; radius: Tokens.control-radius; enabled: root.refresh-enabled; }
                 refresh-hit := TouchArea { enabled: root.refresh-enabled; clicked => { Focus.request(root.refresh-id, Kind.Button); root.refreshed(); } }
     }
 }
 
-// One typed card for both rows: installed games render the status footer and
-// the "..." menu, account products render the access badge and install action.
 export component LibraryCard inherits Rectangle {
     in property <GameCard> card;
+    in property <string> manage-label;
     in property <bool> selected: false;
+    in property <bool> tracked: true;
     in property <bool> hovered: hit.has-hover;
     callback opened;
     callback menu-opened;
     callback menu-at(length, length);
-    callback installed;
+    callback store-page;
 
-    background: hovered || (card.focus-id > 0 && Focus.focused == card.focus-id) ? #24272b : Tokens.card-background;
-    border-width: 1px;
-    border-color: root.selected ? Tokens.focus-ring : (hovered || (card.focus-id > 0 && Focus.focused == card.focus-id) ? #5a5f66 : Tokens.card-border);
-    border-radius: Tokens.card-radius;
-    height: root.width - 2px + 117px;
-    clip: true;
-    horizontal-stretch: 1.0;
-    vertical-stretch: 0.0;
-
-    GameArt { x: 1px; y: 1px; width: parent.width - 2px; height: parent.width - 2px; source: card.art; loaded: card.loaded; fit: card.fit; }
+    height: root.width + (card.product ? 54px : 40px);
+    background: transparent;
+    accessible-role: button; accessible-label: card.title + " " + card.status;
+    GridCover {
+        width: root.width; source: card.art; loaded: card.loaded; fit: card.fit;
+        highlighted: cring.active || (!Focus.pad && !Focus.keyboard && (root.selected || root.hovered));
+    }
     Rectangle {
-        visible: card.product && card.badge != "";
-        x: 9px; y: 9px; width: card.badge == "PC" ? 26px : 80px; height: 18px;
-        background: #0f1113e6;
-        border-width: 1px;
-        border-color: #ffffff2e;
-        Text { x: 0px; width: parent.width; height: parent.height; text: card.badge; color: card.badge-tone == "ok" ? #b6d5a5 : #e4ad67; font-size: 8px; font-weight: 800; horizontal-alignment: center; vertical-alignment: center; }
+        x: 0px; y: 0px; width: parent.width; height: self.width; clip: true;
+        if card.status-tone == "green": Rectangle {
+            property <bool> small: root.width < 260px;
+            x: small ? 8px : 12px; y: root.width - self.height - self.x;
+            width: min(max(0px, root.width - 2 * self.x), status.preferred-width + 53px);
+            height: max(small ? 32px : 36px, status.preferred-height + 12px);
+            border-radius: self.height / 2; background: #121d1b;
+            Image { x: 13px; width: 17px; height: 17px; source: @image-url("../../assets/icons/refresh-cw.svg"); colorize: #b7e7b0; }
+            status := Text { x: 38px; width: max(0px, parent.width - 51px); height: parent.height;
+                text: card.status; color: Tokens.text; font-size: parent.small ? 12px : 14px; font-weight: 650;
+                wrap: word-wrap; vertical-alignment: center; }
+        }
+        if card.status-tone != "" && card.status-tone != "green": Rectangle {
+            x: 9px; y: parent.height - 44px; height: 35px;
+            width: parent.width - 18px;
+            background: #11161bef; border-radius: 8px;
+            Image { x: 9px; width: 17px; height: 17px; source: card.status-tone == "amber" ? @image-url("../../assets/icons/circle-alert.svg") : @image-url("../../assets/icons/download.svg"); }
+            if card.transfer-percent >= 0: Rectangle {
+                x: 34px; width: parent.width - 92px; height: 5px; background: #454c50; border-radius: 3px;
+                Rectangle { x: 0px; width: parent.width * card.transfer-percent / 100; background: #a6d99b; border-radius: 3px; }
+            }
+            if parent.width > 35px: Text { x: card.transfer-percent >= 0 ? parent.width - 48px : 32px; width: parent.width - self.x - 6px; text: card.status; color: card.status-tone == "amber" ? Tokens.amber : Tokens.text; font-size: 12px; overflow: elide; }
+        }
     }
-    VerticalLayout {
-        x: 11px;
-        width: parent.width - 22px;
-        y: root.width + 10px;
-        height: 52px;
-        spacing: 4px;
-        Text { text: card.title; color: Tokens.text; font-size: 13px; font-weight: 650; overflow: elide; }
-        Text { text: card.subtitle; color: #9da2a8; font-size: 10px; overflow: elide; }
-        Text { text: card.line3; color: #c6c9cc; font-size: 10px; overflow: elide; }
-    }
+    Text { x: 2px; y: root.width + (card.product ? 9px : 7px); height: card.product ? 44px : 29px; width: parent.width - (card.action-id > 0 ? 54px : 4px); text: card.title; color: Tokens.text; font-size: 15px; font-weight: 650; vertical-alignment: center; wrap: word-wrap; overflow: elide; }
     hit := TouchArea {
         x: 0px; y: 0px;
         width: parent.width;
-        height: card.product ? parent.height - 46px : parent.height;
+        height: parent.height;
         clicked => { Focus.request(card.focus-id, Kind.Card); root.opened(); }
         pointer-event(event) => {
-            if (!card.product && event.button == PointerEventButton.right && event.kind == PointerEventKind.up && self.has-hover) {
+            if (card.menu-id > 0 && event.button == PointerEventButton.right && event.kind == PointerEventKind.up && self.has-hover) {
                 Focus.request(card.menu-id, Kind.Button);
                 root.menu-at(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
             }
         }
     }
-    Rectangle {
-        visible: !card.product;
-        x: 11px;
-        y: root.width + 70px;
-        width: parent.width - 22px;
-        height: 34px;
-        background: transparent;
-        Image { source: @image-url("../../assets/icons/check.svg"); visible: card.status-tone == "green"; x: 0px; y: 10px; width: 14px; height: 14px; }
-        Image { source: @image-url("../../assets/icons/circle-alert.svg"); visible: card.status-tone == "amber"; x: 0px; y: 10px; width: 14px; height: 14px; }
-        Image { source: @image-url("../../assets/icons/folder-open.svg"); visible: card.status-tone == "grey"; x: 0px; y: 10px; width: 14px; height: 14px; }
-        Text { x: 21px; width: parent.width - 21px; height: parent.height; text: card.status; color: #b8bec6; font-size: 11px; vertical-alignment: center; }
-    }
-    if !card.product : Rectangle {
-        x: parent.width - 36px; y: 8px;
-        width: 28px; height: 28px;
-        border-radius: 4px;
-        background: menu-hit.has-hover ? #464b52 : #17191cd9;
-        border-width: 1px; border-color: #ffffff33;
-        Image { source: @image-url("../../assets/icons/ellipsis.svg"); x: 5px; y: 5px; width: 17px; height: 17px; }
-        Ring { id: card.menu-id; radius: 4px; }
+    if card.menu-id > 0 : Rectangle {
+        x: parent.width - 53px; y: 9px;
+        width: 44px; height: 44px;
+        accessible-role: button; accessible-label: root.manage-label + " · " + card.title;
+        accessible-action-default => { Focus.request(card.menu-id, Kind.Button); root.menu-at(self.absolute-position.x, self.absolute-position.y + self.height); }
+        Rectangle {
+            width: 40px; height: 40px; border-radius: 20px;
+            background: menu-hit.pressed ? Tokens.dark-pressed : menu-hit.has-hover ? Tokens.dark-hover : #141d1d;
+            border-width: 1px; border-color: #ffffff47;
+            Image { source: @image-url("../../assets/icons/ellipsis.svg"); width: 23px; height: 23px; colorize: Tokens.text; }
+        }
+        Ring { tracked: root.tracked; id: card.menu-id; radius: 22px; }
         menu-hit := TouchArea { clicked => { Focus.request(card.menu-id, Kind.Button); root.menu-at(self.absolute-position.x, self.absolute-position.y + self.height); } }
     }
-    if card.product : CatalogAction {
-        x: 10px; y: root.width + 70px;
-        label: root.card.action;
-        icon: @image-url("../../assets/icons/download.svg"); has-icon: true;
-        enabled: root.card.action-enabled;
-        busy: root.card.busy;
-        focus-id: root.card.action-id;
-        clicked => { root.installed(); }
+    if card.product && card.action-id > 0 : Rectangle {
+        x: root.width - 44px; y: root.width + 9px; width: 44px; height: 44px;
+        accessible-role: button; accessible-label: card.action + " · " + card.title;
+        border-radius: 11px; background: action-hit.has-hover ? #494d51 : #34383b;
+        Image {
+            width: 22px; height: 22px; colorize: Tokens.text;
+            source: @image-url("../../assets/icons/external-link.svg");
+        }
+        action-ring := Ring { tracked: root.tracked; id: card.action-id; enabled: card.action-enabled && !card.busy; radius: 11px; opacity: 0; }
+        if action-ring.active: Rectangle {
+            x: -3px; y: -3px; width: 50px; height: 50px; border-radius: 14px;
+            border-width: 2px; border-color: white; drop-shadow-blur: 6px; drop-shadow-color: #ffffff60;
+        }
+        action-hit := TouchArea {
+            clicked => { if card.action-enabled { Focus.request(card.action-id, Kind.Button); root.store-page(); } }
+        }
     }
-    cring := Ring { id: card.focus-id; radius: Tokens.card-radius; }
+    // Publish the full hit target but draw focus only on the square cover.
+    cring := Ring { tracked: root.tracked; id: card.focus-id; opacity: 0; }
 }
 
 export component LibraryPage inherits Rectangle {
+    in property <string> manage-label;
+    in property <bool> reduce-motion;
+    in property <string> social-label;
+    callback social-clicked;
+    in property <bool> expanded;
+    in property <bool> compact;
+    in property <bool> alphabetical;
+    in property <string> filters-label;
+    in property <string> order-label;
+    in property <string> large-label;
+    in property <string> compact-label;
+    in property <string> count;
+    in property <int> scope;
+    callback choice(string,string);
+    in property <int> access;
+    in property <[string]> tabs;
+    in property <[string]> chips;
     in property <bool> suspend-selects: false;
     in property <string> title;
     in property <string> check-updates;
@@ -397,7 +343,7 @@ export component LibraryPage inherits Rectangle {
     in property <[LibraryRow]> rows;
     in property <length> window-width: 1440px;
     property <length> page-inset: root.narrow ? 18px : (root.window-width <= 1280px ? 24px : 38px);
-    property <length> card-width: (root.width - 2 * root.page-inset - (root.columns - 1) * 13px) / max(1, root.columns);
+    property <length> card-width: (root.width - 2 * root.page-inset - (root.columns - 1) * 24px) / max(1, root.columns);
     in property <string> unavailable-note;
     in property <string> error;
     in property <string> skipped-note;
@@ -417,9 +363,6 @@ export component LibraryPage inherits Rectangle {
     callback stop-updates-clicked;
     callback import-clicked;
     callback access-opened;
-    callback access-selected(string);
-    callback play-selected(string);
-    callback sort-selected(string);
     callback play-opened;
     callback sort-opened;
     callback query-edited(string);
@@ -429,7 +372,7 @@ export component LibraryPage inherits Rectangle {
     callback card-menu(string);
     callback card-menu-at(string, length, length);
     callback open-product(string);
-    callback install-product(string);
+    callback store-page(string);
     callback art-window(int, int);
     property <int> sent-art-first: -1;
     property <int> sent-art-last: -1;
@@ -440,7 +383,7 @@ export component LibraryPage inherits Rectangle {
     // The page scrolls the whole content stack; content-height follows the
     // laid-out content so every grid row is reachable vertically.
     scroll := Flickable {
-        PadScrollHook { layer: PadScrollLayer.page; advance(delta) => { scroll.viewport-y = max(min(0px, scroll.height - scroll.viewport-height), min(0px, scroll.viewport-y - delta)); } }
+        PadScrollHook { enabled: root.visible; layer: PadScrollLayer.page; advance(delta) => { scroll.viewport-y = max(min(0px, scroll.height - scroll.viewport-height), min(0px, scroll.viewport-y - delta)); } }
         width: parent.width;
         height: parent.height;
         mouse-drag-pan-enabled: false;
@@ -453,7 +396,7 @@ export component LibraryPage inherits Rectangle {
             interval: 64ms;
             running: root.visible && root.rows.length > 0;
             triggered => {
-                let row-step = max(1px, root.card-width + 128px);
+                let row-step = max(1px, root.card-width + 60px);
                 let top = content.y + game-grid.y + scroll.viewport-y;
                 let first = max(0, min(root.rows.length - 1, Math.floor(-top / row-step) - 1));
                 let last = max(first, min(root.rows.length - 1, Math.floor((scroll.height - top) / row-step) + 1));
@@ -474,43 +417,64 @@ export component LibraryPage inherits Rectangle {
         content := VerticalLayout {
             x: (parent.width - self.width) / 2;
             width: parent.width - 2 * root.page-inset;
-            y: root.narrow ? 18px : (root.window-width <= 1280px ? 22px : 28px);
+            y: 22px;
             height: self.preferred-height;
             spacing: 0px;
 
             heading := Rectangle {
-                property <bool> stacked: self.width < actions.preferred-width + 310px;
-                height: stacked ? title-copy.height + 10px + actions.height : max(title-copy.height, actions.height);
-                title-copy := VerticalLayout {
-                    x: 0px;
-                    y: heading.stacked ? 0px : (heading.height - self.height) / 2;
-                    width: heading.stacked ? heading.width : heading.width - actions.width - 16px;
-                    height: self.preferred-height;
-                    spacing: 5px;
-                    Text { text: root.title; color: Tokens.text; font-size: root.narrow ? 24px : (root.width < 1280px ? 28px : 34px); font-weight: 650; }
-                }
-                actions := HorizontalLayout {
-                    x: heading.width - self.width;
-                    y: heading.stacked ? title-copy.height + 10px : (heading.height - self.height) / 2;
-                    width: self.preferred-width;
-                    height: self.preferred-height;
-                    spacing: 10px;
-                    // Adding Stop must not put it under a second click on Check.
-                    if root.checking : SecondaryButton { label: root.stop-updates; enabled: root.stop-updates-enabled; focus-id: 2202; clicked => { root.stop-updates-clicked(); } }
-                    SecondaryButton { label: root.check-updates; icon: @image-url("../../assets/icons/refresh-cw.svg"); has-icon: true; enabled: root.updates-enabled; busy: root.checking; focus-id: 2201; clicked => { root.check-updates-clicked(); } }
-                    SecondaryButton { label: root.import-game; icon: @image-url("../../assets/icons/plus.svg"); has-icon: true; enabled: root.import-enabled; focus-id: 2203; clicked => { root.import-clicked(); } }
+                height: 52px;
+                Text { x: 0px; width: parent.width - actions.width - 12px; text: root.title; color: Tokens.text; font-size: root.narrow ? 24px : 32px; font-weight: 650; overflow: elide; }
+                actions := Rectangle {
+                    x: parent.width - self.width - ((root.narrow ? 20px : 40px) - root.page-inset); width: root.checking ? 244px : 186px; height: 52px;
+                    border-radius: 26px; background: #10151899; border-color: #ffffff28; border-width: 1px;
+                    if root.checking: HeaderAction { x: 0px; grouped: true; icon: @image-url("../../assets/icons/x.svg"); label: root.stop-updates; enabled: root.stop-updates-enabled; focus-id: 2202; clicked => { root.stop-updates-clicked(); } }
+                    HeaderAction { x: parent.width - 186px; grouped: true; label: root.check-updates; icon: @image-url("../../assets/icons/package-check.svg"); enabled: root.updates-enabled; busy: root.checking; focus-id: 2201; clicked => { root.check-updates-clicked(); } }
+                    HeaderAction { x: parent.width - 126px; grouped: true; label: root.import-game; icon: @image-url("../../assets/icons/plus.svg"); enabled: root.import-enabled; focus-id: 2203; clicked => { root.import-clicked(); } }
+                    Rectangle { x: parent.width - 63px; width: 1px; height: 22px; background: #ffffff50; }
+                    HeaderAction { x: parent.width - 64px; grouped: true; label: root.social-label; clicked => { root.social-clicked(); } }
                 }
             }
-            Rectangle { height: 17px; }
+            Rectangle { height: 18px; }
+            Rectangle {
+                height: 62px;
+                Capsule { bleed: 16px; art: @image-url("../../assets/library-depth/art-100-track-62.png"); }
+                scope-marker := TabMarker {
+                    height: 48px;
+                    index: root.scope; reduce-motion: root.reduce-motion;
+                    first: min(188px, (parent.width - 28px) / 3); gap: 7px; inset: 7px;
+                }
+                for label[i] in root.tabs: Choice {
+                    raised: true;
+                    width: scope-marker.first; height: 48px; x: scope-marker.inset + i * (self.width + scope-marker.gap); y: 7px;
+                    label: label; selected: root.scope == i; focus-id: 2216 + i;
+                    clicked => { root.choice("library-scope", i == 0 ? "installed" : i == 1 ? "recent" : "all"); }
+                }
+            }
+            Rectangle { height: 19px; }
+            Rectangle {
+                height: 44px;
+                access-marker := TabMarker {
+                    index: root.access; reduce-motion: root.reduce-motion;
+                    first: 76px; second: 109px; third: 136px; gap: 13px;
+                }
+                for label[i] in root.chips: Choice {
+                    raised: true;
+                    x: i == 0 ? 0px : access-marker.first + access-marker.gap + (i == 1 ? 0px : access-marker.second + access-marker.gap);
+                    width: i == 0 ? access-marker.first : i == 1 ? access-marker.second : access-marker.third; height: 44px;
+                    label: label; selected: root.access == i; focus-id: 2219 + i;
+                    clicked => { root.choice("library-access", i == 0 ? "all" : i == 1 ? "owned" : "gamepass"); }
+                }
+            }
+            Rectangle { height: 20px; }
             LibraryFilters {
+                expanded: root.expanded; scope: root.scope; compact: root.compact; alphabetical: root.alphabetical;
+                filters-label: root.filters-label; order-label: root.order-label; large-label: root.large-label; compact-label: root.compact-label; count: root.count;
+                choice(action,value) => { root.choice(action,value); }
                 pad: root.pad;
                 suspend-selects: root.suspend-selects;
                 access-options: root.access-options;
                 play-options: root.play-options;
                 sort-options: root.sort-options;
-                access-selected(value) => { root.access-selected(value); }
-                play-selected(value) => { root.play-selected(value); }
-                sort-selected(value) => { root.sort-selected(value); }
                 access-label: root.access-label;
                 access-value: root.access-value;
                 play-label: root.play-label;
@@ -544,19 +508,15 @@ export component LibraryPage inherits Rectangle {
                 wrap: word-wrap;
             }
             if root.error != "": Rectangle {
-                height: max(44px, error-text.preferred-height + 16px);
-                background: #e3bd6914;
-                border-width: 1px;
-                border-color: #e3bd692e;
-                border-radius: 4px;
-                Image { source: @image-url("../../assets/icons/circle-alert.svg"); x: 11px; y: (parent.height - 15px) / 2; width: 15px; height: 15px; }
+                height: max(46px, error-text.preferred-height + 16px);
+                Image { source: @image-url("../../assets/icons/circle-alert.svg"); colorize: Tokens.amber; x: 2px; y: (parent.height - 16px) / 2; width: 16px; height: 16px; }
                 error-retry := SecondaryButton {
                     visible: root.refresh-enabled; label: root.refresh-label;
-                    x: parent.width - self.width - 8px; y: (parent.height - self.height) / 2; height: 34px;
+                    x: error-text.x + error-text.width + 14px; y: (parent.height - self.height) / 2; height: 34px;
                     enabled: root.refresh-enabled; focus-id: 2215;
                     clicked => { root.refreshed(); }
                 }
-                error-text := Text { x: 33px; width: max(0px,parent.width - 44px - (error-retry.visible ? error-retry.width : 0px)); y: (parent.height - self.preferred-height) / 2; text: root.error; color: Tokens.amber; font-size: 12px; wrap: word-wrap; }
+                error-text := Text { x: 26px; width: min(self.preferred-width, max(0px,parent.width - 42px - (error-retry.visible ? error-retry.width : 0px))); y: (parent.height - self.preferred-height) / 2; text: root.error; color: Tokens.text; font-size: 13px; wrap: word-wrap; }
             }
             if root.skipped-note != "": Text {
                 height: 24px;
@@ -564,20 +524,31 @@ export component LibraryPage inherits Rectangle {
                 color: Tokens.amber;
                 font-size: 12px;
             }
-            Rectangle { height: 14px; }
-            // Grid: auto-fill min 175px (160 <=1280, 150 <=820) -> columns from the host.
+            Rectangle { height: 23px; }
             // Explicit card geometry avoids Slint1.18's stale dynamic GridLayout
             // cache when a loaded row changes its number of columns on resize.
             game-grid := Rectangle {
-                height: root.rows.length * (root.card-width + 128px); background: transparent;
-                for grid-row[i] in root.rows: Rectangle {
-                    x:0px; y:i * (root.card-width + 128px); width:parent.width; height:root.card-width + 115px;
-                    for card[j] in grid-row.cards: LibraryCard {
-                        x:j * (root.card-width + 13px); y:0px; width:root.card-width;
-                        card:card; selected:!card.product && card.key == root.selected-game;
-                        opened => {if card.product {root.open-product(card.key);}else{root.open-game(card.key);}}
-                        menu-opened => {root.card-menu(card.key);} menu-at(x,y) => {root.card-menu-at(card.key,x,y);}
-                        installed => {root.install-product(card.key);}
+                height: root.rows.length * (root.card-width + 60px); background: transparent;
+                for grid-row[i] in root.rows: grid-line := Rectangle {
+                    property <length> top: content.y + game-grid.y + scroll.viewport-y + self.y;
+                    // Keep the original row, control identity and layout. The
+                    // overscan includes the next target in both directions.
+                    property <bool> near: Focus.keyboard || Focus.pad || (top >= -3 * self.height && top <= scroll.height + 2 * self.height);
+                    visible: self.near;
+                    x:0px; y:i * (root.card-width + 60px); width:parent.width; height:root.card-width + 40px;
+                    // Gate the subtree, not the model. In Slint 1.18 an in-place
+                    // card update can be lost while a scroll dirties the binding.
+                    if grid-line.near: Rectangle {
+                        x: 0px; y: 0px; width: parent.width; height: parent.height;
+                        for card[j] in grid-row.cards: LibraryCard {
+                            manage-label: root.manage-label;
+                            tracked: grid-line.near;
+                            x:j * (root.card-width + 24px); y:0px; width:root.card-width;
+                            card:card; selected:!card.product && card.key == root.selected-game;
+                            opened => {if card.product {root.open-product(card.key);}else{root.open-game(card.key);}}
+                            menu-opened => {root.card-menu(card.key);} menu-at(x,y) => {root.card-menu-at(card.key,x,y);}
+                            store-page => {root.store-page(card.key);}
+                        }
                     }
                 }
             }

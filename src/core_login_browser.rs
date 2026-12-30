@@ -158,7 +158,7 @@ pub(crate) fn projection(profile:&Path)->Value {
  let mut choices:Vec<_>=BROWSERS.iter().filter(|b|executable(b).is_some())
    .map(|b|json!({"id":b.id,"label":b.label,"supported":b.supported})).collect();
  for app in SNAPS.iter().filter(|a|snap_installed(a)){choices.push(json!({"id":app.key,"label":app.label,"supported":true}));}
- let ready=resolve(profile).is_ok();
+ let ready=selected.as_deref().is_some_and(|key|resolve_key(key).is_ok());
  let label=selected.as_deref().and_then(|id|SNAPS.iter().find(|a|a.key==id).map(|a|a.label).or_else(||native_key(id).map(|(b,_)|b.label)));
  json!({"selected":selected,"label":label,"ready":ready,"choices":choices})
 }

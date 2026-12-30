@@ -173,10 +173,10 @@ fn regular_manifest(dir: &File, names: &[&str], owner: u32, limit: u64) -> io::R
 }
 
 pub(crate) fn verified_game(dir: &File, base: &str, owner: u32) -> io::Result<(String,String)> {
-    verified_game_metadata(dir, base, owner).map(|(name, executable, _)| (name, executable))
+    verified_game_metadata(dir, base, owner, &mut JournalRows::default()).map(|(name, executable, _)| (name, executable))
 }
 
-fn verified_game_metadata(dir: &File, base: &str, owner: u32) -> io::Result<(String, String, Option<String>)> {
+fn verified_game_metadata(dir: &File, base: &str, owner: u32, rows: &mut JournalRows) -> io::Result<(String, String, Option<String>)> {
     let mut config = String::new();
     regular_manifest(dir,&["MicrosoftGame.config"],owner,128*1024)?.take(128*1024+1).read_to_string(&mut config)?;
     if config.len() > 128*1024 { return Err(invalid("Game definition is too large")); }
@@ -209,7 +209,7 @@ fn verified_game_metadata(dir: &File, base: &str, owner: u32) -> io::Result<(Str
         |parent, leaf| game_file(parent, leaf, owner, 16*1024*1024*1024))?;
     let mut header = [0;2];
     binary.read_exact(&mut header)?;
-    if &header != b"MZ" { verify_encrypted_entry(dir, &mut binary, &path, owner)?; }
+    if &header != b"MZ" { verify_encrypted_entry(dir, &mut binary, &path, owner, rows)?; }
     Ok((name.into(), path, installed_version.map(str::to_owned)))
 }
 
@@ -320,19 +320,44 @@ pub(crate) fn has_checkpoint(dir: &File, owner: u32) -> bool {
     open_checkpoint(dir, owner).is_ok()
 }
 
-// Xodus materializes some executables as encrypted XVC payloads. Use the
-// native extraction checkpoint rather than requiring a plaintext PE header.
-fn verify_encrypted_entry(dir: &File, binary: &mut File, path: &str, owner: u32) -> io::Result<()> {
-    let invalid_entry = || invalid("Encrypted game executable has no matching native checkpoint");
+// Cache only JSON interpretation, never authorization or the tail check. Every
+// caller reopens the receipt, library, stage, manifests, EXE, container and
+// checkpoint. Pin journal inodes until this projection or launch scan ends.
+type JournalStamp = (u64, u64, u64, i64, i64, i64, i64);
+fn stamp(info: &fs::Metadata) -> JournalStamp {
+    (info.dev(), info.ino(), info.len(), info.mtime(), info.mtime_nsec(), info.ctime(), info.ctime_nsec())
+}
+struct JournalRow {
+    file: File,
+    stamp: JournalStamp,
+    mount: u64,
+    path: String,
+    checkpoint: Value,
+}
+#[derive(Default)]
+struct JournalRows(Vec<JournalRow>);
+
+// Avoid trusting same-tick timestamps, remotely cached metadata or unknown
+// timestamp semantics. A miss just takes the ordinary full validation path.
+fn stable_mount(file: &File, info: &fs::Metadata) -> Option<u64> {
+    use nix::sys::statfs::{fstatfs, BTRFS_SUPER_MAGIC, EXT4_SUPER_MAGIC, TMPFS_MAGIC, XFS_SUPER_MAGIC};
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    if info.ctime() < 0 || info.ctime() as u64 + 2 > now { return None; }
+    let fs = fstatfs(file).ok()?.filesystem_type();
+    if ![BTRFS_SUPER_MAGIC, EXT4_SUPER_MAGIC, TMPFS_MAGIC, XFS_SUPER_MAGIC].contains(&fs) { return None; }
+    evidence::mount_id(file).ok()
+}
+
+#[cfg(test)]
+thread_local! { static PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+fn parse_checkpoint(file: &File, path: &str, length: u64) -> io::Result<Value> {
+    #[cfg(test)]
+    PARSES.with(|count| count.set(count.get() + 1));
     let invalid_journal = || FinalizationFailure::CheckpointJournal.error();
-    game_file(dir, ".xodus-streaming.msixvc", owner, u64::MAX)?;
-    let file = open_checkpoint(dir, owner).map_err(|error| FinalizationFailure::CheckpointJournal.classify(error))?;
-    let stamp = |info: &fs::Metadata| (info.dev(), info.ino(), info.len(), info.mtime(), info.mtime_nsec(), info.ctime(), info.ctime_nsec());
-    let original = stamp(&file.metadata()?);
     // Bound the read by the opened file's captured length, not by a fixed
     // number of records. Reject concurrent changes, not legitimate big games.
-    let mut journal = io::BufReader::new((&file).take(original.2));
-    let size = binary.metadata()?.len();
+    let mut journal = io::BufReader::new(file.take(length));
     let mut checkpoint = None;
     let (mut line, mut total) = (Vec::new(), 0u64);
     loop {
@@ -352,10 +377,37 @@ fn verify_encrypted_entry(dir: &File, binary: &mut File, path: &str, owner: u32)
             checkpoint = Some(row["checkpoint"].clone());
         }
     }
+    if total != length { return Err(invalid_journal()); }
+    checkpoint.ok_or_else(|| invalid("Encrypted game executable has no matching native checkpoint"))
+}
+
+// Xodus materializes some executables as encrypted XVC payloads. Use the
+// native extraction checkpoint rather than requiring a plaintext PE header.
+fn verify_encrypted_entry(dir: &File, binary: &mut File, path: &str, owner: u32, rows: &mut JournalRows) -> io::Result<()> {
+    let invalid_entry = || invalid("Encrypted game executable has no matching native checkpoint");
+    let invalid_journal = || FinalizationFailure::CheckpointJournal.error();
+    game_file(dir, ".xodus-streaming.msixvc", owner, u64::MAX)?;
+    let file = open_checkpoint(dir, owner).map_err(|error| FinalizationFailure::CheckpointJournal.classify(error))?;
+    let info = file.metadata()?;
+    let original = stamp(&info);
+    let mount = stable_mount(&file, &info);
+    let hit = mount.and_then(|id| rows.0.iter().find(|row| {
+        row.stamp == original && row.mount == id && row.path == path
+            && row.file.metadata().is_ok_and(|m| stamp(&m) == original)
+    }));
+    let checkpoint = match hit {
+        Some(row) => row.checkpoint.clone(),
+        None => parse_checkpoint(&file, path, original.2)?,
+    };
     let current = fs::symlink_metadata(beneath(dir).join(CHECKPOINT_NAME))
         .map_err(|error| FinalizationFailure::CheckpointJournal.classify(error))?;
-    if total != original.2 || stamp(&current) != original { return Err(invalid_journal()); }
-    let checkpoint = checkpoint.ok_or_else(invalid_entry)?;
+    if stamp(&current) != original { return Err(invalid_journal()); }
+    if hit.is_none() && rows.0.len() < 32 {
+        if let Some(mount) = mount {
+            rows.0.push(JournalRow { file, stamp: original, mount, path: path.into(), checkpoint: checkpoint.clone() });
+        }
+    }
+    let size = binary.metadata()?.len();
     // Native checkpoints count logical bytes, while encrypted files retain an
     // entire final XTS page. Hash the logical tail, not the padded file tail.
     let offset = checkpoint["offset"].as_u64().filter(|offset| *offset > 0 && *offset <= size
@@ -556,7 +608,7 @@ impl<'a> Receipt<'a> {
             }
             None
         } else if self.row["kind"]=="content" {
-            verify_content(self.profile,self.owner,&stage,&self.row,true).map_err(|e|FinalizationFailure::AddonFiles.classify(e))?;
+            verify_content(self.profile,self.owner,&stage,&self.row,true,&mut JournalRows::default()).map_err(|e|FinalizationFailure::AddonFiles.classify(e))?;
             None
         } else {
             let (_,executable)=verified_game(&stage,base,self.owner).map_err(|e|FinalizationFailure::GameFiles.classify(e))?;
@@ -594,16 +646,26 @@ pub(crate) fn update_target(profile: &Path, dir: &File, owner: u32, id: &str) ->
 }
 
 pub(crate) fn parent_game(profile:&File,owner:u32,leaf:&str)->io::Result<(Value,File)> {
+    scan_parent(profile, owner, leaf, &mut JournalRows::default())
+}
+fn scan_parent(profile:&File,owner:u32,leaf:&str,rows:&mut JournalRows)->io::Result<(Value,File)> {
+    let (row,dir) = bound_parent(profile,owner,leaf)?;
+    let base=row["base"].as_str().filter(|s|product_id(s)).ok_or_else(||invalid("Invalid parent game"))?;
+    verified_game_metadata(&dir,base,owner,rows)?;
+    Ok((row,dir))
+}
+/// Receipt and stage binding only. Removal already has a fresh verified projection.
+pub(crate) fn bound_parent(profile:&File,owner:u32,leaf:&str)->io::Result<(Value,File)> {
     if !valid_leaf(leaf){return Err(invalid("Invalid parent installation"));}
     let row=read_json(profile,&format!("{PREFIX}{leaf}.json"),owner)?;
     if row["kind"]=="content"||row["state"]!="complete"||!matches!(row["schema"].as_u64(),Some(1|2|3|NAMED_BASE_SCHEMA)){return Err(invalid("The parent game is not completely installed"));}
-    let base=row["base"].as_str().filter(|s|product_id(s)).ok_or_else(||invalid("Invalid parent game"))?;
-    let dir=checked_stage(profile,owner,leaf,&row)?;verified_game(&dir,base,owner)?;Ok((row,dir))
+    let dir=checked_stage(profile,owner,leaf,&row)?;
+    Ok((row,dir))
 }
-fn verify_content(profile:&File,owner:u32,stage:&File,row:&Value,finishing:bool)->io::Result<Value> {
+fn verify_content(profile:&File,owner:u32,stage:&File,row:&Value,finishing:bool,rows:&mut JournalRows)->io::Result<Value> {
     if row["schema"]!=4||row["kind"]!="content"{return Err(invalid("Invalid managed content receipt"));}
     let parent=row["parentInstall"].as_str().ok_or_else(||invalid("Missing content parent"))?;
-    let (base,parent_dir)=parent_game(profile,owner,parent)?;
+    let (base,parent_dir)=scan_parent(profile,owner,parent,rows)?;
     if base["base"]!=row["base"]{return Err(invalid("Content parent identity changed"));}
     let base_id=row["base"].as_str().ok_or_else(||invalid("Invalid base"))?;
     let addon_id=row["offer"].as_str().ok_or_else(||invalid("Invalid add-on"))?;
@@ -620,13 +682,14 @@ fn verify_content(profile:&File,owner:u32,stage:&File,row:&Value,finishing:bool)
     crate::core_content_files::verify(&parent_dir,stage,owner,base_id,addon_id,family)
 }
 fn content_entries(profile:&Path,dir:&File,owner:u32,parent:&str)->io::Result<Vec<(PathBuf,String)>> {
-    parent_game(dir,owner,parent)?;let mut roots=Vec::new();
+    let mut rows = JournalRows::default();
+    scan_parent(dir,owner,parent,&mut rows)?;let mut roots=Vec::new();
     for (i,entry) in fs::read_dir(beneath(dir))?.enumerate(){
         if i>=2048{return Err(invalid("Too many profile entries"));}let entry=entry?;let name=entry.file_name();
         let Some((name,leaf))=name.to_str().and_then(|s|Some((s,s.strip_prefix(PREFIX)?.strip_suffix(".json")?))).filter(|(_,s)|valid_leaf(s))else{continue};
         let row=read_json(dir,name,owner)?;
         if row["kind"]!="content"||row["parentInstall"]!=parent||row["state"]!="complete"{continue;}
-        let stage=checked_stage(dir,owner,leaf,&row)?;verify_content(dir,owner,&stage,&row,false)?;
+        let stage=checked_stage(dir,owner,leaf,&row)?;verify_content(dir,owner,&stage,&row,false,&mut rows)?;
         let root=crate::core_game_libraries::recorded(profile,dir,owner,&row["library"])?;
         let path=root.path.join(leaf);let _=path.to_str().filter(|s|s.len()+2<260&&!s.contains(';')&&!s.chars().any(char::is_control)).ok_or_else(||invalid("Content path exceeds runtime limits"))?;
         let product=row["offer"].as_str().filter(|p|product_id(p)).ok_or_else(||invalid("Invalid installed add-on product"))?;roots.push((path,product.to_owned()));
@@ -817,17 +880,27 @@ fn pending_selection(dir:&File,owner:u32,wanted:&str)->io::Result<Option<Value>>
 }
 
 pub(crate) fn projection(profile: &Path, dir: &File, owner: u32) -> io::Result<(Vec<Value>,Vec<Value>)> {
+    project_selected(profile,dir,owner,None)
+}
+pub(crate) fn project_selected(profile: &Path, dir: &File, owner: u32, selected:Option<&str>) -> io::Result<(Vec<Value>,Vec<Value>)> {
     let (mut games,mut downloads)=(Vec::new(),Vec::new());
+    let mut rows = JournalRows::default();
     let mut pending=Vec::new();
+    let mut separate_content = std::collections::HashSet::new();
     for (n,file) in fs::read_dir(beneath(dir))?.enumerate() {
         if n >= 2048 { return Err(invalid("Too many profile entries")); }
         let file=file?;
         let name=file.file_name();
         let Some((name,leaf))=name.to_str().and_then(|name|Some((name,name.strip_prefix(PREFIX)?.strip_suffix(".json")?))).filter(|(_,leaf)|valid_leaf(leaf)) else {continue};
+        if selected.is_some_and(|wanted|leaf!=wanted) {continue;}
         let record=regular(dir,name,owner,RECORD_LIMIT)?;
         let epoch=receipt_stamp(&record)?;
         let row=read_receipt(&record)?;
         if row["state"]=="discarded" {continue;}
+        // Even a broken completed add-on must block removal of its parent.
+        if row["kind"] == "content" && row["state"] == "complete" {
+            if let Some(parent) = row["parentInstall"].as_str() { separate_content.insert(parent.to_owned()); }
+        }
         let offer=row["offer"].as_str().filter(|id|product_id(id)).ok_or_else(||invalid("Invalid saved offer"))?;
         let base=row["base"].as_str().filter(|id|product_id(id)).ok_or_else(||invalid("Invalid saved base"))?;
         let title=row["title"].as_str().filter(|s|!s.is_empty()&&s.len()<=500&&!s.chars().any(char::is_control)).ok_or_else(||invalid("Invalid saved title"))?;
@@ -840,7 +913,7 @@ pub(crate) fn projection(profile: &Path, dir: &File, owner: u32) -> io::Result<(
         let bytes=row["bytes"].as_u64().filter(|n| *n > 0 || (matches!(schema,Some(2|3|4|NAMED_BASE_SCHEMA)) && row["recovered"] == true));
         if schema==Some(4) && row["kind"]!="content"{return Err(invalid("Invalid content receipt kind"));}
         if schema==Some(4) && row["state"]=="complete" && bytes.is_some(){
-            completed=checked_stage(dir,owner,leaf,&row).and_then(|stage|verify_content(dir,owner,&stage,&row,false)).is_ok();
+            completed=checked_stage(dir,owner,leaf,&row).and_then(|stage|verify_content(dir,owner,&stage,&row,false,&mut rows)).is_ok();
         }
         if row["installFormat"] == "MSIXVC2" {
             if schema == Some(NAMED_BASE_SCHEMA) && row["state"] == "complete" && bytes.is_some()
@@ -860,7 +933,7 @@ pub(crate) fn projection(profile: &Path, dir: &File, owner: u32) -> io::Result<(
                 games.push(game);
             }
         } else if schema!=Some(4) && row["state"]=="complete" && bytes.is_some() {
-            if let Ok((package,executable,installed_version))=checked_stage(dir,owner,leaf,&row).and_then(|stage|verified_game_metadata(&stage,base,owner)) {
+            if let Ok((package,executable,installed_version))=checked_stage(dir,owner,leaf,&row).and_then(|stage|verified_game_metadata(&stage,base,owner,&mut rows)) {
                 completed=true;
                 let addons=crate::core_content_install::Addon::parse(&row["selectedAddons"]).ok_or_else(||invalid("Invalid saved add-on selection"))?;
                 for (index, addon) in addons.iter().enumerate() {
@@ -874,11 +947,13 @@ pub(crate) fn projection(profile: &Path, dir: &File, owner: u32) -> io::Result<(
                 let interrupted = fs::symlink_metadata(destination.join(".nexus-update-incomplete-v1")).is_ok();
                 let mut game=json!({"id":leaf,"title":title,"path":destination,"storeId":base,"library":row["library"],
                     "offerProductId":offer,"packageName":package,"executable":executable,"installState":if interrupted {"incomplete"} else {"ready"},"updateIncomplete":interrupted});
+                if selected.is_none() && !interrupted { game["removalIdentity"] = epoch.clone().into(); }
                 if let Some(version) = installed_version { game["installedVersion"] = version.into(); }
                 if let Some(account)=crate::core_saved_accounts::license_account(&row["licenseAccount"]) {game["licenseAccount"]=account.into();}
                 games.push(game);
             }
         }
+        if selected.is_some() {continue;}
         let recover = !completed && resumable(dir, owner, leaf, &row);
         let mut download = json!({"id":leaf,"title":title,"productId":offer,"baseProductId":base,"kind":if schema==Some(4){"content"}else{"install"},"gameId":row["parentInstall"],
             "status":if completed {"completed"} else if recover {"paused"} else {"failed"},"downloadedBytes":bytes.unwrap_or(0),
@@ -895,6 +970,11 @@ pub(crate) fn projection(profile: &Path, dir: &File, owner: u32) -> io::Result<(
         downloads.push(download);
     }
     for row in pending{if !downloads.iter().any(|d|d["id"]==row["id"]||(d["kind"]=="content"&&d["gameId"]==row["gameId"]&&d["productId"]==row["productId"])){downloads.push(row);}}
+    for game in &mut games {
+        if game["id"].as_str().is_some_and(|id| separate_content.contains(id)) {
+            game.as_object_mut().unwrap().remove("removalIdentity");
+        }
+    }
     games.sort_by(|a,b|a["id"].as_str().cmp(&b["id"].as_str()));
     downloads.sort_by(|a,b|a["id"].as_str().cmp(&b["id"].as_str()));
     Ok((games,downloads))
@@ -942,6 +1022,13 @@ mod tests {
             assert_eq!(fs::read_to_string(path.join(config)).unwrap(), xml);
             assert_eq!(fs::read(path.join(actual)).unwrap(), b"MZ inert fixture");
         }
+        let all=projection(profile.path(),&lease,owner).unwrap().0;
+        let dungeon=all.iter().find(|g|g["id"]=="dungeon").unwrap();
+        fs::write(profile.path().join(format!("{PREFIX}flight.json")),b"broken unrelated receipt").unwrap();
+        let selected=|id|project_selected(profile.path(),&lease,owner,Some(id));
+        assert_eq!(selected("dungeon").unwrap().0,std::slice::from_ref(dungeon));
+        assert!(selected("flight").is_err());
+        assert!(projection(profile.path(),&lease,owner).is_err());
     }
 
     #[test]
@@ -1184,6 +1271,225 @@ mod tests {
     #[test]
     fn content_feature_materializes_verified_src_configuration_before_completion() {
         check_content_publication(true);
+    }
+
+    #[test]
+    #[ignore = "26 MiB timing fixture; use a stable local filesystem"]
+    fn dlc_journal_timing() {
+        use std::os::unix::fs::DirBuilderExt;
+        use std::time::Instant;
+        let profile = tempfile::tempdir().unwrap();
+        let library = tempfile::tempdir().unwrap();
+        let lease = File::open(profile.path()).unwrap();
+        let owner = lease.metadata().unwrap().uid();
+        let root = crate::core_game_libraries::Location {
+            id: format!(
+                "library-{:x}",
+                Sha256::digest(library.path().as_os_str().as_encoded_bytes())
+            ),
+            path: library.path().into(),
+            dir: File::open(library.path()).unwrap(),
+            marker: None,
+        };
+        let base_id = "AAA000000001";
+        let cid = "12345678-1234-abcd-9876-123456789abc";
+        let base = library.path().join("Fixture-Game");
+        fs::DirBuilder::new().mode(0o700).create(&base).unwrap();
+        let base_xml=format!("<Game><Identity Name=\"Fixture.Base\" Publisher=\"CN=Fixture\" Version=\"1.0.0.0\"/><StoreId>{base_id}</StoreId><ExecutableList><Executable Name=\"Game.exe\" TargetDeviceFamily=\"PC\"/></ExecutableList></Game>");
+        fs::write(base.join("MicrosoftGame.config"), base_xml).unwrap();
+        fs::write(base.join("Game.exe"), b"MZ fixture only").unwrap();
+        fs::write(base.join("appxmanifest.xml"), "<Package/>").unwrap();
+        let done=br#"NEXUS_PROGRESS {"schema":1,"event":"progress","sequence":1,"phase":"complete","completedBytes":10,"totalBytes":10}"#;
+        let stage = File::open(&base).unwrap();
+
+        Receipt::begin_named(
+            &lease,
+            owner,
+            "base-fixture",
+            base_id,
+            base_id,
+            cid,
+            "CZ",
+            "Fixture Game",
+            &root,
+            "Fixture-Game",
+            &stage,
+            "inert",
+            &[],
+        )
+        .unwrap()
+        .finish(done)
+        .unwrap();
+        let write = |name: &str, bytes: &[u8]| fs::write(base.join(name), bytes).unwrap();
+        write(".xodus-streaming.msixvc", b"inert fixture");
+        let payload = vec![73u8; 8192];
+        let logical = 8192 - 1024;
+        write("Game.exe", &payload);
+        let row = |name: &str, offset: usize, tail: &[u8]| {
+            format!(
+                "{}\n",
+                json!({"schema":1,"file":name,"checkpoint":{"offset":offset,"tailSha256":format!("{:x}",Sha256::digest(tail))}})
+            )
+        };
+        // A real Flight Simulator 2024 journal is about 26 MB: 86,201 records
+        // for 28,697 files, with the executable's checkpoint in the middle.
+        let filler = row(
+            r"Packages\fixture-package\a\long\windows\path\to\an\asset.bin",
+            0,
+            b"",
+        );
+        let half = filler.repeat(13 * 1024 * 1024 / filler.len());
+        let journal = format!(
+            "{half}{}{half}",
+            row("Game.exe", logical, &payload[..logical])
+        );
+        assert!(journal.len() > 16 * 1024 * 1024);
+        write(".nexus-streaming-v1.jsonl", journal.as_bytes());
+
+        // Age the fixture beyond the coarse timestamp guard outside timing.
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        for n in [0usize, 10] {
+            for i in 0..n {
+                let leaf = format!("addon-fixture-{i}");
+                let addon = library.path().join(&leaf);
+                let addon_id = format!("AAA{:09}", i + 2);
+                fs::DirBuilder::new().mode(0o700).create(&addon).unwrap();
+
+                let addon_xml=format!("<Game><Identity Name=\"Fixture.Addon\" Publisher=\"CN=Fixture\" Version=\"1.0.0.0\"/><StoreId>{addon_id}</StoreId><AllowedProducts><AllowedProduct>{base_id}</AllowedProduct></AllowedProducts><DesktopRegistration><MainPackageDependency Name=\"Fixture.Base\"/></DesktopRegistration></Game>");
+                let source = ".";
+                fs::create_dir_all(addon.join(source)).unwrap();
+                fs::write(addon.join(source).join("MicrosoftGame.config"), &addon_xml).unwrap();
+                fs::write(addon.join("appxmanifest.xml"),"<Package><Identity Name=\"Fixture.Addon\" Publisher=\"CN=Fixture\" Version=\"1.0.0.0\"/><Dependencies><MainPackageDependency Name=\"Fixture.Base\"/></Dependencies></Package>").unwrap();
+                fs::write(addon.join(format!("layout_{cid}.xml")),format!("<Package><FileGroup SourcePath=\"{source}\" Include=\"MicrosoftGame.config\"/><FileGroup SourcePath=\"Data\" Include=\"*.pak\"/></Package>")).unwrap();
+                fs::create_dir(addon.join("Data")).unwrap();
+                fs::write(addon.join("Data/content.pak"), b"fixture payload").unwrap();
+                let metadata = json!({"productId":addon_id,"contentId":cid,"parentProductId":base_id,"packageFamilyName":"Fixture.Addon_publisher","title":"Fixture add-on","installable":true});
+                Receipt::begin_content(
+                    &lease,
+                    owner,
+                    &leaf,
+                    "base-fixture",
+                    &metadata,
+                    "CZ",
+                    root.binding().unwrap(),
+                )
+                .unwrap()
+                .finish(done)
+                .unwrap();
+            }
+            for _ in 0..3 {
+                PARSES.with(|c| c.set(0));
+                let start = Instant::now();
+                let (games, downloads) = projection(profile.path(), &lease, owner).unwrap();
+                let dur = start.elapsed();
+                assert_eq!(games.len(), 1);
+                assert_eq!(
+                    downloads
+                        .iter()
+                        .filter(|r| r["kind"] == "content" && r["status"] == "completed")
+                        .count(),
+                    n
+                );
+                println!(
+                    "projection n={n} bytes={} parses={} us={}",
+                    journal.len(),
+                    PARSES.with(|c| c.get()),
+                    dur.as_micros()
+                );
+                assert_eq!(PARSES.with(|c| c.get()), 1);
+                PARSES.with(|c| c.set(0));
+                let start = Instant::now();
+                let (_, _, products) =
+                    content_launch(profile.path(), &lease, owner, "base-fixture").unwrap();
+                let dur = start.elapsed();
+                assert_eq!(products.len(), n);
+                println!(
+                    "content_launch n={n} parses={} us={}",
+                    PARSES.with(|c| c.get()),
+                    dur.as_micros()
+                );
+                assert_eq!(PARSES.with(|c| c.get()), 1);
+            }
+        }
+        let mut rows = JournalRows::default();
+        let parent = |rows: &mut JournalRows| scan_parent(&lease, owner, "base-fixture", rows);
+        parent(&mut rows).unwrap();
+        assert_eq!(rows.0.len(), 1);
+        // A warm JSON match never substitutes for the current executable tail.
+        let count = PARSES.with(|c| c.get());
+        write("Game.exe", &[74; 8192]);
+        assert!(parent(&mut rows).is_err());
+        write("Game.exe", &payload);
+        parent(&mut rows).unwrap();
+        assert_eq!(PARSES.with(|c| c.get()), count);
+        let receipt = read_json(&lease, "rust-install-base-fixture.json", owner).unwrap();
+        let mut interrupted = receipt.clone();
+        interrupted["state"] = "prepared".into();
+        save(&lease, "base-fixture", &interrupted, false).unwrap();
+        assert!(parent(&mut rows).is_err());
+        save(&lease, "base-fixture", &receipt, false).unwrap();
+        parent(&mut rows).unwrap();
+        let addon = library.path().join("addon-fixture-3");
+        fs::rename(addon.join("Data/content.pak"), addon.join("moved")).unwrap();
+        assert!(content_launch(profile.path(), &lease, owner, "base-fixture").is_err());
+        let (_, downloads) = projection(profile.path(), &lease, owner).unwrap();
+        assert_eq!(
+            downloads
+                .iter()
+                .filter(|r| r["kind"] == "content" && r["status"] == "completed")
+                .count(),
+            9
+        );
+        let mut damaged = journal.clone().into_bytes();
+        damaged[0] = b'!';
+        write(CHECKPOINT_NAME, &damaged);
+        assert!(parent(&mut rows).is_err());
+    }
+
+    #[test]
+    fn checkpoint_scan_revalidates_inputs_and_rejects_bad_last_match() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let dir = File::open(root.path()).unwrap();
+        let owner = dir.metadata().unwrap().uid();
+        let write = |name: &str, bytes: &[u8]| fs::write(root.path().join(name), bytes).unwrap();
+        let config = br#"<Game><Identity Name="Fixture.Game"/><StoreId>AAA000000001</StoreId><ExecutableList><Executable TargetDeviceFamily="PC" Name="Game.exe"/></ExecutableList></Game>"#;
+        write("MicrosoftGame.config", config);
+        write("appxmanifest.xml", b"<Package/>");
+        write(".xodus-streaming.msixvc", b"fixture");
+        let payload = vec![73u8; 8192];
+        write("Game.exe", &payload);
+        let row = |bytes: &[u8]| {
+            format!(
+                "{}\n",
+                json!({"schema":1,"file":"Game.exe","checkpoint":{"offset":8192,"tailSha256":format!("{:x}",Sha256::digest(bytes))}})
+            )
+        };
+        let good = row(&payload);
+        let bad = row(b"wrong");
+        let journal = root.path().join(CHECKPOINT_NAME);
+        let mut rows = JournalRows::default();
+        let mut check = || verified_game_metadata(&dir, "AAA000000001", owner, &mut rows);
+        write(CHECKPOINT_NAME, format!("{bad}{good}").as_bytes());
+        check().unwrap();
+        write("Game.exe", &[74; 8192]);
+        assert!(check().is_err());
+        write("Game.exe", &payload);
+        write("MicrosoftGame.config", b"<Game/>");
+        assert!(check().is_err());
+        write("MicrosoftGame.config", config);
+        check().unwrap();
+        write("swap", format!("{good}{bad}").as_bytes());
+        fs::rename(root.path().join("swap"), &journal).unwrap();
+        assert!(check().is_err());
+        write(CHECKPOINT_NAME, format!("{good}{{").as_bytes());
+        assert!(check().is_err());
+        write(CHECKPOINT_NAME, good.as_bytes());
+        check().unwrap();
+        fs::set_permissions(&journal, fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(check().is_err());
+        fs::rename(&journal, root.path().join("old")).unwrap();
+        assert!(check().is_err());
     }
 
     fn check_content_publication(source_only: bool) {

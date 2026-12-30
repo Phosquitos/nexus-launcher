@@ -182,6 +182,7 @@ impl IoGate {
 /// order and applied when the page returns; a page carrying an older epoch is
 /// answered as stale.
 pub(super) struct LibraryJobs {
+    candidates: Arc<Mutex<core_entitlements::StoreCandidates>>,
     library: Option<Library>,
     active: Option<LibraryWorker>,
     access: Option<AccessWorker>,
@@ -192,6 +193,7 @@ pub(super) struct LibraryJobs {
 impl LibraryJobs {
     pub(super) fn new(library: Library) -> Self {
         Self {
+            candidates: Arc::default(),
             library: Some(library),
             active: None,
             access: None,
@@ -209,6 +211,7 @@ impl LibraryJobs {
     }
 
     pub(super) fn clear(&mut self) {
+        self.candidates = Arc::default();
         self.epoch = self.epoch.wrapping_add(1);
         if let Some(active) = &self.access { active.io.cancel(); }
         if let Some(active) = &self.active {
@@ -220,6 +223,7 @@ impl LibraryJobs {
     }
 
     pub(super) fn replace(&mut self, library: Library) {
+        self.candidates = Arc::default();
         self.epoch = self.epoch.wrapping_add(1);
         if let Some(active) = &self.access { active.io.cancel(); }
         if let Some(active) = &self.active {
@@ -244,10 +248,11 @@ impl LibraryJobs {
         let args = args.to_vec();
         let profile = profile.to_path_buf();
         let configured = market.to_owned();
+        let candidates = self.candidates.lock().map(|state| state.clone()).unwrap_or_default();
         self.spawn_with_io(id, market, move |mut library, io| {
             let scope = ProfileScope::capture(&profile);
             let result = (|| {
-                io.local(|| library.prepare_display(&profile, &configured, &args, || io.cancelled()))?;
+                io.local(|| library.prepare_display(&profile, &configured, &args, &candidates, || io.cancelled()))?;
                 if scope.as_ref().is_none_or(|scope| !scope.market_current(&profile, &configured)) {
                     return Err(LibraryError::Expired);
                 }
@@ -298,6 +303,7 @@ impl LibraryJobs {
         }
         let profile = profile.to_owned();
         let configured = market.to_owned();
+        let candidates = self.candidates.clone();
         self.spawn_access(id, market, move |io| {
             let scope = ProfileScope::capture(&profile);
             let ids = ids.iter().map(String::as_str).collect::<Vec<_>>();
@@ -312,6 +318,9 @@ impl LibraryJobs {
                     if !core_entitlements::display_account_current(&profile, &proof.account, binding.as_deref(), || io.cancelled())
                         || !result["expiresAtMs"].as_i64().is_some_and(|until| until > chrono::Utc::now().timestamp_millis())
                     { return Err(LibraryError::Expired); }
+                    if let (Some(binding), Ok(mut state)) = (binding.as_deref(), candidates.lock()) {
+                        state.remember(&proof, binding, &ids, chrono::Utc::now());
+                    }
                     Ok(result)
                 })
             })();

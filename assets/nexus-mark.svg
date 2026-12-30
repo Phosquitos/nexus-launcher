@@ -1,0 +1,4 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="125 125 262 262" width="22" height="22">
+  <!-- Monochrome foreground of the Nexus app icon (assets/icon.png). -->
+  <path fill="#fff" d="M145 125 Q197 154 256 222 Q315 154 367 125 Q349 193 287 262 Q339 324 368 387 Q307 357 256 296 Q205 357 144 387 Q173 324 225 262 Q163 193 145 125Z"/>
+</svg>

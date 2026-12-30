@@ -399,7 +399,7 @@ fn perform(
     live: &Mutex<bool>,
     play_loan: &Mutex<Option<crate::core_install::DownloadPlay>>,
 ) -> io::Result<()> {
-    if crate::core::snapshot(&profile)?["settings"]["market"].as_str() != Some(configured) {
+    if crate::core_market::current(&profile)? != configured {
         return Err(invalid("The Store market changed"));
     }
     if let Some(parent) = s.parent {

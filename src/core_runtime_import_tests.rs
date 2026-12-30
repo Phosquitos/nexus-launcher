@@ -213,6 +213,28 @@ fn runtime_receipt_publication_is_atomic_no_clobber_and_matches_original_field_o
 }
 
 #[test]
+fn installed_capture_skips_payload_walk_but_preserves_entry_point_trust() {
+    let (slot,profile,root,source)=fixture();
+    let mut service=Service::default();
+    service.start(&profile,"capture",&args(&root,&source)).unwrap();
+    assert_eq!(finish(&mut service)["success"],true);
+    let data=slot.path();
+    let game=json!({"id":"game","runtime":"nexus"});
+    let capture=||crate::core_runtime::capture_installed(&root,Some(data),&game);
+    let installed=capture().unwrap().runtime;
+    fs::write(installed.root.join("unlisted-data"),b"not an entry point").unwrap();
+    assert_eq!(capture().unwrap().runtime.build_id,installed.build_id);
+    assert!(crate::core_runtime::managed(&root,"nexus").is_err());
+    let bin=installed.root.join("files/bin");
+    fs::set_permissions(&bin,fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(capture().is_err());
+    fs::set_permissions(&bin,fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(capture().is_ok());
+    fs::set_permissions(installed.root.join("proton"),fs::Permissions::from_mode(0o666)).unwrap();
+    assert!(capture().is_err());
+}
+
+#[test]
 fn runtime_inventory_is_fast_metadata_not_launch_integrity_authority(){
  let(_slot,profile,root,source)=fixture();let mut service=Service::default();service.start(&profile,"inventory",&args(&root,&source)).unwrap();assert_eq!(finish(&mut service)["success"],true);
  let runtime=crate::core_runtime::managed(&root,"nexus").unwrap();let original=fs::read(runtime.root.join("files/bin/wine.nexus-original")).unwrap();fs::write(runtime.root.join("files/bin/wine.nexus-original"),b"inert changed bytes").unwrap();

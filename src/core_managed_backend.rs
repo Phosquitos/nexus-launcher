@@ -197,12 +197,15 @@ fn capture(profile: &Path) -> io::Result<Option<Selected>> {
     };
     package(&root, &pointer.active, owner).map(Some)
 }
-pub(crate) fn initialize(profile: &Path) {
+/// Report only a freshly verified selection for startup UI capabilities.
+/// Executable users must still open and verify the requested member.
+pub(crate) fn initialize(profile: &Path) -> bool {
     let selection = capture(profile).map_err(|e| e.to_string());
     if crate::app_paths::APPIMAGE && matches!(selection, Ok(None)) {
-        return;
+        return false;
     }
-    let _ = SESSION.set(selection);
+    let verified = matches!(selection, Ok(Some(_)));
+    SESSION.set(selection).is_ok() && verified
 }
 pub(crate) fn needs_first_install() -> bool {
     crate::app_paths::APPIMAGE && SESSION.get().is_none()
@@ -606,6 +609,24 @@ mod tests {
             .write_all(&serde_json::to_vec(&receipt).unwrap())
             .unwrap();
     }
+    #[test]
+    fn startup_verification_never_authorizes_a_changed_executable() {
+        let slot = tempfile::tempdir().unwrap();
+        let root = crate::core::directory(slot.path()).unwrap();
+        let owner = uid().unwrap();
+        let id = "a".repeat(64);
+        fixture(&root, &id, owner);
+        let selected = package(&root, &id, owner).unwrap();
+        let open = || open_member(&selected.dir, &selected.receipt, 0, owner);
+        assert!(open().is_ok());
+        let replacement = slot.path().join("replacement");
+        OpenOptions::new().create_new(true).write(true).mode(0o500)
+            .open(&replacement).unwrap().write_all(b"other CLI").unwrap();
+        fs::rename(replacement, slot.path().join(&id).join(MEMBERS[0])).unwrap();
+        assert!(open().is_err());
+        assert!(package(&root, &id, owner).is_err());
+    }
+
     #[test]
     fn backend_first_install_has_separate_lease_and_keeps_existing_profile() {
         let slot = tempfile::Builder::new()

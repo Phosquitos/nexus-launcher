@@ -165,11 +165,40 @@ pub(crate) fn library_proof(profile: &std::path::Path, configured: &str) -> Resu
     with_verified(profile, configured, project_library)
 }
 
+/// Discovery hints only. No rights or entitlement rows survive the Store check.
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
+pub(crate) struct StoreCandidates {
+    account: String,
+    market: String,
+    binding: String,
+    ids: Vec<String>,
+}
+
+impl StoreCandidates {
+    pub(crate) fn remember(&mut self, proof: &LibraryProof, binding: &str, requested: &[&str], now: DateTime<Utc>) {
+        if proof.expiry <= now || binding.is_empty() { return; }
+        if self.account != proof.account || self.market != proof.market || self.binding != binding {
+            *self = Self { account: proof.account.clone(), market: proof.market.clone(), binding: binding.into(), ids: Vec::new() };
+        }
+        for &id in requested {
+            if product_id(id) && proof.entries.get(id).is_some_and(|(access, expiry)| *access == "owned" && *expiry > now) {
+                self.ids.retain(|old| old != id);
+                self.ids.insert(0, id.into());
+                self.ids.truncate(32);
+            }
+        }
+    }
+
+    pub(crate) fn ids_for(&self, account: &str, market: &str) -> &[String] {
+        if self.account == account && self.market == market { &self.ids } else { &[] }
+    }
+}
+
 /// Library display may use a positively identified read-only backend.
 pub(crate) fn library_display_proof(profile: &std::path::Path, configured: &str,
-    cancelled: impl Fn() -> bool,
+    candidates: &StoreCandidates, cancelled: impl Fn() -> bool,
 ) -> Result<(LibraryProof, Option<String>), VerifyError> {
-    display_scope(profile, configured, Scope::PcGamePass, true, cancelled)
+    display_scope(profile, configured, Scope::Library(candidates), true, cancelled)
 }
 
 /// A read admitted alongside an owned operation must not turn into a legacy
@@ -290,26 +319,37 @@ enum Scope<'a> {
     Feed,
     Products(&'a [&'a str]),
     PcGamePass,
+    Library(&'a StoreCandidates),
 }
 
 impl Scope<'_> {
     fn flag(self) -> Option<&'static str> {
         match self {
             Self::Products(ids) if !ids.is_empty() => Some("--product-ids"),
-            Self::PcGamePass => Some("--include-pc-game-pass"),
+            Self::PcGamePass | Self::Library(_) => Some("--include-pc-game-pass"),
             _ => None,
         }
     }
 
     fn supported_by(self, help: &[u8]) -> Self {
-        if self.flag().is_some_and(|flag| std::str::from_utf8(help).is_ok_and(|text|
-            text.lines().any(|line| line.split_whitespace().next() == Some(flag)))) { self } else { Self::Feed }
+        let has = |flag: &str| std::str::from_utf8(help).is_ok_and(|text|
+            text.lines().any(|line| line.split_whitespace().next() == Some(flag)));
+        if !self.flag().is_some_and(has) { return Self::Feed; }
+        if matches!(self, Self::Library(_)) && !has("--library-candidates") { return Self::PcGamePass; }
+        self
     }
 
-    fn append(self, command: &mut std::process::Command) {
+    fn append(self, command: &mut std::process::Command, read_only: bool, account: &str, market: &str) {
         if let Some(flag) = self.flag() {
             command.arg(flag);
             if let Self::Products(ids) = self { command.arg(ids.join(",")); }
+            if let Self::Library(candidates) = self {
+                let ids = candidates.ids_for(account, market);
+                if read_only && !ids.is_empty() {
+                    command.arg("--library-candidates").arg(ids.join(","))
+                        .env("NEXUS_LIBRARY_BINDING", &candidates.binding);
+                }
+            }
         }
     }
 }
@@ -412,7 +452,7 @@ fn with_verified_process<T>(profile: &std::path::Path, configured: &str, binary:
         let mut command = core_account::portable_command(profile, binary);
         command.args(["library", "--json", "--market", &market]);
         if read_only { command.arg("--read-only"); }
-        scope.append(&mut command);
+        scope.append(&mut command, read_only, account, &market);
         let raw = core_account::read_bounded_until_cancelled(&mut command, LIMIT, Duration::from_secs(50), &cancelled)
             .map_err(|_| Unavailable)?;
         confirm()?;
@@ -443,6 +483,10 @@ fn with_verified_process<T>(profile: &std::path::Path, configured: &str, binary:
     confirm()?;
     Ok(result)
 }
+
+#[cfg(test)]
+#[path = "core_library_discovery_tests.rs"]
+mod discovery_tests;
 
 #[cfg(test)]
 mod tests {

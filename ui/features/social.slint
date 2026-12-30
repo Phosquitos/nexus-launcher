@@ -1,72 +1,117 @@
 import { PadScrollHook, PadScrollLayer } from "../primitives.slint";
-import { KeyboardTextInput } from "../primitives.slint";
+import { KeyboardTextInput, SearchField } from "../primitives.slint";
 // Xbox Social (ui-inventory S-10). One component family used by the desktop
 // shelf (440 px right drawer, 180 ms slide) and by the full social page.
-// Composition follows XboxSocial.tsx: chrome (back / spacer / close), identity
-// gate, 60x60 tab strip with the 4px #00cc6a underline, then the tab content.
+// Chrome, identity gate, labeled tab strip, then the active tab content.
 // Every label is a real `social.*` catalog key; unsupported channels stay
 // honest notices.
 
 import { ScrollView } from "std-widgets.slint";
+import { TabMarker } from "library.slint";
 import { Tooltip } from "overlays.slint";
 import { Tokens } from "../tokens.slint";
-import { PrimaryButton, SecondaryButton, Ring, Kind, Focus, Spinner, DesktopSelect, SelectControl } from "../primitives.slint";
+import { PrimaryButton, SecondaryButton, Ring, Kind, Focus, Spinner, SelectControl } from "../primitives.slint";
 import { Gamerpic, AccountAvatar, GameArt } from "../components.slint";
 import { SocialTab, PartyAction, PartyPickRow, SocialPerson, SocialConversation, SocialMessage, PartyMember, InviteRow, RuntimeInviteRow, RuntimePickerRow, ProfileGame, ProfileCount, MenuEntry } from "../models.slint";
 
-// `.social-tabs button`: 60x60, hover #484e58, selected underline 4px #00cc6a.
+// Keep the same tab keys and focus identities with and without Party support.
 export component SocialTabs inherits Rectangle {
-    in property <bool> own-profile: false;
+    in property <bool> reduce-motion;
+    in property <string> active-tab;
     in property <[SocialTab]> tabs;
     // Icon textures per tab, in the same order as `tabs`.
     in property <[image]> icons;
-    in property <string> label;
     in property <image> own-avatar;
     in property <bool> own-avatar-loaded;
     in property <string> own-initial;
     callback selected(string);
 
-    height: 66px;
-    background: Tokens.social-app;
+    height: 54px;
+    background: Tokens.dark-control;
+    border-radius: 27px;
+    border-color: Tokens.dark-border;
+    border-width: 1px;
+    marker := TabMarker {
+        raised: false; inset: 5px; reduce-motion: root.reduce-motion;
+        visible: root.tabs.length >= 2 && (root.active-tab == "friends" || root.active-tab == "profile" || (root.active-tab == "party" && root.tabs.length == 3));
+        index: root.active-tab == "profile" ? root.tabs.length - 1 : root.active-tab == "friends" && root.tabs.length == 3 ? 1 : 0;
+        first: (root.width - 10px) * (root.tabs.length == 3 ? 0.28 : 0.5);
+        second: (root.width - 10px) * (root.tabs.length == 3 ? 0.44 : 0.5);
+    }
     HorizontalLayout {
-        x: (parent.width - self.preferred-width) / 2;
-        y: 6px;
-        height: 60px;
-        spacing: root.own-profile ? 8px : 16px;
+        x: 5px; y: 5px;
+        width: parent.width - 10px; height: 44px;
         for tab[i] in root.tabs : button := Rectangle {
-            width: 60px;
-            height: 60px;
-            border-radius: 4px;
-            background: tab-hit.has-hover ? Tokens.social-button : transparent;
+            width: i == 1 ? marker.second : marker.first;
+            height: 44px;
+            border-radius: 22px;
+            background: !tab.selected && (Focus.pad ? t-ring.active : tab-hit.has-hover) ? #303135 : transparent;
+            accessible-role: AccessibleRole.tab; accessible-label: tab.label;
+            accessible-item-selectable: true; accessible-item-selected: tab.selected;
+            accessible-action-default => { root.selected(tab.key); }
+            property <length> icon-size: tab.key == "profile" ? 22px : 18px;
+            property <length> label-offset: self.icon-size + 8px;
+            property <length> group-width: min(self.width - 12px, wording.preferred-width + self.label-offset);
+            property <length> group-x: (self.width - self.group-width) / 2;
             Image {
-                x: 18px;
-                y: 18px;
-                width: 24px;
-                height: 24px;
+                x: button.group-x; y: (button.height - self.height) / 2;
+                width: button.icon-size; height: button.icon-size;
+                colorize: tab.selected ? Tokens.primary-text : #d5d6da;
                 source: tab.key == "party" ? @image-url("../../assets/icons/headphones.svg") : root.icons[i];
                 visible: tab.key != "profile";
             }
             Gamerpic {
                 visible: tab.key == "profile";
-                x: 18px;
-                y: 18px;
-                gamerpic-size: 24px;
+                x: button.group-x; y: (button.height - self.height) / 2;
+                gamerpic-size: button.icon-size;
                 picture: root.own-avatar;
                 loaded: root.own-avatar-loaded;
                 initial: root.own-initial;
             }
-            Rectangle {
-                visible: tab.selected;
-                y: parent.height - 4px;
-                width: parent.width;
-                height: 4px;
-                border-radius: 4px;
-                background: Tokens.social-accent;
+            wording := Text {
+                x: button.group-x + button.label-offset; y: (button.height - self.height) / 2;
+                width: max(0px, button.group-width - button.label-offset); height: 20px;
+                text: tab.label; font-size: 13px; font-weight: tab.selected ? 670 : 560;
+                color: tab.selected ? Tokens.primary-text : #d5d6da;
+                vertical-alignment: center; overflow: elide;
             }
-            t-ring := Ring { id: tab.focus-id; radius: 4px; }
+            t-ring := Ring { navigation: true; id: tab.focus-id; radius: 22px; }
             tab-hit := TouchArea { clicked => { Focus.request(tab.focus-id, Kind.Tab); root.selected(tab.key); } }
         }
     }
+}
+
+// Bounded labels for the two-column actions; never let a long translation
+// cover its neighbor. The full label remains available to assistive tools.
+component ShelfAction inherits Rectangle {
+    in property <string> label;
+    in property <image> icon;
+    in property <bool> has-icon;
+    in property <bool> enabled: true;
+    in property <int> focus-id;
+    callback clicked;
+    height: 44px;
+    border-radius: self.height / 2; border-width: 1px;
+    border-color: Tokens.dark-border;
+    background: hit.pressed ? Tokens.dark-pressed : hit.has-hover ? Tokens.dark-hover : Tokens.dark-control;
+    opacity: root.enabled ? 1 : 0.45;
+    accessible-role: button; accessible-label: root.label;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+    private property <length> icon-space: root.has-icon ? 26px : 0px;
+    private property <length> group-width: min(self.width - 16px, wording.preferred-width + self.icon-space);
+    Image {
+        visible: root.has-icon; source: root.icon;
+        x: (parent.width - root.group-width) / 2; y: (parent.height - 18px) / 2;
+        width: 18px; height: 18px; colorize: Tokens.text;
+    }
+    wording := Text {
+        x: (parent.width - root.group-width) / 2 + root.icon-space; y: 0px;
+        width: max(0px, root.group-width - root.icon-space); height: parent.height;
+        text: root.label; font-size: 13px; font-weight: 600; overflow: elide;
+        color: Tokens.text; vertical-alignment: center;
+    }
+    Ring { id: root.focus-id; enabled: root.enabled; radius: root.border-radius; }
+    hit := TouchArea { enabled: root.enabled; clicked => { Focus.request(root.focus-id, Kind.Button); root.clicked(); } }
 }
 
 component SocialRowAction inherits Rectangle {
@@ -74,13 +119,13 @@ component SocialRowAction inherits Rectangle {
     in property <image> icon;
     in property <string> label;
     callback picked;
-    width: 32px; height: 32px; border-radius: 4px;
-    background: hit.has-hover ? Tokens.social-button : transparent;
+    width: 32px; height: 32px; border-radius: 16px;
+    background: hit.pressed ? Tokens.dark-pressed : hit.has-hover ? Tokens.dark-hover : transparent;
     accessible-role: button;
     accessible-label: root.label;
     accessible-action-default => { root.picked(); }
-    Image { x: 8px; y: 8px; width: 16px; height: 16px; source: root.icon; }
-    Ring { id: root.focus-id; radius: 4px; }
+    Image { x: 7px; y: 7px; width: 18px; height: 18px; source: root.icon; }
+    Ring { id: root.focus-id; radius: 16px; }
     hit := TouchArea { clicked => { Focus.request(root.focus-id, Kind.Button); root.picked(); } }
 }
 
@@ -93,8 +138,8 @@ export component PersonRow inherits Rectangle {
     callback menu;
     callback party;
     height: 72px;
-    background: row-hit.has-hover ? Tokens.social-hover : transparent;
-    border-radius: 4px;
+    background: row-hit.has-hover ? #38393d : transparent;
+    border-radius: 14px;
     Gamerpic {
         x: 8px;
         y: 12px;
@@ -117,8 +162,8 @@ export component PersonRow inherits Rectangle {
         height: self.preferred-height;
         y: (parent.height - self.height) / 2;
         spacing: 4px;
-        Text { text: person.gamertag + person.suffix; color: #ffffff; font-size: 14px; font-weight: 700; overflow: elide; }
-        Text { text: person.pinned ? person.invite.detail : person.presence; color: Tokens.social-muted; font-size: 14px; overflow: elide; }
+        Text { text: person.gamertag + person.suffix; color: Tokens.text; font-size: 15px; font-weight: 650; overflow: elide; }
+        Text { text: person.pinned ? person.invite.detail : person.presence; color: #bbbdc2; font-size: 13px; overflow: elide; }
         Text { visible: person.reason != ""; text: person.reason; color: Tokens.social-muted; font-size: 12px; overflow: elide; }
     }
     if person.party-id > 0: SocialRowAction {
@@ -131,7 +176,7 @@ export component PersonRow inherits Rectangle {
         icon: @image-url("../../assets/icons/ellipsis.svg"); label: root.actions-label;
         picked => { root.menu(); }
     }
-    p-ring := Ring { id: person.focus-id; radius: 4px; }
+    p-ring := Ring { id: person.focus-id; radius: 14px; }
     row-hit := TouchArea {
         // A centered hit area would overlap the ellipsis at the right edge.
         x: 0px; y: 0px;
@@ -148,8 +193,8 @@ export component InboxRow inherits Rectangle {
     callback menu;
     callback party;
     height: 72px;
-    background: row-hit.has-hover ? Tokens.social-hover : transparent;
-    border-radius: 4px;
+    background: row-hit.has-hover ? #38393d : transparent;
+    border-radius: 14px;
     opacity: conversation.enabled ? 1.0 : 0.6;
     Gamerpic { x: 8px; y: 12px; picture: conversation.avatar; loaded: conversation.avatar-loaded; initial: conversation.initial; online: conversation.online; }
     VerticalLayout {
@@ -158,8 +203,8 @@ export component InboxRow inherits Rectangle {
         height: self.preferred-height;
         y: (parent.height - self.height) / 2;
         spacing: 4px;
-        Text { text: conversation.gamertag; color: #ffffff; font-size: 14px; font-weight: 700; overflow: elide; }
-        Text { text: conversation.preview; color: Tokens.social-muted; font-size: 14px; overflow: elide; }
+        Text { text: conversation.gamertag; color: Tokens.text; font-size: 15px; font-weight: 650; overflow: elide; }
+        Text { text: conversation.preview; color: #bbbdc2; font-size: 13px; overflow: elide; }
     }
     Rectangle {
         visible: conversation.unread;
@@ -180,7 +225,7 @@ export component InboxRow inherits Rectangle {
         icon: @image-url("../../assets/icons/ellipsis.svg"); label: root.actions-label;
         picked => { root.menu(); }
     }
-    i-ring := Ring { id: conversation.focus-id; enabled: conversation.enabled; radius: 4px; }
+    i-ring := Ring { id: conversation.focus-id; enabled: conversation.enabled; radius: 14px; }
     row-hit := TouchArea {
         x: 0px; y: 0px; height: parent.height;
         width: parent.width - (conversation.party-id > 0 ? 88px : conversation.menu-id > 0 ? 44px : 0px);
@@ -432,7 +477,8 @@ export component PartyPanel inherits Rectangle {
                 width: enable-text.preferred-width + 28px;
                 height: 40px;
                 border-radius: 4px;
-                background: enable-hit.has-hover ? #00a85a : #008746;
+                border-width: 1px; border-color: Tokens.dark-border;
+                background: enable-hit.pressed ? Tokens.dark-pressed : enable-hit.has-hover ? Tokens.dark-hover : Tokens.dark-control;
                 enable-text := Text { x: 14px; y: 0px; height: parent.height; text: root.enable-label; color: #ffffff; font-size: 14px; vertical-alignment: center; }
                 ering := Ring { id: 9301; radius: 4px; }
                 enable-hit := TouchArea { clicked => { Focus.request(9301, Kind.Button); root.enable-audio(); } }
@@ -537,9 +583,10 @@ component PartyToggleButton inherits Rectangle {
     width: root.control-size;
     height: root.control-size;
     border-radius: 10px;
-    background: !root.enabled ? Tokens.social-button : root.checked ? (root.highlight ? #008746 : (hit.has-hover ? #30343a : #25292f)) : (hit.has-hover ? Tokens.social-hover : #25292f);
+    background: root.checked && root.highlight ? Tokens.primary-fill
+        : hit.pressed ? Tokens.dark-pressed : hit.has-hover ? Tokens.dark-hover : Tokens.dark-control;
     border-width: 1px;
-    border-color: root.checked && root.highlight ? #0a8e49 : #383d44;
+    border-color: root.checked && root.highlight ? #d5d6da : Tokens.dark-border;
     opacity: root.enabled ? 1.0 : 0.45;
     if root.kind == "mic" && root.checked: Image { x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; width: 24px; height: 24px; colorize: #ffffff; source: @image-url("../../assets/icons/microphone.svg"); }
     if root.kind == "mic" && !root.checked: Image { x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; width: 24px; height: 24px; colorize: #ffffff; source: @image-url("../../assets/icons/microphone-off.svg"); }
@@ -671,13 +718,12 @@ component SocialPartyStrip inherits Rectangle {
                 clicked => { root.picked(action.key); }
             }
         }
-        if !root.connected && root.heading == "" && root.actions.length == 1 && root.actions[0].key == "start": PrimaryButton {
+        if !root.connected && root.heading == "" && root.actions.length == 1 && root.actions[0].key == "start": ShelfAction {
             width: parent.width;
             label: root.actions[0].label;
             enabled: root.actions[0].enabled;
             focus-id: root.actions[0].focus-id;
-            control-height: 40px;
-            label-size: 14px;
+            height: 40px;
             has-icon: true;
             icon: @image-url("../../assets/icons/headphones.svg");
             accessible-role: button;
@@ -718,6 +764,9 @@ component SocialPartyStrip inherits Rectangle {
 // The whole social surface (`XboxSocial`). Hosted by the shelf drawer and the
 // social page; `overlay`-style docked chats are a later surface.
 export component SocialPanel inherits Rectangle {
+    in property <bool> reduce-motion;
+    in property <image> ambient-art;
+    in property <string> social-label;
     in property <bool> profile-is-own: false;
     in property <bool> choosing-chat: false;
     callback profile-message;
@@ -775,8 +824,6 @@ export component SocialPanel inherits Rectangle {
     in property <string> people-list-label;
     in property <string> people-list-choice;
     in property <[string]> people-list-options;
-    in property <bool> people-pad;
-    callback choose-people-list(string);
     in property <string> people-list-empty;
     in property <string> people-list-status;
     in property <bool> people-list-busy;
@@ -822,13 +869,11 @@ export component SocialPanel inherits Rectangle {
     in property <string> invite-accept;
     in property <string> invite-failure;
     callback accept-invite(string);
-    in property <bool> runtime-pad;
     in property <[RuntimePickerRow]> outgoing-invites;
     in property <[string]> runtime-recipients;
     in property <string> runtime-cancel;
     in property <string> runtime-error;
     callback recipient-open(string);
-    callback recipient-stage(string, string);
     callback invite-send(string);
     callback invite-cancel(string);
     in property <[SocialConversation]> inbox;
@@ -904,7 +949,6 @@ export component SocialPanel inherits Rectangle {
     in property <string> party-recipient-title;
     in property <string> party-recipient-send;
     in property <string> party-recipient-status;
-    callback choose-party-recipient(string);
     callback open-party-recipient-picker;
     callback send-party-recipient(string);
     callback party-action(string);
@@ -924,19 +968,34 @@ export component SocialPanel inherits Rectangle {
     callback chat-send;
     callback new-chat;
 
-    background: Tokens.social-app;
+    background: root.expanded-profile ? transparent : Tokens.social-surface;
     clip: true;
 
-    // Chrome: 64px with back (detail) / spacer / close.
+    // Keep the 23px inner corner at native size, independent of drawer height.
+    if !root.expanded-profile && root.ambient-art.height > 23: Rectangle {
+        x: 1px; y: 1px; width: parent.width - 2px; height: parent.height * 0.58;
+        property <length> cap: root.border-radius > 0px ? 23px : 0px;
+        if root.border-radius > 0px: Image {
+            x: 0px; y: 0px; width: parent.width; height: parent.cap; source: root.ambient-art; image-fit: fill;
+            source-clip-height: 23;
+        }
+        Image {
+            y: parent.cap; width: parent.width; height: max(0px, parent.height - self.y);
+            source: root.ambient-art; image-fit: fill;
+            source-clip-y: 23; source-clip-height: root.ambient-art.height - 23;
+        }
+    }
+
+    // Keep detail and picker navigation in the existing 64px header.
     Rectangle {
         x: 0px;
         y: 0px;
         width: parent.width;
         height: 64px;
-        background: Tokens.social-app;
+        background: transparent;
         HorizontalLayout {
-            x: 16px;
-            width: parent.width - 32px;
+            x: 22px; y: 5px;
+            width: parent.width - 44px;
             height: 64px;
             spacing: 8px;
             Rectangle {
@@ -944,32 +1003,40 @@ export component SocialPanel inherits Rectangle {
                 y: (parent.height - self.height) / 2;
                 width: 44px;
                 height: 44px;
-                border-radius: Tokens.control-radius;
-                background: back-hit.has-hover ? Tokens.secondary-hover : Tokens.secondary-background;
+                border-radius: 22px; border-width: 1px; border-color: Tokens.dark-border;
+                background: back-hit.has-hover ? #38393d : Tokens.dark-control;
                 accessible-role: button; accessible-label: root.back-label;
+                accessible-action-default => { root.back(); }
                 Image { x: 13px; y: 13px; width: 18px; height: 18px; source: @image-url("../../assets/icons/arrow-left.svg"); }
-                b-ring := Ring { id: 9400; radius: Tokens.control-radius; }
+                b-ring := Ring { id: 9400; radius: 22px; }
                 back-hit := TouchArea { clicked => { Focus.request(9400, Kind.Button); root.back(); } }
             }
-            Rectangle { horizontal-stretch: 1.0; }
+            Text {
+                horizontal-stretch: 1.0; min-width: 0px;
+                text: root.social-label; color: Tokens.text; font-size: 25px; font-weight: 680;
+                vertical-alignment: center; overflow: elide;
+            }
             if root.full-profile-enabled: Rectangle {
                 width: 44px; height: 44px;
-                border-radius: Tokens.control-radius;
+                y: (parent.height - self.height) / 2;
+                border-radius: 22px; border-width: 1px; border-color: Tokens.dark-border;
                 accessible-role: button; accessible-label: root.full-profile-label;
                 accessible-action-default => { root.open-full-profile(); }
-                background: full-hit.has-hover ? Tokens.secondary-hover : Tokens.secondary-background;
+                background: full-hit.has-hover ? #38393d : Tokens.dark-control;
                 Image { x: 13px; y: 13px; width: 18px; height: 18px; source: @image-url("../../assets/icons/external-link.svg"); }
-                Ring { id: 9448; radius: Tokens.control-radius; }
+                Ring { id: 9448; radius: 22px; }
                 full-hit := TouchArea { clicked => { Focus.request(9448, Kind.Button); root.open-full-profile(); } }
             }
-            Rectangle {
+            if root.expanded-profile: Rectangle {
                 y: (parent.height - self.height) / 2;
                 width: 44px;
                 height: 44px;
-                border-radius: Tokens.control-radius;
-                background: close-hit.has-hover ? Tokens.secondary-hover : Tokens.secondary-background;
+                border-radius: 22px; border-width: 1px; border-color: Tokens.dark-border;
+                background: close-hit.has-hover ? #38393d : Tokens.dark-control;
+                accessible-role: button; accessible-label: root.close-label;
+                accessible-action-default => { root.closed(); }
                 Image { source: @image-url("../../assets/icons/x.svg"); x: 13px; y: 13px; width: 18px; height: 18px; }
-                c-ring := Ring { id: 9401; radius: Tokens.control-radius; }
+                c-ring := Ring { id: 9401; radius: 22px; }
                 close-hit := TouchArea { clicked => { Focus.request(9401, Kind.Button); root.closed(); } }
             }
         }
@@ -981,7 +1048,7 @@ export component SocialPanel inherits Rectangle {
         y: 72px;
         width: parent.width - 48px;
         height: 60px;
-        background: #292d32;
+        background: Tokens.dark-control;
         border-width: 1px;
         border-color: Tokens.social-divider;
         border-radius: 4px;
@@ -989,14 +1056,13 @@ export component SocialPanel inherits Rectangle {
     }
     // Tabs.
     SocialTabs {
+        reduce-motion: root.reduce-motion; active-tab: root.active-tab;
         visible: !root.party-pick-open && !root.expanded-profile && (!root.in-detail || root.own-profile);
-        own-profile: root.own-profile;
-        x: 0px;
-        y: root.signed-in ? 64px : 140px;
-        width: parent.width;
+        x: 22px;
+        y: root.signed-in ? 76px : 152px;
+        width: parent.width - 44px;
         tabs: root.tabs;
         icons: root.icons;
-        label: root.people-title;
         own-avatar: root.own-avatar;
         own-avatar-loaded: root.own-avatar-loaded;
         own-initial: root.own-initial;
@@ -1007,8 +1073,9 @@ export component SocialPanel inherits Rectangle {
         visible: !root.party-pick-open;
         y: (root.signed-in ? 64px : 140px) + (!root.party-pick-open && !root.expanded-profile && (!root.in-detail || root.own-profile) ? 66px : 0px);
         width: parent.width;
-        height: parent.height - self.y;
-        background: Tokens.social-surface;
+        // Software clips are rectangular. Keep scrolling rows, chat and party
+        // surfaces above the rounded foot of the floating drawer.
+        height: max(0px, parent.height - self.y - root.border-radius);
         clip: true;
 
         // People tab.
@@ -1016,8 +1083,15 @@ export component SocialPanel inherits Rectangle {
             height: parent.height;
             width: parent.width;
             background: transparent;
-            property <length> search-top: !root.stream-visible && root.people-list-enabled && !root.people-pad ? 106px : 60px + root.party-strip-offset;
-            HorizontalLayout {
+            // Only the confirmed idle desktop state has a plain Start action.
+            // Keep connected controls, busy/error text and pad navigation intact.
+            property <bool> start-row: root.stream-visible && root.people-list-enabled
+                && root.party-strip-visible && !root.party-strip-connected && root.party-strip-title == ""
+                && root.party-strip-detail == "" && root.party-strip-status == ""
+                && root.party-strip-actions.length == 1 && root.party-strip-actions[0].key == "start";
+            property <length> search-top: root.stream-visible ? 20px + (self.start-row ? 0px : root.party-strip-offset)
+                : root.people-list-enabled ? 106px : 60px;
+            if !root.stream-visible: HorizontalLayout {
                 x: 24px;
                 y: 16px;
                 width: parent.width - 48px;
@@ -1032,9 +1106,9 @@ export component SocialPanel inherits Rectangle {
                 // Friends refresh on open/tab selection and the existing20s poll.
                 // Keep the header stable; no redundant manual refresh action.
             }
-            if root.party-strip-visible: SocialPartyStrip {
+            if root.party-strip-visible && !friends-pane.start-row: SocialPartyStrip {
                 x: 24px;
-                y: 52px;
+                y: 12px;
                 width: parent.width - 48px;
                 connected: root.party-strip-connected;
                 heading: root.party-strip-title;
@@ -1043,76 +1117,54 @@ export component SocialPanel inherits Rectangle {
                 actions: root.party-strip-actions;
                 picked(key) => { root.party-strip-action(key); }
             }
-            if !root.stream-visible && root.people-list-enabled && !root.people-pad: DesktopSelect {
+            if !root.stream-visible && root.people-list-enabled: SelectControl {
                 x:24px; y:60px; width:parent.width - 48px; height:40px;
-                surface-background: Tokens.social-surface;
-                model: root.people-list-options; current-value: root.people-list-choice;
-                selected(value) => { root.choose-people-list(value); }
-                Ring { id: 9450; }
+                label: root.people-list-label; value: root.people-list-choice; focus-id: 9450;
+                opened => { root.select-people-list(); }
             }
-            Rectangle {
+            s-input := SearchField {
                 x: 24px;
                 y: friends-pane.search-top;
                 width: parent.width - (root.people-list-enabled ? 168px : 48px);
-                height: 40px;
-                border-radius: 24px;
-                background: Tokens.social-button;
-                Image { source: @image-url("../../assets/icons/search.svg"); x: 16px; y: 11px; width: 18px; height: 18px; }
-                Ring {id:14201;radius:24px;enabled:!root.busy;}
-                s-input := KeyboardTextInput {
-                    keyboard-id: 14201; enabled: !root.busy;
-                    x: 44px;
-                    width: parent.width - 60px;
-                    height: parent.height;
-                    text: root.search-value;
-                    single-line: true;
-                    color: #ffffff;
-                    font-size: 14px;
-                    vertical-alignment: center;
-                    edited => { root.search-edited(self.text); }
-                    accepted => { root.search-submitted(); }
-                }
-                Text {
-                    x: 44px;
-                    width: parent.width - 60px;
-                    height: parent.height;
-                    visible: s-input.text == "";
-                    text: root.search-placeholder;
-                    color: #ffffff;
-                    font-size: 14px;
-                    vertical-alignment: center;
-                    overflow: elide;
-                }
+                focus-id: 14201;
+                enabled: !root.busy;
+                text: root.search-value;
+                placeholder: root.search-placeholder;
+                edited(value) => { root.search-edited(value); }
+                submitted => { root.search-submitted(); }
             }
-            if root.people-list-enabled: SecondaryButton {
-                x: parent.width - 136px; y: friends-pane.search-top; width: 112px; control-height: 40px;
-                label: root.add-friend-label; focus-id: 9471; label-size: 13px;
+            if root.people-list-enabled: ShelfAction {
+                x: parent.width - 136px; y: friends-pane.search-top; width: 112px; height: s-input.height;
+                label: root.add-friend-label; focus-id: 9471;
+                has-icon: true; icon: @image-url("../../assets/icons/plus.svg");
                 enabled: !root.busy;
                 clicked => { Focus.request(14201, Kind.Button); s-input.focus(); }
             }
             if root.stream-visible && root.people-list-enabled: Rectangle {
-                x: 24px; y: 110px + root.party-strip-offset;
-                width: parent.width - 48px; height: 34px;
-                requests-button := SecondaryButton {
-                    x: 0px; y: 0px;
-                    label: root.requests-label; focus-id: 9472; control-height: 34px; label-size: 13px;
+                x: 24px; y: friends-pane.search-top + 56px;
+                width: parent.width - 48px; height: friends-pane.start-row ? 110px : 44px;
+                if friends-pane.start-row: ShelfAction {
+                    x: 0px; y: 0px; width: (parent.width - 10px) / 2;
+                    label: root.party-strip-actions[0].label; focus-id: root.party-strip-actions[0].focus-id;
+                    enabled: root.party-strip-actions[0].enabled;
+                    has-icon: true; icon: @image-url("../../assets/icons/headphones.svg");
+                    clicked => { root.party-strip-action(root.party-strip-actions[0].key); }
+                }
+                requests-button := ShelfAction {
+                    x: friends-pane.start-row ? parent.width - self.width : 0px; y: 0px;
+                    width: (parent.width - 10px) / 2;
+                    label: root.requests-label; focus-id: 9472;
                     clicked => { root.show-friend-requests(); }
                 }
-                if !root.people-pad: DesktopSelect {
-                    x: requests-button.width + 8px; y: 0px;
-                    width: max(0px, parent.width - requests-button.width - 8px);
-                    height: 34px; surface-background: Tokens.social-surface;
-                    model: root.people-list-options; current-value: root.people-list-choice;
-                    selected(value) => { root.choose-people-list(value); }
-                    Ring { id: 9450; }
+                SelectControl {
+                    x: friends-pane.start-row ? 0px : requests-button.width + 10px;
+                    y: friends-pane.start-row ? 60px : 0px;
+                    width: friends-pane.start-row ? min(198px, parent.width) : parent.width - self.x;
+                    label: root.people-list-label; value: root.people-list-choice; focus-id: 9450;
+                    opened => { root.select-people-list(); }
+                    height: 44px;
                 }
-                if root.people-pad: SecondaryButton {
-                    x: requests-button.width + 8px; y: 0px;
-                    width: max(0px, parent.width - requests-button.width - 8px);
-                    label: root.people-list-label; focus-id: 9450; control-height: 34px; label-size: 13px;
-                    has-icon: true; icon: @image-url("../../assets/icons/chevron-down.svg");
-                    clicked => { root.select-people-list(); }
-                }
+                if friends-pane.start-row: Rectangle { y: 110px; height: 1px; background: Tokens.line; }
             }
             if !root.stream-visible: HorizontalLayout {
                 x: 24px;
@@ -1121,12 +1173,7 @@ export component SocialPanel inherits Rectangle {
                 height: 32px;
                 spacing: 8px;
                 alignment: start;
-                if root.people-list-enabled && root.people-pad: SecondaryButton {
-                    label: root.people-list-label; focus-id: 9450; control-height: 32px; label-size: 13px;
-                    has-icon: true; icon: @image-url("../../assets/icons/chevron-down.svg");
-                    clicked => { root.select-people-list(); }
-                }
-                if root.people-list-enabled && !root.people-pad: Text { text: root.people-list-label; color: Tokens.text; font-size: 14px; vertical-alignment: center; }
+                if root.people-list-enabled: Text { text: root.people-list-label; color: Tokens.text; font-size: 14px; vertical-alignment: center; }
                 if root.people-list-enabled: SecondaryButton {
                     label: root.requests-label; focus-id: 9472; control-height: 32px; label-size: 13px;
                     clicked => { root.show-friend-requests(); }
@@ -1139,9 +1186,9 @@ export component SocialPanel inherits Rectangle {
             }
             list-people-rows := ScrollView {
                 PadScrollHook { layer: PadScrollLayer.people; enabled: root.active-tab == "friends" && (!root.in-detail || root.choosing-chat); advance(delta) => { list-people-rows.content-y = max(min(0px, list-people-rows.visible-height - list-people-rows.content-height), min(0px, list-people-rows.content-y - delta)); } }
-                y: root.stream-visible ? 154px + root.party-strip-offset : friends-pane.search-top + 82px;
+                y: friends-pane.search-top + (root.stream-visible ? (friends-pane.start-row ? 178px : 110px) : 82px);
                 width: parent.width;
-                height: parent.height - self.y;
+                height: max(0px, parent.height - self.y);
                 content-width: self.visible-width; content-height: people-rows.preferred-height + 16px;
                 people-rows := VerticalLayout {
                     x: 16px;
@@ -1152,7 +1199,7 @@ export component SocialPanel inherits Rectangle {
                         height: !person.pinned ? 0px : person.invite.id == "" ? 79px : 121px;
                         if person.pinned: Rectangle {
                             x: 0px; y: 0px; width: parent.width; height: parent.height - 7px; background: #30343a;
-                            border-width: 1px; border-radius: 9px; border-color: #00cc6a;
+                            border-width: 1px; border-radius: 9px; border-color: #797b81;
                             PersonRow {
                                 x: 0px; y: 0px; width: parent.width; height: 68px;
                                 person: person; actions-label: root.row-actions-label; party-label: root.profile-party-label;
@@ -1218,12 +1265,7 @@ export component SocialPanel inherits Rectangle {
                                 spacing: 6px;
                                 Text { text: request.title; color: #ffffff; font-size: 14px; font-weight: 700; overflow: elide; }
                                 Text { text: request.phase; color: Tokens.social-muted; font-size: 13px; wrap: word-wrap; }
-                                if request.choosing && !root.runtime-pad: DesktopSelect {
-                                    current-value: request.recipient; model: root.runtime-recipients;
-                                    enabled: request.can-choose; surface-background: Tokens.social-button;
-                                    selected(value) => { root.recipient-stage(request.id, value); }
-                                }
-                                if request.choosing && root.runtime-pad: SelectControl {
+                                if request.choosing: SelectControl {
                                     control-width: parent.width - 16px; value: request.recipient; enabled: request.can-choose;
                                     focus-id: request.select-id;
                                     opened => { root.recipient-open(request.id); }
@@ -1251,7 +1293,7 @@ export component SocialPanel inherits Rectangle {
                         }
                     }
                     for person[i] in root.people : Rectangle {
-                        height: person.pinned ? 0px : 72px;
+                        height: person.pinned ? 0px : 80px;
                         if !person.pinned: PersonRow {
                             width: parent.width; person: person;
                             actions-label: root.row-actions-label;
@@ -1566,15 +1608,13 @@ export component SocialPanel inherits Rectangle {
                     if root.party-recipient-status != "": Text { text: root.party-recipient-status; color: Tokens.social-muted; font-size: 13px; wrap: word-wrap; }
                     HorizontalLayout {
                         spacing: 8px;
-                        if !root.people-pad: DesktopSelect {
-                            model: root.party-recipient-names; current-value: root.party-recipient-label; current-index: root.party-recipient-index;
-                            surface-background: Tokens.social-surface; enabled: root.party-recipient-can-choose;
-                            selected(value) => { if self.current-index > 0 && self.current-index < root.party-recipient-keys.length { root.choose-party-recipient(root.party-recipient-keys[self.current-index]); } }
-                            Ring { id: 9463; enabled: root.party-recipient-can-choose; }
-                        }
-                        if root.people-pad: SecondaryButton {
-                            label: root.party-recipient-label; enabled: root.party-recipient-can-choose; focus-id: 9463; wide: true;
-                            clicked => { root.open-party-recipient-picker(); }
+                        Rectangle {
+                            min-width: 0px; horizontal-stretch: 1; height: Tokens.control-height;
+                            SelectControl {
+                                control-width: parent.width; label: root.party-recipient-title;
+                                value: root.party-recipient-label; enabled: root.party-recipient-can-choose; focus-id: 9463;
+                                opened => { root.open-party-recipient-picker(); }
+                            }
                         }
                         SecondaryButton {
                             label: root.party-recipient-send; enabled: root.party-recipient-can-send; focus-id: 9464;
@@ -1609,8 +1649,8 @@ export component SocialPanel inherits Rectangle {
         x: 0px;
         y: root.signed-in ? 64px : 140px;
         width: parent.width;
-        height: parent.height - (root.signed-in ? 64px : 140px);
-        background: Tokens.social-surface;
+        height: max(0px, parent.height - self.y - root.border-radius);
+        clip: true;
         picker-layout := VerticalLayout {
             x: 0px; y: 0px;
             width: parent.width;
@@ -1634,35 +1674,11 @@ export component SocialPanel inherits Rectangle {
                 spacing: 8px;
                 Text { text: root.party-pick-title; color: Tokens.text; font-size: 24px; font-weight: 700; wrap: word-wrap; }
                 Text { text: root.party-pick-subtitle; color: Tokens.social-muted; font-size: 14px; wrap: word-wrap; }
-                Rectangle {
-                    height: 40px;
-                    border-radius: 24px;
-                    background: Tokens.social-button;
-                    Image { source: @image-url("../../assets/icons/search.svg"); x: 16px; y: 11px; width: 18px; height: 18px; }
-                    Ring { id: 14202; radius: 24px; }
-                    picker-input := KeyboardTextInput {
-                        keyboard-id: 14202;
-                        x: 44px;
-                        width: parent.width - 60px;
-                        height: parent.height;
-                        text: root.party-pick-search-value;
-                        single-line: true;
-                        color: #ffffff;
-                        font-size: 14px;
-                        vertical-alignment: center;
-                        edited => { root.party-pick-query(self.text); }
-                    }
-                    Text {
-                        x: 44px;
-                        width: parent.width - 60px;
-                        height: parent.height;
-                        visible: picker-input.text == "";
-                        text: root.party-pick-search-placeholder;
-                        color: Tokens.social-muted;
-                        font-size: 14px;
-                        vertical-alignment: center;
-                        overflow: elide;
-                    }
+                SearchField {
+                    focus-id: 14202;
+                    text: root.party-pick-search-value;
+                    placeholder: root.party-pick-search-placeholder;
+                    edited(value) => { root.party-pick-query(value); }
                 }
                 HorizontalLayout {
                     alignment: space-between;
@@ -1697,8 +1713,8 @@ export component SocialPanel inherits Rectangle {
                         width: 24px; height: 24px;
                         border-radius: 4px;
                         border-width: 1px;
-                        border-color: row.selected ? Tokens.social-accent : Tokens.social-muted;
-                        background: row.selected ? Tokens.social-accent : transparent;
+                        border-color: row.selected ? #d5d6da : Tokens.social-muted;
+                        background: row.selected ? Tokens.primary-fill : transparent;
                         Image {
                             visible: row.selected;
                             x: 3px; y: 3px; width: 18px; height: 18px;
@@ -1725,7 +1741,6 @@ export component SocialPanel inherits Rectangle {
         Rectangle {
             width: parent.width;
             height: 104px;
-            background: Tokens.social-surface;
             Rectangle { x: 24px; y: 0px; width: parent.width - 48px; height: 1px; background: Tokens.social-divider; }
             Text {
                 x: 24px; y: 8px;

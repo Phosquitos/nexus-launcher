@@ -10,54 +10,194 @@ import { Tokens } from "../tokens.slint";
 import { PrimaryButton, SecondaryButton, Ring, Kind, Focus, Spinner, SelectControl, ProgressBar } from "../primitives.slint";
 import { MenuItem, MenuEntry, ComponentUpdateRow } from "../models.slint";
 
-// `game-context-menu` / manage menu: 215px, 5px padding, item hover #464b52.
-export component ContextMenu inherits Rectangle {
-    in property <[MenuItem]> items;
-    in property <length> menu-width: 215px;
-    in property <int> first-focus-id: 0;
-    callback picked(int, string);
-
-    width: menu-width;
-    height: 10px + items.length * 38px;
-    background: Tokens.menu-background;
-    border-width: 1px;
-    border-color: Tokens.menu-border;
-    border-radius: 5px;
+component MenuSurface inherits Rectangle {
+    background: #1c1e22; border-width: 1px; border-color: #404348; border-radius: 14px;
     clip: true;
+    @children
+}
 
-    VerticalLayout {
-        x: 5px;
-        y: 5px;
-        width: parent.width - 10px;
-        spacing: 0px;
-        for item[i] in root.items : row := Rectangle {
-            height: 38px;
-            horizontal-stretch: 1.0;
-            border-radius: 3px;
-            background: row-hit.has-hover && item.enabled ? #464b52 : transparent;
-            opacity: item.enabled ? 1.0 : 0.45;
-            Text {
-                x: 10px;
-                width: parent.width - 20px;
-                height: parent.height;
-                text: item.label;
-                color: item.danger ? #ffaaaa : Tokens.text;
-                font-size: 12px;
-                vertical-alignment: center;
-                overflow: elide;
+component MenuRow inherits Rectangle {
+    in property <string> label;
+    in property <int> focus-id;
+    in property <bool> enabled;
+    in property <bool> checked;
+    in property <bool> danger;
+    in property <bool> active: enabled && (Focus.pad || Focus.keyboard) && Focus.focused == focus-id;
+    callback reveal();
+    callback picked();
+    border-radius: 8px;
+    background: hit.has-hover && enabled ? #404348 : active ? #36393e : checked ? #304139 : transparent;
+    accessible-role: list-item; accessible-label: label; accessible-enabled: enabled;
+    accessible-item-selectable: enabled; accessible-item-selected: checked;
+    Text { x: 12px; width: parent.width - 24px; height: parent.height; text: root.label;
+        color: !root.enabled ? #96999e : root.danger ? #ff9696 : Tokens.text; font-size: 15px; vertical-alignment: center; overflow: elide; }
+    if root.checked: Rectangle { x: 3px; width: 3px; height: 18px; border-radius: 2px; background: Tokens.focus-ring; }
+    Ring { id: root.focus-id; enabled: root.enabled; active: root.active; radius: 8px; inset: true; }
+    hit := TouchArea { enabled: root.enabled; clicked => { Focus.request(root.focus-id, Kind.MenuItem); root.picked(); } }
+    // Wait for the repeater layout, including an initially offscreen selection.
+    private property <bool> pending: active;
+    changed active => { self.pending = self.active; }
+    Timer { interval: 1ms; running: root.pending; triggered => { root.pending = false; if root.active { root.reveal(); } } }
+}
+
+export component ContextMenu inherits MenuSurface {
+    in property <[MenuItem]> items;
+    callback picked(int, string);
+    list := ScrollView {
+        x: 8px; y: 8px; width: parent.width - 16px; height: parent.height - 16px;
+        content-width: self.visible-width; content-height: root.items.length * 42px;
+        for item[i] in root.items: row := MenuRow {
+            y: i * 42px; height: 42px; width: list.visible-width;
+            label: item.label; enabled: item.enabled; focus-id: item.focus-id; danger: item.danger;
+            reveal => { list.content-y = min(0px, max(-self.y, min(list.content-y, list.visible-height - self.y - self.height))); }
+            picked => { root.picked(i, item.key); }
+        }
+    }
+}
+
+// Anchored game actions. Keep the original keyed repeater for pointer safety.
+export component GamePopup inherits MenuSurface {
+    in property <[MenuItem]> items;
+    in property <string> title;
+    in property <string> status;
+    in property <image> artwork;
+    callback picked(int, string);
+    Rectangle {
+        x: 20px; y: 17px; width: 54px; height: 54px;
+        background: #35383d; border-radius: 8px; clip: true;
+        if root.artwork.width > 0: Image { source: root.artwork; image-fit: cover; width: parent.width; height: parent.height; }
+        if root.artwork.width == 0: Image { source: @image-url("../../assets/icons/gamepad-2.svg"); width: 25px; height: 25px; }
+    }
+    Text { x: 88px; y: root.status == "" ? 17px : 18px; width: parent.width - 106px; height: root.status == "" ? 54px : 28px;
+        text: root.title; font-size: 18px; font-weight: 700; color: Tokens.text; overflow: elide; vertical-alignment: center; }
+    Text { x: 88px; y: 46px; width: parent.width - 106px; height: 23px;
+        text: root.status; font-size: 13px; color: #acb0b7; overflow: elide; vertical-alignment: center; }
+    list := ScrollView {
+        x: 9px; y: 84px; width: parent.width - 18px; height: parent.height - 94px;
+        content-width: self.visible-width;
+        content-height: root.items.length == 1 ? 62px : 136px + (root.items.length - 2) * 46px;
+        for item[i] in root.items: action-row := Rectangle {
+            private property <bool> quick: item.action == "settings" || item.action == "content";
+            private property <int> gaps: item.danger || item.action == "store-page" ? 3 : item.action == "vc" || item.action == "diagnostic-report" ? 2
+                : item.action == "desktop" || item.action == "applications" || item.action == "steam" ? 1 : 0;
+            x: item.action == "content" ? list.visible-width / 2 + 6px : self.quick ? 11px : 5px;
+            y: self.quick || root.items.length == 1 ? 8px : 69px + (i - 2) * 46px + self.gaps * 18px;
+            width: self.quick ? list.visible-width / 2 - 17px : list.visible-width - 10px;
+            height: self.quick ? 48px : 46px;
+            border-radius: 8px;
+            background: hit.has-hover && item.enabled ? #404348 : self.quick || ring.active ? #36393e : transparent;
+            private property <bool> focused: ring.active;
+            changed focused => {
+                if self.focused {
+                    list.content-y = max(list.visible-height - list.content-height, min(0px,
+                        max(4px - self.y, min(list.content-y, list.visible-height - self.y - self.height - 4px))));
+                }
             }
-            r := Ring { id: item.focus-id; radius: 3px; enabled: item.enabled; }
-            row-hit := TouchArea {
-                enabled: item.enabled;
-                clicked => { Focus.request(item.focus-id, Kind.MenuItem); root.picked(i, item.key); }
+            if item.action == "desktop" || item.action == "vc" || item.danger: Rectangle {
+                x: 12px; y: -10px; height: 1px; width: parent.width - 24px; background: #3a3d42;
             }
+            Image {
+                x: 12px; width: 18px; height: 18px;
+                colorize: !item.enabled ? #898c92 : item.danger ? #ff9696 : #d1d4d7;
+                source: item.action == "settings" ? @image-url("../../assets/icons/cog.svg")
+                    : item.action == "content" ? @image-url("../../assets/icons/package-check.svg")
+                    : item.action == "browse" ? @image-url("../../assets/icons/folder-open.svg")
+                    : item.action == "browse-saves" ? @image-url("../../assets/icons/folder.svg")
+                    : item.action == "desktop" ? @image-url("../../assets/icons/plus.svg")
+                    : item.action == "applications" ? @image-url("../../assets/icons/library.svg")
+                    : item.action == "steam" || item.action == "store-page" ? @image-url("../../assets/icons/external-link.svg")
+                    : item.action == "vc" ? @image-url("../../assets/icons/download.svg")
+                    : item.action == "diagnostic-report" ? @image-url("../../assets/icons/terminal.svg")
+                    : item.danger ? @image-url("../../assets/icons/trash-2.svg") : @image-url("../../assets/icons/refresh-cw.svg");
+            }
+            Text { x: 40px; width: parent.width - 46px; height: parent.height; text: item.label;
+                font-weight: action-row.quick ? 640 : 520; font-size: action-row.quick ? 14px : 15px;
+                color: !item.enabled ? #96999e : item.danger ? #ff9696 : Tokens.text;
+                vertical-alignment: center; wrap: word-wrap; overflow: elide; }
+            ring := Ring { id: item.focus-id; radius: 8px; enabled: item.enabled; }
+            hit := TouchArea { enabled: item.enabled; clicked => { Focus.request(item.focus-id, Kind.MenuItem); root.picked(i, item.key); } }
         }
     }
 }
 
 // `dialog-backdrop` + `game-dialog`: centred, own scrim, focus-trapped by the
 // controller (Escape and the cancel control both close).
+// Simple dialogs can grow with translations and game titles. Keep the action
+// strip and destructive confirmation outside the scrollable explanation.
+component SymbolMessage inherits Rectangle {
+    in property <string> symbol;
+    in property <string> title;
+    in property <string> subject;
+    in property <string> detail;
+    in property <bool> heading-only;
+    private property <bool> warning: symbol == "warning";
+    min-height: heading-only ? copy.height : 36px;
+    preferred-height: max(symbol == "vc" ? 134px : 0px, copy.height);
+    vertical-stretch: heading-only ? 0 : 1;
+    view := ScrollView {
+        width: parent.width; height: parent.height;
+        content-width: self.visible-width;
+        content-height: copy.height;
+        if !root.heading-only: PadScrollHook {
+            layer: PadScrollLayer.dialog;
+            advance(delta) => { view.content-y = max(min(0px, view.visible-height - view.content-height), min(0px, view.content-y - delta)); }
+        }
+        copy := Rectangle {
+            width: view.visible-width;
+            height: root.detail == "" ? header.height : message.y + message.height;
+            header := Rectangle {
+                x: 0px; y: 0px; width: parent.width;
+                height: max(48px, root.subject == "" ? title-text.height : game-text.y + game-text.height);
+                Rectangle {
+                    x: 0px; y: root.symbol == "vc" ? 4px : 0px; width: 48px; height: 48px; border-radius: 16px;
+                    background: root.warning ? #463923 : #304337; border-width: 1px;
+                    border-color: root.warning ? #e3bd6933 : #b0f3ae29;
+                    Image {
+                        width: parent.width * 0.57; height: self.width; colorize: root.warning ? Tokens.amber : #c1e8ae;
+                        source: root.warning ? @image-url("../../assets/icons/circle-alert.svg")
+                            : root.symbol == "account" ? @image-url("../../assets/icons/circle-user-round.svg")
+                            : root.symbol == "update" ? @image-url("../../assets/icons/refresh-cw.svg")
+                            : root.symbol == "diagnostic" ? @image-url("../../assets/icons/terminal.svg")
+                            : root.symbol == "runtime" ? @image-url("../../assets/icons/cog.svg")
+                            : root.symbol == "folder" ? @image-url("../../assets/icons/folder-open.svg")
+                            : root.symbol == "cloud" ? @image-url("../../assets/icons/refresh-cw.svg")
+                            : @image-url("../../assets/icons/package-check.svg");
+                    }
+                }
+                title-text := Text {
+                    x: 62px; width: parent.width - self.x; height: max(32px, self.preferred-height);
+                    y: root.subject == "" ? (parent.height - self.height) / 2 : 0px;
+                    text: root.title; color: Tokens.text; font-size: 23px; font-weight: 700;
+                    vertical-alignment: center; wrap: word-wrap; accessible-role: text;
+                }
+                game-text := Text {
+                    x: title-text.x; width: title-text.width; y: title-text.height; height: max(23px, self.preferred-height);
+                    text: root.subject; color: #c1e8ae; font-size: 15px; font-weight: 600;
+                    vertical-alignment: center; wrap: word-wrap; accessible-role: text;
+                }
+            }
+            message := Text {
+                x: 0px; width: parent.width; y: header.height + (root.symbol == "vc" ? 18px : 14px); height: self.preferred-height;
+                text: root.detail; color: #d3dad7; font-size: 16px; wrap: word-wrap; accessible-role: text;
+            }
+        }
+    }
+}
+
 export component DialogShell inherits Rectangle {
+    in property <bool> steam;
+    in property <string> symbol;
+    in property <string> subject;
+    private property <bool> symbol-layout: symbol != "" && !editable-detail;
+    private property <bool> vc: symbol == "vc";
+    private property <length> vertical-padding: vc ? 37px : symbol-layout ? 42px : 52px;
+    private property <bool> checklist: update-review || update-rows.length > 0;
+    // Only component results/restarts use a scrollable update report.
+    private property <bool> update-report: symbol == "update" && scroll-detail;
+    private property <color> update-surface: #101715;
+    private property <color> update-note: #bfcdc6;
+    private property <color> update-accent: #b6e6a5;
+    private property <bool> split-danger: symbol-layout && show-danger && show-confirm && root.width < 700px;
     in property <string> title;
     in property <string> detail;
     in property <bool> scroll-detail: false;
@@ -100,7 +240,7 @@ export component DialogShell inherits Rectangle {
     callback field-edited(string);
 
     // The backdrop is behind the dialog, never above its buttons.
-    background: #000000b3;
+    background: root.symbol-layout ? #030707a8 : #000000b3;
     backdrop-hit := TouchArea {
         x: 0px; y: 0px;
         width: parent.width; height: parent.height;
@@ -108,28 +248,47 @@ export component DialogShell inherits Rectangle {
         clicked => { root.cancelled(); }
     }
     dialog := Rectangle {
-        width: root.log-style ? min(1000px, root.width * 0.94) : min(root.width - 40px, root.delete-check-label != "" ? 630px : 520px);
-        height: min(root.height - 40px, root.scroll-detail ? min(root.height * 0.85, root.log-style ? 800px : 480px) : dialog-body.preferred-height + 52px);
+        width: root.symbol-layout ? min(root.width - 32px, root.show-danger || root.update-review || root.scroll-detail ? 660px : root.checklist ? 520px : 538px)
+            : root.log-style ? min(1000px, root.width * 0.94) : min(root.width - 40px, root.delete-check-label != "" ? 630px : 520px);
+        height: min(root.height - 40px, !root.symbol-layout && root.scroll-detail ? min(root.height * 0.85, root.log-style ? 800px : 480px)
+            : dialog-body.preferred-height + root.vertical-padding);
         x: (root.width - self.width) / 2;
         y: (root.height - self.height) / 2;
-        background: Tokens.dialog-background;
+        background: root.steam ? #1b2221 : root.symbol-layout ? #1c2322 : root.editable-detail ? #191b1e : Tokens.dialog-background;
         border-width: 1px;
-        border-color: Tokens.dialog-border;
-        border-radius: 6px;
+        border-color: root.symbol-layout ? #ffffff2b : root.steam || root.editable-detail ? #ffffff29 : Tokens.dialog-border;
+        border-radius: root.symbol-layout || root.steam ? 20px : root.editable-detail ? 22px : 6px;
         clip: true;
         TouchArea { }
         dialog-body := VerticalLayout {
-            x: 26px;
-            width: parent.width - 52px;
-            y: 26px;
-            height: parent.height - 52px;
-            spacing: 14px;
-            heading := Text { text: root.title; color: Tokens.text; font-size: 21px; font-weight: 650; wrap: word-wrap; }
-            if !root.update-review && root.update-rows.length > 0: Text { text: root.update-summary; color: Tokens.text; font-size: 13px; font-weight: 650; wrap: word-wrap; accessible-role: text; }
-            if !root.update-review && root.update-rows.length > 0: ProgressBar { value: root.update-completion; indeterminate: root.update-indeterminate; }
+            x: root.symbol-layout ? 24px : 26px;
+            width: parent.width - 2 * self.x;
+            y: root.vc ? 19px : root.symbol-layout ? 23px : 26px;
+            height: parent.height - root.vertical-padding;
+            spacing: root.symbol-layout ? (root.checklist || root.show-danger ? 10px : 17px) : root.editable-detail ? 12px : 14px;
+            if !root.symbol-layout: HorizontalLayout {
+                spacing: 14px;
+                if root.steam: Rectangle {
+                    width: 42px; height: 42px; border-radius: 14px;
+                    background: #304337; border-color: #b0f3ae29; border-width: 1px;
+                    Image { width: 22px; height: 22px; source: @image-url("../../assets/icons/external-link.svg"); colorize: #c1e8ae; }
+                }
+                Text { text: root.title; color: Tokens.text; font-size: 21px; font-weight: 650; wrap: word-wrap; vertical-alignment: center; horizontal-stretch: 1; }
+            }
+            if root.symbol-layout: SymbolMessage {
+                symbol: root.symbol; title: root.title; subject: root.subject;
+                heading-only: root.checklist || root.scroll-detail;
+                detail: self.heading-only ? "" : root.detail;
+            }
+            if !root.update-review && root.update-rows.length > 0: Text { text: root.update-summary; color: Tokens.text; font-size: 14px; font-weight: 650; wrap: word-wrap; accessible-role: text; }
+            if !root.update-review && root.update-rows.length > 0: ProgressBar {
+                background: root.update-surface; fill-color: #93ce83;
+                value: root.update-completion; indeterminate: root.update-indeterminate;
+            }
             if root.update-review || root.update-rows.length > 0: Rectangle {
-                height: root.update-review ? min(rows-list.preferred-height, min(360px, max(36px, root.height - 120px - heading.preferred-height - actions.preferred-height)))
-                    : min(root.update-rows.length * 38px, min(228px, max(34px, root.height - 248px)));
+                min-height: 34px; vertical-stretch: 1;
+                background: root.update-surface; border-radius: 14px;
+                preferred-height: root.update-review ? min(rows-list.preferred-height, 360px) : min(root.update-rows.length * 38px, 228px);
                 rows-view := ScrollView {
                     width: parent.width; height: parent.height;
                     content-width: self.visible-width;
@@ -137,57 +296,67 @@ export component DialogShell inherits Rectangle {
                     PadScrollHook { layer: PadScrollLayer.dialog; advance(delta) => { rows-view.content-y = max(min(0px, rows-view.visible-height - rows-view.content-height), min(0px, rows-view.content-y - delta)); } }
                     rows-list := VerticalLayout {
                         width: rows-view.visible-width - 8px;
-                        spacing: root.update-review ? 6px : 0px;
-                        for item in root.update-rows : Rectangle {
-                            height: root.update-review ? max(48px, max(identity.preferred-height, review-status.preferred-height) + 16px) : 38px;
-                            background: #1b1e21;
-                            border-color: #40444a;
-                            border-width: 1px;
-                            border-radius: root.update-review ? 6px : 0px;
+                        for item[index] in root.update-rows : Rectangle {
+                            height: root.update-review ? max(52px, max(identity.preferred-height, review-status.preferred-height) + 22px) : 38px;
+                            if index > 0: Rectangle { x: 12px; y: 0px; width: parent.width - 24px; height: 1px; background: #ffffff16; }
                             identity := VerticalLayout {
                                 visible: root.update-review;
-                                x: 10px; y: (parent.height - self.height) / 2;
-                                width: parent.width * 0.62 - 16px; height: self.preferred-height;
-                                spacing: 2px;
-                                Text { text: item.title; color: Tokens.text; font-size: 13px; font-weight: 600; wrap: word-wrap; accessible-role: text; }
-                                if item.detail != "": Text { text: item.detail; color: Tokens.muted; font-size: 12px; wrap: char-wrap; accessible-role: text; }
+                                x: 12px; y: (parent.height - self.height) / 2;
+                                width: parent.width * 0.62 - 18px; height: self.preferred-height;
+                                spacing: 3px;
+                                Text { text: item.title; color: Tokens.text; font-size: 14px; font-weight: 600; wrap: word-wrap; accessible-role: text; }
+                                if item.detail != "": Text { text: item.detail; color: root.update-note; font-size: 13px; wrap: char-wrap; accessible-role: text; }
                             }
                             review-status := Text {
                                 visible: root.update-review;
                                 x: parent.width * 0.62 + 4px; y: (parent.height - self.height) / 2;
-                                width: parent.width - self.x - 10px; height: self.preferred-height;
-                                text: item.status; color: item.tone == "ready" ? Tokens.progress-fill : Tokens.muted;
-                                horizontal-alignment: right; wrap: word-wrap; font-size: 12px; accessible-role: text;
+                                width: parent.width - self.x - 12px; height: self.preferred-height;
+                                text: item.status; color: item.tone == "ready" ? root.update-accent : root.update-note;
+                                font-weight: item.tone == "ready" ? 600 : 400;
+                                horizontal-alignment: right; wrap: word-wrap; font-size: 13px; accessible-role: text;
                             }
                             if !root.update-review: HorizontalLayout {
                                 width: parent.width; height: parent.height;
-                                padding-left: 10px; padding-right: 10px; spacing: 12px;
-                                Text { text: item.title; color: Tokens.text; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; font-size: 12px; accessible-role: text; }
+                                padding-left: 12px; padding-right: 12px; spacing: 12px;
+                                Text { text: item.title; color: Tokens.text; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; font-size: 13px; font-weight: item.tone == "active" ? 650 : 500; accessible-role: text; }
                                 HorizontalLayout {
                                     horizontal-stretch: 1; spacing: 6px;
-                                    Text { text: item.status; color: item.tone == "done" ? Tokens.progress-fill : item.tone == "active" || item.tone == "attention" ? Tokens.text : Tokens.muted; horizontal-stretch: 1; overflow: elide; horizontal-alignment: right; vertical-alignment: center; font-size: 12px; accessible-role: text; }
-                                    if item.tone == "active": Rectangle { width: 12px; Spinner { spinner-size: 12px; y: (parent.height - self.height) / 2; } }
+                                    Text {
+                                        text: item.status;
+                                        color: item.tone == "done" ? root.update-accent : item.tone == "attention" ? Tokens.amber : item.tone == "active" ? Tokens.text : root.update-note;
+                                        horizontal-stretch: 1; overflow: elide; horizontal-alignment: right;
+                                        vertical-alignment: center; font-size: 13px; accessible-role: text;
+                                    }
+                                    if item.tone == "active": Rectangle { width: 12px; Spinner { spinner-size: 12px; spinner-color: root.update-accent; y: (parent.height - self.height) / 2; } }
                                 }
                             }
                         }
                         if root.update-review && root.detail != "": Rectangle {
-                            height: review-note.y + review-note.preferred-height;
+                            height: review-note.y + review-note.preferred-height + 12px;
+                            if root.update-rows.length > 0: Rectangle { x: 12px; y: 0px; width: parent.width - 24px; height: 1px; background: #ffffff24; }
                             review-note := Text {
-                                y: root.update-rows.length > 0 ? 6px : 0px;
-                                width: parent.width; height: self.preferred-height;
-                                text: root.detail; color: Tokens.muted; font-size: 12px; wrap: word-wrap; accessible-role: text;
+                                x: 12px; y: 12px; width: parent.width - 24px; height: self.preferred-height;
+                                text: root.detail; color: #d3dad7; font-size: 13px; wrap: word-wrap; accessible-role: text;
                             }
                         }
                     }
                 }
             }
-            if !root.update-review && !root.scroll-detail && root.detail != "": Text { text: root.detail; color: Tokens.muted; font-size: 12px; wrap: word-wrap; accessible-role: text; }
-            if root.editable-detail: Text {text:root.editor-note;color:Tokens.muted;font-size:12px;wrap:word-wrap;}
+            if (!root.symbol-layout || root.checklist) && !root.update-review && !root.scroll-detail && root.detail != "": Text { text: root.detail; color: root.checklist ? root.update-note : root.steam ? #d5dad7 : Tokens.muted; font-size: root.checklist ? 13px : root.steam ? 15px : 12px; wrap: word-wrap; accessible-role: text; }
+            if root.steam: ProgressBar { indeterminate: true; }
+            if root.editable-detail: Text {
+                text: root.editor-note; color: #d5d6da; font-size: 14px; wrap: word-wrap;
+                height: self.preferred-height; accessible-role: text;
+            }
             if root.editable-detail: Rectangle {
-                height: min(520px,max(120px,root.height * 0.85 - 190px));
+                min-height: 0px; vertical-stretch: 1;
+                // Fluent's TextEdit is translucent. Keep the native selection,
+                // accessibility, scrolling and context menu on a dark backing.
+                background: #040609; border-radius: 12px; border-width: 1px;
+                border-color: report-editor.has-focus ? #f6f6f7 : Tokens.dark-border;
                 report-editor := TextEdit {
-                    width: parent.width; height: parent.height; text: root.detail;
-                    read-only: root.busy; wrap: word-wrap; font-family: Tokens.mono-family; font-size: 11px;
+                    x: 5px; y: 5px; width: parent.width - 10px; height: parent.height - 10px; text: root.detail;
+                    read-only: root.busy; wrap: word-wrap; font-family: Tokens.mono-family; font-size: 13px;
                     private property <int> keyboard-attempt: Focus.keyboard-probe;
                     changed keyboard-attempt => {
                         if keyboard-attempt > 0 && self.has-focus && !root.busy {
@@ -197,24 +366,26 @@ export component DialogShell inherits Rectangle {
                     changed has-focus => { if self.has-focus { Focus.request(8820, Kind.Field); } else { Focus.keyboard-left(8820); } }
                     edited(value) => { if !root.busy { root.detail-edited(value); } }
                 }
-                Ring { id: 8820; enabled: !root.busy; }
+                Ring { id: 8820; enabled: !root.busy; radius: 12px; bright: true; }
             }
             if root.scroll-detail && !root.editable-detail: Rectangle {
                 min-height: 0px; vertical-stretch: 1;
-                background: root.log-style ? #16191e : transparent;
+                preferred-height: root.symbol-layout ? min(420px, max(48px, detail-copy.preferred-height + (root.update-report ? 28px : 12px))) : 0px;
+                background: root.update-report ? root.update-surface : root.log-style && !root.symbol-layout ? #16191e : transparent;
+                border-radius: root.update-report ? 14px : 0px;
             detail-view := ScrollView {
                 PadScrollHook { layer: PadScrollLayer.dialog; advance(delta) => { detail-view.content-y = max(min(0px, detail-view.visible-height - detail-view.content-height), min(0px, detail-view.content-y - delta)); } }
-                width: parent.width; height: parent.height;
+                width: parent.width; height: max(0px, parent.height - (root.update-report ? 24px : 0px));
                 content-width: self.visible-width;
                 content-height: detail-copy.preferred-height;
                 detail-copy := TextInput {
-                    x: root.log-style ? 14px : 0px;
-                    width: detail-view.visible-width - (root.log-style ? 28px : 8px);
+                    x: root.update-report || (root.log-style && !root.symbol-layout) ? 14px : 0px;
+                    width: detail-view.visible-width - (self.x > 0px ? 28px : 8px);
                     height: self.preferred-height;
                     text: root.detail; read-only: true; single-line: false;
-                    color: Tokens.muted;
+                    color: root.symbol-layout ? #d3dad7 : Tokens.muted;
                     font-family: root.log-style ? Tokens.mono-family : Tokens.font-family;
-                    font-size: root.log-style ? 11px : 12px;
+                    font-size: root.symbol-layout ? 15px : root.log-style ? 11px : 12px;
                     wrap: word-wrap;
                 }
             }
@@ -257,15 +428,27 @@ export component DialogShell inherits Rectangle {
                 focus-id: 8825; toggled(value) => { root.delete-toggled(value); }
             }
             if root.progress-note != "": Text { text: root.progress-note; color: Tokens.text; font-size: 12px; wrap: word-wrap; }
+            if root.symbol-layout: Rectangle {
+                height: 1px;
+                Rectangle { x: 1px - dialog-body.x; width: dialog.width - 2px; height: 1px; background: Tokens.line; }
+            }
+            if root.split-danger: SecondaryButton { label: root.danger-label; danger: true; dark: true; control-height: 40px; enabled: !root.busy; focus-id: root.danger-id; clicked => { root.danger(); } }
             actions := HorizontalLayout {
-                spacing: 8px;
+                spacing: root.symbol-layout ? 14px : 8px;
                 alignment: end;
                 if root.folder-label != "": SecondaryButton { label: root.folder-label; enabled: root.folder-enabled; focus-id: 8815; clicked => { root.folder-opened(); } }
                 // An invisible child still reserves layout width. Instantiate
                 // only buttons that belong to this dialog's action row.
-                if root.show-cancel: SecondaryButton { label: root.cancel-label; enabled: !root.busy; focus-id: root.cancel-id; clicked => { root.cancelled(); } }
-                if root.show-danger: SecondaryButton { label: root.danger-label; danger: true; enabled: !root.busy; focus-id: root.danger-id; clicked => { root.danger(); } }
-                if root.show-confirm && !root.confirm-danger: PrimaryButton { label: root.confirm-label; enabled: root.confirm-enabled; busy: root.busy; guard-touch-swipe: true; focus-id: root.confirm-id; clicked => { root.confirmed(); } }
+                if root.show-cancel: SecondaryButton {
+                    button-width-floor: root.vc ? 106px : 0px; control-height: root.symbol-layout ? 40px : Tokens.control-height;
+                    label: root.cancel-label; enabled: !root.busy; focus-id: root.cancel-id; clicked => { root.cancelled(); }
+                }
+                if root.show-danger && !root.split-danger: SecondaryButton { label: root.danger-label; danger: true; dark: root.symbol-layout; control-height: root.symbol-layout ? 40px : Tokens.control-height; enabled: !root.busy; focus-id: root.danger-id; clicked => { root.danger(); } }
+                if root.show-confirm && !root.confirm-danger: PrimaryButton {
+                    button-width-floor: root.vc ? 124px : 0px; control-height: root.symbol-layout ? 40px : Tokens.control-height;
+                    has-icon: root.vc; icon: @image-url("../../assets/icons/download.svg");
+                    label: root.confirm-label; enabled: root.confirm-enabled; busy: root.busy; guard-touch-swipe: true; focus-id: root.confirm-id; clicked => { root.confirmed(); }
+                }
                 if root.show-confirm && root.confirm-danger: SecondaryButton { label: root.confirm-label; enabled: root.confirm-enabled; busy: root.busy; danger: true; focus-id: root.confirm-id; clicked => { root.confirmed(); } }
             }
         }
@@ -273,8 +456,10 @@ export component DialogShell inherits Rectangle {
 
 }
 
-// `gamepad-select-dialog`: 460px list of every option, current one pressed.
+// Steam destination is a separate workflow. Ordinary selects open next to their field.
 export component SelectPicker inherits Rectangle {
+    in property <bool> steam;
+    in property <length> bottom-inset;
     in property <string> title;
     in property <[MenuEntry]> options;
     in property <string> cancel-label;
@@ -284,8 +469,8 @@ export component SelectPicker inherits Rectangle {
     callback cancelled;
     callback picked(string);
 
-    background: #000000aa;
-    TouchArea { clicked => { root.cancelled(); } }
+    background: root.steam ? #000000aa : transparent;
+    TouchArea { clicked => { root.cancelled(); } scroll-event(event) => { accept } }
     keys := FocusScope {
         width: 0px; height: 0px;
         init => { self.focus(); }
@@ -300,27 +485,51 @@ export component SelectPicker inherits Rectangle {
             accept
         }
     }
-    dialog := Rectangle {
-        width: min(root.width - 48px, 460px);
-        height: min(610px, min(root.height - 48px, 120px + root.options.length * 45px));
+    if !root.steam: popup := MenuSurface {
+        private property <length> edge: root.height - root.bottom-inset - 8px;
+        private property <length> below: Focus.anchor-y + Focus.anchor-height + 5px;
+        private property <length> wanted: 16px + min(7, max(1, root.options.length)) * 40px;
+        private property <bool> above: self.below + self.wanted > self.edge && Focus.anchor-y - 13px > self.edge - self.below;
+        width: min(root.width - 16px, max(218px, Focus.anchor-width));
+        height: min(self.wanted, max(56px, self.above ? Focus.anchor-y - 13px : self.edge - self.below));
+        x: max(8px, min(Focus.anchor-x, root.width - self.width - 8px));
+        y: max(8px, min(self.edge - self.height, self.above ? Focus.anchor-y - 5px - self.height : self.below));
+        TouchArea { }
+        if root.options.length == 0: Text { x: 16px; width: parent.width - 32px; text: root.title; color: Tokens.muted; overflow: elide; }
+        choices := ScrollView {
+            x: 8px; y: 8px; width: parent.width - 16px; height: parent.height - 16px;
+            content-width: self.visible-width; content-height: root.options.length * 40px;
+            PadScrollHook { layer: PadScrollLayer.picker; advance(delta) => { choices.content-y = max(min(0px, choices.visible-height - choices.content-height), min(0px, choices.content-y - delta)); } }
+            for option[i] in root.options: MenuRow {
+                y: i * 40px; height: 40px; width: choices.visible-width;
+                label: option.label; enabled: option.enabled; checked: option.checked; focus-id: option.focus-id;
+                active: option.enabled && root.active-id == option.focus-id;
+                reveal => { choices.content-y = min(0px, max(-self.y, min(choices.content-y, choices.visible-height - self.y - self.height))); }
+                picked => { root.picked(option.key); }
+            }
+        }
+    }
+    if root.steam: dialog := Rectangle {
+        width: min(root.width - 48px, 520px);
+        height: min(610px, min(root.height - 48px, 148px + root.options.length * 52px));
         x: (root.width - self.width) / 2;
         y: (root.height - self.height) / 2;
-        background: #292d33;
+        background: #1b2221;
         border-width: 1px;
-        border-color: #636971;
-        border-radius: 6px;
+        border-color: #ffffff29;
+        border-radius: 20px;
         clip: true;
         TouchArea { }
-        Text { x: 18px; y: 18px; text: root.title; color: Tokens.text; font-size: 18px; font-weight: 650; }
+        Text { x: 24px; y: 23px; text: root.title; color: Tokens.text; font-size: 21px; font-weight: 650; }
         list := ScrollView {
             PadScrollHook { layer: PadScrollLayer.picker; advance(delta) => { list.content-y = max(min(0px, list.visible-height - list.content-height), min(0px, list.content-y - delta)); } }
-            x: 18px; y: 58px; width: parent.width - 36px; height: max(0px, cancel.y - self.y - 4px);
+            x: 24px; y: 70px; width: parent.width - self.x * 2; height: max(0px, cancel.y - self.y - 4px);
             content-width: self.visible-width;
             content-height: options-layout.preferred-height;
             options-layout := VerticalLayout {
                 width: list.visible-width;
                 height: self.preferred-height;
-                spacing: 3px;
+                spacing: 8px;
                 for option in root.options: row := Rectangle {
                     property <bool> active-row: option.enabled && root.active-id == option.focus-id;
                     property <bool> pending-reveal: active-row;
@@ -338,19 +547,19 @@ export component SelectPicker inherits Rectangle {
                             }
                         }
                     }
-                    height: option.enabled ? 42px : 27px;
-                    border-radius: 3px;
-                    background: !option.enabled ? transparent : option.checked ? #344b2c : (row-hit.has-hover ? #424a53 : #32373e);
+                    height: 44px;
+                    border-radius: 22px;
+                    background: row-hit.has-hover ? Tokens.dark-hover : Tokens.dark-control;
                     border-width: option.enabled ? 1px : 0px;
-                    border-color: #59616a;
-                    Text { x: 12px; width: parent.width - 24px; height: parent.height; text: option.label; color: option.enabled ? Tokens.text : Tokens.muted; font-size: 13px; vertical-alignment: center; overflow: elide; }
-                    if option.enabled: Ring { id: option.focus-id; radius: 3px; inset: true; active: row.active-row; }
+                    border-color: Tokens.dark-border;
+                    Text { x: 18px; width: parent.width - self.x * 2; height: parent.height; text: option.label; color: option.enabled ? Tokens.text : Tokens.muted; font-size: 14px; vertical-alignment: center; overflow: elide; }
+                    if option.enabled: Ring { id: option.focus-id; radius: row.border-radius; inset: true; active: row.active-row; }
                     row-hit := TouchArea { enabled: option.enabled; clicked => { Focus.request(option.focus-id, Kind.MenuItem); root.picked(option.key); } }
                 }
             }
         }
         cancel := SecondaryButton {
-            x: 18px; y: parent.height - self.height - 18px;
+            x: parent.width - self.width - 24px; y: parent.height - self.height - 18px;
             label: root.cancel-label; focus-id: root.cancel-id; clicked => { root.cancelled(); }
             focus-highlight: root.active-id == root.cancel-id;
         }

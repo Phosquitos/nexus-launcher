@@ -3,7 +3,8 @@ use crate::generated::App;
 use slint::Model;
 use std::collections::HashSet;
 pub(super) fn targets(ui:&App)->HashSet<i32>{
- let mut ids=HashSet::from([9401,1060]);let detail=ui.get_social_in_detail();let tab=ui.get_social_tab();let own=ui.get_social_profile_is_own();
+ let mut ids=HashSet::from([1060]);let detail=ui.get_social_in_detail();let tab=ui.get_social_tab();let own=ui.get_social_profile_is_own();
+ if ui.get_expanded_profile(){ids.insert(9401);}
  if ui.get_social_party_pick_open(){
   ids.insert(9400);ids.insert(14202);ids.insert(9468);
   if ui.get_social_party_pick_can_invite(){ids.insert(9469);}
@@ -51,7 +52,7 @@ pub(super) fn targets(ui:&App)->HashSet<i32>{
         }
     }
     if !detail&&ui.get_social_signed_in(){for row in ui.get_social_runtime_outgoing().iter().filter(|r|r.choosing){
-        if ui.get_pad()&&row.can_choose{ids.insert(row.select_id);}if row.can_send{ids.insert(row.send_id);}if row.enabled{ids.insert(row.cancel_id);}
+        if row.can_choose{ids.insert(row.select_id);}if row.can_send{ids.insert(row.send_id);}if row.enabled{ids.insert(row.cancel_id);}
     }}
      ids.insert(14201);if ui.get_people_list_enabled(){ids.insert(9450);}if ui.get_people_list_retry(){ids.insert(9451);}for person in ui.get_social_people().iter(){ids.extend([person.focus_id,person.menu_id,person.party_id].into_iter().filter(|id|*id>0));}},
   "chats" if !detail=>{ids.insert(9411);ids.extend(ui.get_social_inbox().iter().filter(|r|r.enabled).map(|r|r.focus_id));},

@@ -176,6 +176,13 @@ fn text(value: &Value, limit: usize) -> Option<String> {
     Some(value.to_owned())
 }
 fn normalized(search: &[Value], market: &str, featured: bool, locale: &StoreLocale) -> io::Result<Vec<Value>> {
+    normalized_with(search, market, featured, |ids| {
+        crate::core_library::resolved_metadata_mode(ids, market, &locale.languages, false)
+    })
+}
+fn normalized_with(search: &[Value], market: &str, featured: bool,
+    resolve: impl Fn(&[&str]) -> io::Result<Vec<Value>>,
+) -> io::Result<Vec<Value>> {
     if search.len() > 120 {
         return Err(unavailable());
     }
@@ -196,7 +203,7 @@ fn normalized(search: &[Value], market: &str, featured: bool, locale: &StoreLoca
     let mut cards = Vec::new();
     for chunk in ids.chunks(60) {
         let ids: Vec<_> = chunk.iter().map(String::as_str).collect();
-        cards.extend(crate::core_library::resolved_metadata_mode(&ids, market, &locale.languages, false)?);
+        cards.extend(resolve(&ids)?);
     }
     if !ids.is_empty() && cards.is_empty() {
         return Err(unavailable());
@@ -291,6 +298,43 @@ fn normalized(search: &[Value], market: &str, featured: bool, locale: &StoreLoca
     }
     Ok(result)
 }
+// Text search is not an ID resolver. Augment only the first page, preserving
+// its cursor and any explicit demo/trial/non-game flags supplied by Search.
+fn search_page(query: &str, market: &str, first: bool, payload: io::Result<Value>,
+    normalize: impl Fn(&[Value]) -> io::Result<Vec<Value>>,
+) -> io::Result<Value> {
+    let id = query.to_ascii_uppercase();
+    let exact = first && product_id(&id);
+    let mut next = None;
+    let mut matched = false;
+    let page = payload.and_then(|payload| {
+        if payload["hasMorePages"] == true {
+            next = text(&payload["cursor"], 4096).filter(|s| {
+                s.bytes().all(|c| c.is_ascii_alphanumeric() || b"+/=_-".contains(&c))
+            });
+        }
+        let rows = rows(&payload)?;
+        matched = rows.iter().any(|row| row["productId"].as_str().is_some_and(|s| s.eq_ignore_ascii_case(&id)));
+        normalize(&rows)
+    });
+    let mut products = if exact && !matched {
+        // A missing/delisted ID must not break ordinary twelve-letter queries.
+        let direct = normalize(&[json!({"productId":id})]).ok()
+            .and_then(|cards| cards.into_iter().find(|card| card["productId"] == id));
+        if let Some(card) = direct {
+            let mut cards = page.unwrap_or_default();
+            cards.insert(0, card);
+            cards
+        } else { page? }
+    } else { page? };
+    if exact && matched {
+        if let Some(index) = products.iter().position(|card| card["productId"] == id) {
+            products[..=index].rotate_right(1);
+        }
+    }
+    Ok(result(query, market, products, next))
+}
+
 fn result(query: &str, market: &str, mut products: Vec<Value>, cursor: Option<String>) -> Value {
     for card in &mut products {
         if let Some(row) = card.as_object_mut() {
@@ -403,7 +447,7 @@ fn artwork(args: &[Value], market: &str,
     let products: Vec<_> = rows.into_iter().filter_map(|row| {
         let id = row["productId"].as_str().filter(|id| seen.contains(id))?;
         let mut result = json!({"productId":id});
-        for key in ["squareUrl", "posterUrl", "heroUrl"] {
+        for key in ["squareUrl", "posterUrl", "coverUrl", "heroUrl"] {
             if let Some(url) = row[key].as_str().filter(|url| url.len() <= 2048 && crate::images::is_store_art(url)) {
                 result[key] = url.into();
             }
@@ -510,21 +554,8 @@ pub(crate) fn request(
             if let Some(cursor) = cursor {
                 pairs.push(("cursor", cursor));
             }
-            let payload = fetch("https://apps.microsoft.com/api/products/search", &pairs)?;
-            let next = if payload["hasMorePages"] == true {
-                text(&payload["cursor"], 4096).filter(|s| {
-                    s.bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || b"+/=_-".contains(&c))
-                })
-            } else {
-                None
-            };
-            Ok(result(
-                query,
-                market,
-                normalized(&rows(&payload)?, market, false, locale)?,
-                next,
-            ))
+            let payload = fetch("https://apps.microsoft.com/api/products/search", &pairs);
+            search_page(query, market, cursor.is_none(), payload, |rows| normalized(rows, market, false, locale))
         }
         "catalog-recent-gamepass" => {
             if !args.is_empty() {
@@ -557,6 +588,10 @@ pub(crate) fn request(
         _ => Err(bad()),
     }
 }
+
+#[cfg(test)]
+#[path = "core_catalog_id_tests.rs"]
+mod id_tests;
 
 #[cfg(test)]
 mod recent_art_tests {
@@ -617,10 +652,10 @@ mod recent_art_tests {
         const URL: &str = "https://store-images.s-microsoft.com/image/fixture";
         let reply = artwork(&[json!([A,B])], "CZ", |ids, market| {
             assert_eq!(ids, &[A,B]); assert_eq!(market, "CZ");
-            Ok(vec![json!({"productId":B,"posterUrl":URL,"heroUrl":"https://other.example/image","access":"owned"}),
-                json!({"productId":C,"posterUrl":URL}), json!({"productId":A,"squareUrl":URL,"description":"not needed"})])
+            Ok(vec![json!({"productId":B,"posterUrl":URL,"coverUrl":"https://other.example/alt","heroUrl":"https://other.example/image","access":"owned"}),
+                json!({"productId":C,"posterUrl":URL}), json!({"productId":A,"squareUrl":URL,"coverUrl":URL,"description":"not needed"})])
         }).unwrap();
-        assert_eq!(reply, json!({"products":[{"productId":B,"posterUrl":URL},{"productId":A,"squareUrl":URL}]}));
+        assert_eq!(reply, json!({"products":[{"productId":B,"posterUrl":URL},{"productId":A,"squareUrl":URL,"coverUrl":URL}]}));
         for invalid in [json!([]),json!([A,A]),json!([A,"bad"]),json!(vec![A; ARTWORK_BATCH+1])] {
             assert!(artwork(&[invalid], "CZ", |_,_| panic!("invalid art batch must not make requests")).is_err());
         }

@@ -2740,7 +2740,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-launcher"
-version = "0.6.4"
+version = "0.6.5"
 dependencies = [
  "arboard",
  "ashpd",
@@ -2750,6 +2750,7 @@ dependencies = [
  "futures-util",
  "getrandom 0.3.4",
  "httparse",
+ "i-slint-core",
  "icu_locale",
  "icu_plurals",
  "image",

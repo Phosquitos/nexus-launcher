@@ -2,6 +2,8 @@
 //! A hidden row is bound to its receipt version, not a reusable install id.
 use crate::core::{beneath, invalid, profile_directory};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use crate::domain::json::{Fields, Json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
@@ -96,6 +98,7 @@ pub(crate) fn filter(dir: Option<&File>, owner: u32, rows: &mut Vec<Value>, keep
         // overlap checks still need the interrupted installation's path.
         if keep_protected_checkpoints && interrupted_base(row) {return true;}
         row["id"].as_str().is_none_or(|id| {
+            if !hidden.contains_key(id) { return true; }
             epoch(dir, owner, id)
                 .ok()
                 .is_none_or(|current| hidden.get(id) != Some(&current))
@@ -103,10 +106,108 @@ pub(crate) fn filter(dir: Option<&File>, owner: u32, rows: &mut Vec<Value>, keep
     });
 }
 fn terminal(row: &Value) -> bool {
-    matches!(
+    row["kind"] != "update" && matches!(
         row["status"].as_str(),
         Some("completed" | "failed" | "cancelled")
     )
+}
+
+// Only completed receipts carry verified ownership. Do not publish the
+// reusable account key or guess who owns a legacy pre-transfer error.
+pub(crate) fn owner_tag(id: &str, stamp: &str, account_key: &str) -> String {
+    format!("{:x}", Sha256::digest(format!("{id}:{stamp}:{account_key}")))
+}
+
+pub(crate) type Selection = BTreeMap<String, String>;
+
+pub(crate) fn updates<'a>(rows: impl Iterator<Item = &'a Json>, account: &str, target: Option<&str>) -> Selection {
+    let key = format!("{:x}", Sha256::digest(account.as_bytes()));
+    rows.filter_map(|row| {
+        let id = row.text("id")?;
+        if target.is_some_and(|wanted| wanted != id)
+            || row.text("kind") != Some("update")
+            || row.text("status") != Some("completed")
+            || !crate::core_install_queue::installed_update::valid_task(id)
+            || [
+                "waiting",
+                "preTransferHistory",
+                "controlPending",
+                "cancelling",
+                "recovered",
+                "canResumeRecovered",
+                "queuedRecovery",
+            ]
+            .iter()
+            .any(|key| row.flag(key) == Some(true))
+        {
+            return None;
+        }
+        let stamp = row.text("historyVersion")?;
+        (row.text("historyOwner")? == owner_tag(id, stamp, &key)).then(|| (id.to_owned(), stamp.to_owned()))
+    })
+    .collect()
+}
+
+// Bind a bounded IPC request to exactly the reviewed set, including offscreen
+// rows. New completions, replacement receipts and account switches invalidate it.
+pub(crate) fn review(selected: &Selection) -> String {
+    let mut hash = Sha256::new();
+    for (id, stamp) in selected {
+        hash.update(id);
+        hash.update(stamp);
+        hash.update([0]);
+    }
+    format!("{:x}", hash.finalize())
+}
+
+pub(crate) fn change_updates(
+    profile: &Path,
+    cached: &[Value],
+    account: &str,
+    target: Option<&str>,
+    expected: &str,
+) -> io::Result<(Vec<Value>, usize)> {
+    let rows: Vec<_> = cached
+        .iter()
+        .filter(|row| row["kind"] == "update")
+        .map(Json::from_value)
+        .collect();
+    let selected = updates(rows.iter(), account, target);
+    if selected.is_empty()
+        || review(&selected) != expected
+        || cached
+            .iter()
+            .filter(|row| row["id"].as_str().is_some_and(|id| selected.contains_key(id)))
+            .count()
+            != selected.len()
+    {
+        return Err(invalid("Queue entry not found"));
+    }
+    let uid = fs::metadata("/proc/self")?.uid();
+    let dir = profile_directory(profile, uid)?;
+    dir.try_lock()
+        .map_err(|_| invalid("Finish the current launcher operation before editing queue history"))?;
+    let mut hidden = load(&dir, uid)?;
+    let key = format!("{:x}", Sha256::digest(account.as_bytes()));
+    for (id, stamp) in &selected {
+        let current = crate::core_install_queue::installed_update::completed_version(&dir, uid, id, &key)?;
+        if &current != stamp || hidden.get(id) == Some(stamp) {
+            return Err(invalid("Queue entry not found"));
+        }
+        hidden.insert(id.clone(), current);
+    }
+    if hidden.len() > 2048 {
+        hidden.retain(|id, _| {
+            selected.contains_key(id) || !epoch(&dir, uid, id).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+        });
+    }
+    save(&dir, &hidden)?;
+    let kept = cached
+        .iter()
+        .filter(|row| row["id"].as_str().is_none_or(|id| !selected.contains_key(id)))
+        .cloned()
+        .collect();
+    Ok((kept, selected.len()))
 }
 
 pub(crate) fn interrupted_base(row:&Value)->bool {

@@ -194,14 +194,28 @@ impl Resolved {
         Ok((manifest,metadata))
     }
     fn verify_xgame_modules(&self,manifest:&Value,additional:&[&str])->io::Result<()> {
+        self.verify_modules(manifest,XGAME_DLLS.into_iter().chain(additional.iter().copied()))
+    }
+    fn verify_modules<'a>(&self,manifest:&Value,modules:impl Iterator<Item=&'a str>)->io::Result<()> {
         let deadline=Instant::now()+Duration::from_secs(4);
-        for name in XGAME_DLLS.into_iter().chain(additional.iter().copied()) {
+        for name in modules {
             let path=self.root.join(name);
             let m=fs::symlink_metadata(&path)?;
             if !m.is_file() || m.len()>64*1024*1024 || !within(&self.root,&path.canonicalize()?)
                 || manifest["files"][name].as_str()!=Some(&digest(&path,deadline)?) {return Err(bad());}
         }
         Ok(())
+    }
+    // Both flags in the same inventory row depend on the very same DLLs.
+    // Never carry these results over into a launch or another inventory.
+    fn inventory_features(&self)->(bool,bool) {
+        if self.legacy {return (false,false);}
+        let Ok((manifest,metadata))=self.xgame_contract_metadata() else{return (false,false);};
+        let declared=|name:&str|metadata["features"].as_array().is_some_and(|f|f.iter().any(|v|v==name));
+        let offline=declared("xuser-offline-identity-v2");
+        let disable=declared("cloud-save-disable-v1");
+        if (!offline && !disable) || self.verify_xgame_modules(&manifest,&[]).is_err() {return (false,false);}
+        (offline,disable && self.verify_modules(&manifest,CLOUD_SAVE_LOADERS.into_iter()).is_ok())
     }
     fn supports_xgame_runtime_feature(&self,feature:&str)->bool {
         self.supports_xgame_runtime_feature_with(feature,&[])
@@ -276,6 +290,13 @@ mod invite_tests {
         assert!(runtime.supports_cloud_save_disable());
         fs::write(root.join(CLOUD_SAVE_LOADERS[1]), b"old loader").unwrap();
         assert!(!runtime.supports_cloud_save_disable());
+        let both=write(&["cloud-save-disable-v1","xuser-offline-identity-v2"]);
+        assert_eq!(both.inventory_features(),(true,false));
+        fs::write(root.join(CLOUD_SAVE_LOADERS[1]),b"fixture dll").unwrap();
+        assert_eq!(both.inventory_features(),(true,true));
+        fs::write(root.join(XGAME_DLLS[0]),b"wrong").unwrap();
+        assert_eq!(both.inventory_features(),(false,false));
+        fs::write(root.join(XGAME_DLLS[0]),b"fixture dll").unwrap();
         assert!(!write(&[]).supports_game_invites());
         assert!(!write(&[]).supports_offline_identity());
         assert!(!write(&[]).supports_cloud_save_disable());
@@ -361,8 +382,8 @@ pub(crate) fn published_provenance(root:&Path,family:&str,pointer:&Value)->io::R
 pub(crate) fn managed(runtime_root: &Path, family: &str) -> io::Result<Resolved> {
     managed_mode(runtime_root,family,true)
 }
-// Inventory is not an execution authorization. Validate provenance/pointers and
-// required entry points, but reserve payload hashing/tree validation for select().
+// Installation, explicit verification and retirement still check the payload.
+// Ordinary use binds the installed pointer to its manifest and entry points.
 fn managed_mode(runtime_root: &Path, family: &str, verify_payload:bool) -> io::Result<Resolved> {
     let (pointer_bytes,pointer)=update_pointer(runtime_root,family)?;
     let result=verify_managed_build(runtime_root,family,&pointer,verify_payload)?;
@@ -454,6 +475,7 @@ pub(crate) fn verify_managed_build(runtime_root:&Path,family:&str,pointer:&Value
         }
     }
     let mut expected = HashSet::new();
+    let mut checked_dirs = HashSet::new();
     for (name, hash) in files {
         let hash = hash.as_str().filter(|s| hex(s, 64)).ok_or_else(bad)?;
         if !relative(name) {
@@ -465,9 +487,15 @@ pub(crate) fn verify_managed_build(runtime_root:&Path,family:&str,pointer:&Value
             if !within(&root, &canonical) || digest(&target, deadline)? != hash { return Err(bad()); }
         } else if critical.contains(&name.as_str()) || name.ends_with("/xgameruntime.dll") || name.ends_with("/winhttp.dll") || name.ends_with("/libnghttp2.dll") {
             let target=root.join(name);let m=fs::symlink_metadata(&target)?;
-            if !m.is_file()||m.uid()!=fs::metadata("/proc/self")?.uid()||m.mode()&0o022!=0||!within(&root,&target.canonicalize()?){return Err(bad());}
+            // Without a complete tree walk, check ownership and permissions on
+            // the actual entry-point ancestors, not just the leaf.
+            for parent in target.ancestors().skip(1).take_while(|p| *p!=root) {
+                if !checked_dirs.insert(parent.to_owned()) {break;}
+                if real_directory(parent)?!=parent {return Err(bad());}
+            }
+            if !m.is_file()||m.uid()!=fs::metadata("/proc/self")?.uid()||m.mode()&0o022!=0||target.canonicalize()?!=target{return Err(bad());}
         }
-        expected.insert(name.clone());
+        if verify_payload {expected.insert(name.clone());}
     }
     if let Some(links) = manifest.get("symlinks") {
         for (name, target) in links
@@ -491,12 +519,12 @@ pub(crate) fn verify_managed_build(runtime_root:&Path,family:&str,pointer:&Value
             {
                 return Err(bad());
             }
-            expected.insert(name.clone());
+            if verify_payload {expected.insert(name.clone());}
         }
     }
     // This exact published Standard source omitted three regular license files.
     // Preserve the original narrow compatibility exception, not an extras waiver.
-    if family == "nexus" && source == "efa482d163cbd299602bce12317d863a1fda384c" {
+    if verify_payload && family == "nexus" && source == "efa482d163cbd299602bce12317d863a1fda384c" {
         for (name, hash) in [
             (
                 "GCC-runtime-copyright",
@@ -525,8 +553,9 @@ pub(crate) fn verify_managed_build(runtime_root:&Path,family:&str,pointer:&Value
         walk(&root, &root, &mut actual, &mut 0, 0, deadline)?;
         if expected != actual { return Err(bad()); }
     }
-    let (_, metadata) = object(&root.join("XODUS_NEXUS_PATCH.json"), 2 * 1024 * 1024)?;
-    if metadata["schema"] != 1
+    let (metadata_bytes, metadata) = object(&root.join("XODUS_NEXUS_PATCH.json"), 2 * 1024 * 1024)?;
+    if files["XODUS_NEXUS_PATCH.json"] != format!("{:x}",Sha256::digest(metadata_bytes))
+        || metadata["schema"] != 1
         || metadata["sourceGraph"]["proton"] != source
         || !metadata["sourceLockSha256"]
             .as_str()
@@ -655,26 +684,32 @@ fn receipt_present(root: &Path, family: &str) -> io::Result<bool> {
     }
 }
 pub(crate) fn select_managed(root: &Path, selection: &str) -> io::Result<Resolved> {
+    select_managed_mode(root,selection,true)
+}
+fn select_managed_mode(root:&Path, selection:&str, verify_payload:bool)->io::Result<Resolved> {
     match selection {
-        "default" | "nexus" => managed(root, "nexus"),
-        "nexus-cachyos" => managed(root, "nexus-cachyos"),
+        "default" | "nexus" => managed_mode(root, "nexus",verify_payload),
+        "nexus-cachyos" => managed_mode(root, "nexus-cachyos",verify_payload),
         _ => Err(invalid("Choose an installed Nexus runtime in Settings")),
     }
 }
 
 pub(crate) fn select(root: &Path, selection: &str) -> io::Result<Resolved> {
+    select_mode(root,selection,true)
+}
+fn select_mode(root:&Path, selection:&str, verify_payload:bool)->io::Result<Resolved> {
     match selection {
-        "nexus" => managed(root, "nexus"),
+        "nexus" => managed_mode(root, "nexus",verify_payload),
         "nexus-cachyos" => {
             if receipt_present(root, "nexus-cachyos")? {
-                managed(root, "nexus-cachyos")
+                managed_mode(root, "nexus-cachyos",verify_payload)
             } else {
                 legacy(root, "nexus-cachyos", None)
             }
         }
         "default" => {
             if receipt_present(root, "nexus")? {
-                return managed(root, "nexus");
+                return managed_mode(root, "nexus",verify_payload);
             }
             if receipt_present(root, "nexus-cachyos")?
                 || legacy(root, "nexus-cachyos", None).is_ok()
@@ -706,6 +741,12 @@ impl Context {
     }
 }
 pub(crate) fn capture(root: &Path, data_root: Option<&Path>, game: &Value) -> io::Result<Context> {
+    capture_mode(root,data_root,game,true)
+}
+pub(crate) fn capture_installed(root:&Path,data_root:Option<&Path>,game:&Value)->io::Result<Context> {
+    capture_mode(root,data_root,game,false)
+}
+fn capture_mode(root:&Path,data_root:Option<&Path>,game:&Value,verify_payload:bool)->io::Result<Context> {
     let root = real_directory(root)?;
     let data_root = data_root.unwrap_or(root.parent().ok_or_else(bad)?);
     let data = crate::core::directory(data_root)?;
@@ -713,7 +754,7 @@ pub(crate) fn capture(root: &Path, data_root: Option<&Path>, game: &Value) -> io
     let id = game["id"].as_str().ok_or_else(bad)?;
     let identity = crate::core_prefix::capture(data_root, id, game)?;
     let selection = crate::core_prefix::selection(game)?;
-    let runtime = select_for_game(&root, selection, game)?;
+    let runtime = select_for_game_mode(&root, selection, game,verify_payload)?;
     let managed_import = requires_managed_import(game);
     let paths = if managed_import {
         crate::core_prefix::verify_for_preparation(data_root, id, &identity, runtime.prefix_schema)?
@@ -732,7 +773,7 @@ pub(crate) fn capture(root: &Path, data_root: Option<&Path>, game: &Value) -> io
 }
 pub(crate) fn preview(root: &Path, game: &Value) -> io::Result<Value> {
     let data = crate::core_game_settings::prefix_root(game, root)?;
-    Ok(capture(root, Some(&data), game)?.value())
+    Ok(capture_installed(root, Some(&data), game)?.value())
 }
 #[cfg(test)]
 mod discovery_tests{
@@ -759,7 +800,7 @@ mod discovery_tests{
 }
 /// Root discovery is read-only. Multiple imported origins never pick one at
 /// random, and discovering an optional family never changes the default.
-fn runtime_path(value: &Value) -> Option<PathBuf> {
+pub(crate) fn runtime_path(value: &Value) -> Option<PathBuf> {
     let value = value.as_str().filter(|s| !s.is_empty() && s.len() <= 4096 && !s.chars().any(char::is_control))?;
     let path = PathBuf::from(value);
     path.is_absolute().then_some(path)
@@ -775,12 +816,15 @@ pub(crate) fn requires_managed_import(game: &Value) -> bool {
     game["importedRuntimeContext"]["runtimePolicy"] == "managed"
 }
 pub(crate) fn select_for_game(root: &Path, selection: &str, game: &Value) -> io::Result<Resolved> {
+    select_for_game_mode(root,selection,game,true)
+}
+fn select_for_game_mode(root:&Path,selection:&str,game:&Value,verify_payload:bool)->io::Result<Resolved> {
     if requires_managed_import(game) {
-        select_managed(root, selection).map_err(|error| if error.kind() == io::ErrorKind::NotFound {
+        select_managed_mode(root, selection,verify_payload).map_err(|error| if error.kind() == io::ErrorKind::NotFound {
             invalid("Install the required Nexus runtime in Settings before playing this imported game")
         } else { error })
     } else {
-        select(root, selection)
+        select_mode(root, selection,verify_payload)
     }
 }
 /// The implicit Standard folder is not an explicit override of an imported
@@ -863,10 +907,11 @@ fn inspect_mode(root:&Path,verify_payload:bool)->Value{
                     let mut row=value.value();
                     // This proves the managed runtime feature, not its SDK,
                     // designation or authorization to launch with a lease.
-                    row["offlineIdentitySupported"]=value.supports_offline_identity().into();
+                    let (offline,disable)=value.inventory_features();
+                    row["offlineIdentitySupported"]=offline.into();
                     // Exact key the UI reads before offering the per-game
                     // cloud-save switch; false means "needs a newer runtime".
-                    row["cloudSaveDisableSupported"]=value.supports_cloud_save_disable().into();
+                    row["cloudSaveDisableSupported"]=disable.into();
                     managed_rows.push(row);
                 }
                 Err(error) => {

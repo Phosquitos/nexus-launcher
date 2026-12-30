@@ -1,7 +1,7 @@
 import { PadScrollHook, PadScrollLayer } from "../primitives.slint";
 import { ScrollView } from "std-widgets.slint";
 import { Tokens } from "../tokens.slint";
-import { Focus, DesktopSelect, PrimaryButton, SecondaryButton, TextField, TextArea, CheckField, SelectControl } from "../primitives.slint";
+import { Focus, PrimaryButton, SecondaryButton, TextField, TextArea, Switch, Kind, SelectControl } from "../primitives.slint";
 
 export struct ControllerModeFieldData {
     key: string,
@@ -29,45 +29,70 @@ export struct LaunchToolFields {
     launch-options: string,
 }
 
+component GameField inherits HorizontalLayout {
+    in property <string> caption;
+    out property <length> control-size: min(320px, self.width * 0.48);
+    spacing: 16px;
+    Text {
+        width: max(0px, root.width - root.control-size - 16px);
+        text: root.caption; color: Tokens.text; font-size: 15px; font-weight: 600;
+        wrap: word-wrap; vertical-alignment: center;
+    }
+    @children
+}
+
+component GameToggle inherits Rectangle {
+    in property <string> label;
+    in property <string> description;
+    in property <bool> checked;
+    in property <bool> enabled;
+    in property <int> focus-id;
+    callback toggled(bool);
+    horizontal-stretch: 1;
+    height: max(44px, copy.preferred-height + 16px);
+    Switch {
+        x: 0px; y: 9px; leading: true; focus-id: root.focus-id; checked: root.checked; enabled: root.enabled;
+        toggled(value) => { root.toggled(value); }
+    }
+    copy := VerticalLayout {
+        x: 56px; width: root.width - 56px; y: 12px; height: self.preferred-height; spacing: 5px;
+        Text { text: root.label; color: Tokens.text; opacity: root.enabled ? 1 : 0.55; font-size: 15px; font-weight: 600; wrap: word-wrap; }
+        if root.description != "": Text { text: root.description; color: #c2c6cd; font-size: 14px; wrap: word-wrap; }
+    }
+    TouchArea {
+        enabled: root.enabled;
+        clicked => { Focus.request(root.focus-id, Kind.Toggle); root.toggled(!root.checked); }
+    }
+}
+
 component ControllerModeField inherits VerticalLayout {
     in property <ControllerModeFieldData> field;
-    in property <bool> pad;
     in property <bool> enabled;
     in property <bool> restore-keyboard-focus;
     callback opened;
-    callback selected(string);
     spacing: 6px;
-    Text { text: root.field.label; color: #cbd0d6; font-size: 13px; wrap: word-wrap; }
-    if !root.pad: DesktopSelect {
-        surface-background: Tokens.dialog-background;
-        height: 44px; model: root.field.options; current-value: root.field.value;
-        enabled: root.enabled;
-        selected(value) => { root.selected(value); }
+    mode := GameField {
+        caption: root.field.label;
+        SelectControl {
+            label: root.field.label; value: root.field.value; control-width: mode.control-size;
+            enabled: root.enabled; focus-id: root.field.focus-id; keyboard-navigation: true;
+            restore-keyboard-focus: root.restore-keyboard-focus;
+            opened => { root.opened(); }
+        }
     }
-    if root.pad: SelectControl {
-        label: root.field.label; value: root.field.value; control-width: parent.width;
-        enabled: root.enabled; focus-id: root.field.focus-id; keyboard-navigation: true;
-        restore-keyboard-focus: root.restore-keyboard-focus;
-        opened => { root.opened(); }
-    }
-    Text { text: root.field.help; color: Tokens.muted; font-size: 12px; wrap: word-wrap; }
+    Text { text: root.field.help; color: #c2c6cd; font-size: 14px; wrap: word-wrap; }
 }
 
 export component GameSettingsDialog inherits Rectangle {
     in property <string> title;
-    in property <bool> pad: false;
-    in property <[string]> locale-options;
-    in property <[string]> runtime-options;
-    callback locale-selected(string);
-    callback runtime-selected(string);
     in property <LaunchToolFields> tools;
     in property <string> validation;
-    property <bool> show-tools: false;
+    in property <image> poster;
+    private property <length> inset: root.width >= 1100px ? 42px : 24px;
     in property <string> name-label;
     in property <string> locale-label;
     in property <bool> locale-scanning;
     in property <string> locale-hint;
-    private property <bool> locale-engaged: false;
     in property <string> game-name;
     in property <string> locale;
     in property <string> runtime;
@@ -89,92 +114,94 @@ export component GameSettingsDialog inherits Rectangle {
     callback runtime-opened;
     callback locale-opened;
     callback controller-opened(string);
-    callback controller-selected(string, string);
     callback edited(string, string);
 
-    background: #000000b3;
+    background: #000000a6;
     TouchArea { clicked => { if !root.busy { root.cancelled(); } } }
     panel := Rectangle {
-        width: min(root.width - 40px, 640px);
-        height: min(root.height - 36px, 980px);
+        width: min(root.width, 1440px); height: min(root.height, 1000px);
         x: (root.width - self.width) / 2; y: (root.height - self.height) / 2;
-        border-width: 1px; border-color: Tokens.dialog-border; border-radius: 7px;
-        background: Tokens.dialog-background;
+        background: #191b20;
         TouchArea { }
-        Text { x: 24px; y: 23px; width: parent.width - 48px; height: 30px; text: root.title; color: Tokens.text; font-size: 22px; font-weight: 700; }
+        art := Rectangle {
+            x: 0px; y: 0px; height: panel.height;
+            width: panel.width < 940px ? 0px : min(panel.width * 0.41, panel.width - 680px);
+            clip: true;
+            background: @linear-gradient(155deg, #464352, #362e30, #15161a);
+            if root.poster.width > 0 && art.width > 0px: Image { source: root.poster; image-fit: cover; width: parent.width; height: parent.height; }
+            Rectangle { background: @linear-gradient(180deg, #12131800 42%, #121318f5 100%); }
+            Text {
+                x: 32px; width: max(0px, parent.width - 64px); y: parent.height - self.height - 50px;
+                height: min(self.preferred-height, parent.height * 0.4); overflow: elide; wrap: word-wrap;
+                text: root.game-name; color: Tokens.text; font-size: 28px; font-weight: 750;
+            }
+        }
+        Text { x: art.width + root.inset; y: 28px; width: panel.width - self.x - root.inset; height: 30px; text: root.title; color: Tokens.text; font-size: 22px; font-weight: 700; overflow: elide; }
         scroll := ScrollView {
             PadScrollHook { layer: PadScrollLayer.game-settings; advance(delta) => { scroll.content-y = max(min(0px, scroll.visible-height - scroll.content-height), min(0px, scroll.content-y - delta)); } }
-            x: 24px; y: 60px; width: panel.width - 36px; height: panel.height - 152px;
+            x: art.width + root.inset; y: 80px; width: panel.width - art.width - root.inset - 6px; height: panel.height - 170px;
             viewport-width: self.visible-width; viewport-height: body.preferred-height + 12px;
             body := VerticalLayout {
-                width: scroll.visible-width - 12px; height: self.preferred-height; spacing: 12px;
-                Text { text: root.name-label; color: #cbd0d6; font-size: 13px; }
-                TextField { text: root.game-name; enabled: !root.busy; focus-id: 5301; edited(value) => { root.edited("title", value); } }
-                Text { text: root.locale-label; color: #cbd0d6; font-size: 13px; }
-                if !root.pad: DesktopSelect { surface-background: Tokens.dialog-background;
-                    changed has-focus => { root.locale-engaged = self.has-focus; }
-                    min-width: 0px; height: 44px; model: root.locale-options;
-                    current-value: root.locale-options.length > 0 ? root.locale : "";
-                    enabled: !root.busy && !root.locale-scanning;
-                    selected(value) => { root.locale-selected(value); }
+                width: scroll.visible-width - root.inset + 6px; height: self.preferred-height; spacing: 10px;
+                name-row := GameField {
+                    caption: root.name-label;
+                    TextField { text: root.game-name; enabled: !root.busy; focus-id: 5301; edited(value) => { root.edited("title", value); } }
                 }
-                if root.pad: SelectControl {
-                    label: root.locale-label; value: root.locale; control-width: parent.width;
-                    enabled: !root.busy && !root.locale-scanning; focus-id: 5302;
-                    keyboard-navigation: true; restore-keyboard-focus: !root.picker-visible && root.last-picker-opener == 5302;
-                    opened => { root.last-picker-opener = 5302; root.locale-opened(); }
+                locale-row := GameField {
+                    caption: root.locale-label;
+                    SelectControl {
+                        label: root.locale-label; value: root.locale; control-width: locale-row.control-size;
+                        enabled: !root.busy && !root.locale-scanning; focus-id: 5302;
+                        keyboard-navigation: true; restore-keyboard-focus: !root.picker-visible && root.last-picker-opener == 5302;
+                        opened => { root.last-picker-opener = 5302; root.locale-opened(); }
+                    }
                 }
-                if root.locale-engaged || (root.pad && Focus.focused == 5302): Text { text: root.locale-hint; color: #d7dbe0; font-size: 13px; wrap: word-wrap; }
-                Text { text: root.runtime-label; color: #cbd0d6; font-size: 13px; }
-                if !root.pad: DesktopSelect { surface-background: Tokens.dialog-background;
-                    min-width: 0px; height: 44px; model: root.runtime-options;
-                    current-value: root.runtime-options.length > 0 ? root.runtime : "";
-                    enabled: !root.busy && !root.runtime-scanning;
-                    selected(value) => { root.runtime-selected(value); }
+                if Focus.focused == 5302: Text { text: root.locale-hint; color: #d7dbe0; font-size: 13px; wrap: word-wrap; }
+                runtime-row := GameField {
+                    caption: root.runtime-label;
+                    SelectControl {
+                        label: root.runtime-label; value: root.runtime; control-width: runtime-row.control-size;
+                        enabled: !root.busy && !root.runtime-scanning; focus-id: 5305;
+                        keyboard-navigation: true; restore-keyboard-focus: !root.picker-visible && root.last-picker-opener == 5305;
+                        opened => { root.last-picker-opener = 5305; root.runtime-opened(); }
+                    }
                 }
-                if root.pad: SelectControl {
-                    label: root.runtime-label; value: root.runtime; control-width: parent.width;
-                    enabled: !root.busy && !root.runtime-scanning; focus-id: 5305;
-                    keyboard-navigation: true; restore-keyboard-focus: !root.picker-visible && root.last-picker-opener == 5305;
-                    opened => { root.last-picker-opener = 5305; root.runtime-opened(); }
-                }
-                CheckField {
+                if Focus.focused == 5305: Text { text: root.runtime-hint; color: #d7dbe0; font-size: 13px; wrap: word-wrap; }
+                GameToggle {
                     label: root.cloud-saves-label; description: root.cloud-saves-detail;
-                    checked: root.cloud-saves-disabled; enabled: root.cloud-saves-enabled && !root.busy; as-switch: true; focus-id: 5306;
+                    checked: root.cloud-saves-disabled; enabled: root.cloud-saves-enabled && !root.busy; focus-id: 5306;
                     toggled(value) => { root.edited("cloud-saves-disabled", value ? "true" : "false"); }
                 }
-                Rectangle { height: 0px; }
-                group := Rectangle {
-                    height: tools-body.preferred-height + 40px;
-                    border-width: 1px; border-color: #4b5058; border-radius: 5px; background: transparent;
-                    Rectangle { x: 16px; y: -9px; width: legend.preferred-width + 12px; height: 20px; background: Tokens.dialog-background;
-                        legend := Text { x: 6px; height: parent.height; text: root.tools.tools-tab; color: Tokens.text; font-size: 13px; font-weight: 650; }
-                    }
-                    tools-body := VerticalLayout {
-                        x: 16px; y: 24px; width: parent.width - 32px; height: self.preferred-height; spacing: 14px;
-                        for entry in [root.tools.dual-sense, root.tools.dual-shock]: ControllerModeField {
-                            field: entry; pad: root.pad; enabled: !root.busy;
-                            restore-keyboard-focus: !root.picker-visible && root.last-picker-opener == entry.focus-id;
-                            opened => { root.last-picker-opener = entry.focus-id; root.controller-opened(entry.key); }
-                            selected(value) => { root.controller-selected(entry.key, value); }
-                        }
-                        CheckField { label: root.tools.mango-hud-label; checked: root.tools.mango-hud; enabled: !root.busy; focus-id: 5312; toggled(value) => { root.edited("mango-hud", value ? "true" : "false"); } }
-                        CheckField { label: root.tools.gamescope-label; checked: root.tools.gamescope; enabled: !root.busy; focus-id: 5313; toggled(value) => { root.edited("gamescope", value ? "true" : "false"); } }
-                        if root.tools.gamescope: VerticalLayout {
-                            spacing: 8px;
-                            Text { text: root.tools.gamescope-args-label; color: #cbd0d6; font-size: 13px; }
-                            TextField { text: root.tools.gamescope-args; enabled: !root.busy; focus-id: 5314; edited(value) => { root.edited("gamescope-args", value); } }
-                        }
-                        Text { text: root.tools.launch-options-label; color: #cbd0d6; font-size: 13px; }
-                        TextArea { text: root.tools.launch-options; placeholder: "PROTON_ENABLE_WAYLAND=1 gamemoderun %command% --launcher-skip"; box-height: 76px; box-max-height: 110px; enabled: !root.busy; focus-id: 5315; edited(value) => { root.edited("launch-options", value); } }
-                        Text { text: root.tools.launch-options-help; color: Tokens.muted; font-size: 12px; wrap: word-wrap; }
-                    }
+                Rectangle { height: 1px; background: #41444a; }
+                HorizontalLayout {
+                    spacing: 12px; height: 44px;
+                    Image { width: 22px; height: 22px; y: 11px; source: @image-url("../../assets/nexus-mark.svg"); colorize: #d5d6da; }
+                    Text { text: root.tools.tools-tab; color: Tokens.text; font-size: 20px; font-weight: 650; vertical-alignment: center; overflow: elide; }
                 }
+                for entry in [root.tools.dual-sense, root.tools.dual-shock]: ControllerModeField {
+                    field: entry; enabled: !root.busy;
+                    restore-keyboard-focus: !root.picker-visible && root.last-picker-opener == entry.focus-id;
+                    opened => { root.last-picker-opener = entry.focus-id; root.controller-opened(entry.key); }
+                }
+                HorizontalLayout {
+                    spacing: 16px;
+                    GameToggle { label: root.tools.mango-hud-label; checked: root.tools.mango-hud; enabled: !root.busy; focus-id: 5312; toggled(value) => { root.edited("mango-hud", value ? "true" : "false"); } }
+                    GameToggle { label: root.tools.gamescope-label; checked: root.tools.gamescope; enabled: !root.busy; focus-id: 5313; toggled(value) => { root.edited("gamescope", value ? "true" : "false"); } }
+                }
+                if root.tools.gamescope: VerticalLayout {
+                    spacing: 8px;
+                    Text { text: root.tools.gamescope-args-label; color: Tokens.text; font-size: 15px; font-weight: 600; }
+                    TextField { text: root.tools.gamescope-args; enabled: !root.busy; focus-id: 5314; edited(value) => { root.edited("gamescope-args", value); } }
+                }
+                Text { text: root.tools.launch-options-label; color: Tokens.text; font-size: 15px; font-weight: 600; }
+                TextArea { text: root.tools.launch-options; placeholder: "PROTON_ENABLE_WAYLAND=1 gamemoderun %command% --launcher-skip"; box-height: 58px; box-max-height: 110px; enabled: !root.busy; focus-id: 5315; edited(value) => { root.edited("launch-options", value); } }
+                Text { text: root.tools.launch-options-help; color: #c2c6cd; font-size: 14px; wrap: word-wrap; }
                 if root.validation != "": Text { text: root.validation; color: Tokens.danger; font-size: 13px; wrap: word-wrap; }
             }
         }
+        Rectangle { x: scroll.x; y: panel.height - 84px; width: panel.width - self.x - root.inset; height: 1px; background: #41444a; }
         HorizontalLayout {
-            x: 24px; y: parent.height - 68px; width: parent.width - 48px; height: 44px;
+            x: scroll.x; y: parent.height - 64px; width: parent.width - self.x - root.inset; height: 44px;
             alignment: end; spacing: 12px;
             SecondaryButton { label: root.cancel-label; focus-id: 5303; enabled: !root.busy; clicked => { root.cancelled(); } }
             PrimaryButton { label: root.save-label; has-icon: true; icon: @image-url("../../assets/icons/check.svg"); focus-id: 5304; enabled: root.can-save && !root.busy; busy: root.busy; clicked => { root.saved(); } }

@@ -1,5 +1,5 @@
 //! Library membership is independent of install receipts, content and saves.
-//! The only writable object here is profile-local visibility metadata.
+//! An explicit restore also refreshes a stale import binding under the same lease.
 use crate::core::{beneath, invalid, profile_directory};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -256,10 +256,12 @@ pub(crate) fn restore_locked(profile:&Path,path:&Path,dir:&File,owner:u32)->io::
         return Ok(None);
     }
     // The normal importer must validate a replacement folder under this path.
-    if game["origin"] == "import" && crate::core_folders::game(profile, game).is_err() {
-        return Ok(None);
-    }
-    if game["origin"] != "import" {
+    if game["origin"] == "import" {
+        let Ok(folder) = crate::core_folders::game(profile, game) else { return Ok(None); };
+        if !game["removalIdentity"].is_string() {
+            crate::core_import::rebind_restored(dir, owner, game, &folder)?;
+        }
+    } else {
         crate::core_folders::game(profile, game)?;
     }
     if is_hidden {

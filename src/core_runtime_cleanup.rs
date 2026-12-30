@@ -14,6 +14,9 @@ const UNVERIFIED:&str="Some runtime releases could not be verified and were kept
 const ACTIVE:&str="A runtime or launcher session is still active.";
 const STOPPED:&str="Cleanup stopped before all old releases could be removed.";
 
+#[cfg(test)]
+thread_local! {pub(in crate::core_runtime_import) static OLD_VERIFICATIONS:std::cell::Cell<usize>=const {std::cell::Cell::new(0)};}
+
 #[derive(Default)]
 pub(in crate::core_runtime_import) struct Report {removed:usize,rebased:usize,remaining:usize,blockers:BTreeSet<&'static str>}
 impl Report {
@@ -127,6 +130,7 @@ struct Scan<'a> {
     work:&'a Work,uid:u32,current:&'a crate::core_runtime::Resolved,manifest:&'a Value,
     runtime:&'a Path,releases:&'a Path,alias:&'a Path,anchor:Option<&'a str>,
     visited:usize,keep:HashSet<String>,alias_used:bool,alias_blocked:bool,store_used:bool,rewrites:BTreeMap<PathBuf,Rewrite>,plan:bool,
+    check_alias:bool,
     old_builds:BTreeMap<String,Option<(crate::core_runtime::Resolved,Value)>>,
 }
 impl Scan<'_> {
@@ -222,7 +226,7 @@ impl Scan<'_> {
         let (via_alias,alias_suffix)=self.trace(&joined)?;
         if via_alias||normalized.starts_with(self.alias) {
             self.alias_used=true;
-            if self.anchor!=self.current.build_id.as_deref() {
+            if self.check_alias && self.anchor!=self.current.build_id.as_deref() {
                 let valid=if let (Some(suffix),Some((_,slot)),Some(endpoint),Some(anchor))=(alias_suffix,pfx_slot(&relative),resolved,self.anchor) {
                     let old_valid=if meta.uid()!=self.uid || !suffix.components().all(|c|matches!(c,Component::Normal(_))) {false}
                     else if let Some((old,manifest))=self.verified_old(anchor) {
@@ -265,6 +269,8 @@ impl Scan<'_> {
             let receipts=Dir::capture(self.releases.parent()?.join("receipts").as_path()).ok()?;
             let receipt:Value=serde_json::from_slice(&receipts.read(&format!("{id}.json"),64*1024).ok()?).ok()?;
             if receipt["buildId"]!=id{return None;}
+            #[cfg(test)]
+            OLD_VERIFICATIONS.with(|n|n.set(n.get()+1));
             let old=crate::core_runtime::verify_managed_build(self.runtime,&self.current.family,&receipt,true).ok()?;
             let manifest=old.captured_manifest().ok()?;
             Some((old,manifest))
@@ -352,6 +358,7 @@ fn redirect(family:&Dir,expected:&(String,bool),current:&str)->io::Result<()> {
 }
 
 pub(in crate::core_runtime_import) fn apply(profile:&Path,runtime_root:&Path,id:&str,expected:&str,expected_raw:&[u8],work:&Work,report:&mut Report)->io::Result<()> {
+    work.cleanup_phase("Verifying the current runtime before cleanup");
     let uid=owner()?;
     let lease=profile_directory(profile,uid)?;
     lease.try_lock().map_err(|_|invalid(ACTIVE))?;
@@ -375,7 +382,6 @@ pub(in crate::core_runtime_import) fn apply(profile:&Path,runtime_root:&Path,id:
         Ok(())
     };
     bound()?;active_processes(runtime_root).map_err(|_|invalid(ACTIVE))?;
-    work.phase("Verifying the current runtime before cleanup");
     let current=crate::core_runtime::verify_managed_build(runtime_root,id,&pointer,true)?;
     let manifest=current.captured_manifest()?;
     let releases=family.path.join("releases");
@@ -398,8 +404,10 @@ pub(in crate::core_runtime_import) fn apply(profile:&Path,runtime_root:&Path,id:
     configured_roots(&crate::core::snapshot(profile)?,&mut roots).map_err(|_|invalid(INCOMPLETE))?;
     let scan=|plan|Scan{work,uid,current:&current,manifest:&manifest,runtime:runtime_root,releases:&releases,
         alias:&alias,anchor:anchor.as_ref().map(|(id,_)|id.as_str()),visited:0,keep:HashSet::new(),alias_used:false,alias_blocked:false,store_used:false,
-        rewrites:BTreeMap::new(),plan,old_builds:BTreeMap::new()};
-    work.phase("Checking existing runtime links");
+        // The plan consumes only direct rewrites. The fresh scan after those
+        // rewrites alone decides alias compatibility, never the planning scan.
+        rewrites:BTreeMap::new(),plan,check_alias:!plan,old_builds:BTreeMap::new()};
+    work.cleanup_phase("Checking existing runtime links");
     let mut before=scan(true);
     if before.roots(&roots).is_err(){report.blockers.insert(INCOMPLETE);return work.check();}
     bound()?;active_processes(runtime_root).map_err(|_|invalid(ACTIVE))?;
@@ -415,13 +423,13 @@ pub(in crate::core_runtime_import) fn apply(profile:&Path,runtime_root:&Path,id:
             slot.insert(fd);
         }
     }
-    work.phase("Reconnecting verified prefix files");
+    work.cleanup_phase("Reconnecting verified prefix files");
     for change in before.rewrites.into_values() {
         work.check()?;
         let lease=&prefix_locks[&change.data.join(&change.compat)];
         if replace_link(change,uid,lease,&mut report.rebased).is_err(){report.blockers.insert(STOPPED);return Ok(());}
     }
-    work.phase("Rechecking prefix dependencies before removal");
+    work.cleanup_phase("Rechecking prefix dependencies before removal");
     let mut after=scan(false);
     if after.roots(&roots).is_err(){report.blockers.insert(INCOMPLETE);return work.check();}
     bound()?;active_processes(runtime_root).map_err(|_|invalid(ACTIVE))?;
@@ -444,7 +452,7 @@ pub(in crate::core_runtime_import) fn apply(profile:&Path,runtime_root:&Path,id:
     after.keep.insert(expected.to_owned());
     let before=installed()?;
     if before.iter().any(|id|after.keep.contains(id)){report.blockers.insert(IN_USE);}
-    work.phase("Removing verified unused runtime versions");
+    work.cleanup_phase("Removing verified unused runtime versions");
     let result=prune(&runtime,&family,id,&after.keep,&work.cancel,Some((work,&bound)),&mut report.removed);
     report.remaining=installed().map(|v|v.len()).unwrap_or(before.len().saturating_sub(report.removed));
     if result.is_err(){report.blockers.insert(STOPPED);return work.check();}
@@ -469,7 +477,7 @@ fn runtime_cleanup_plan_read_only_probe() {
         let anchor=read_alias(&family).unwrap();
         let mut scan=Scan{work:&work,uid,current:&current,manifest:&manifest,runtime:&runtime,releases:&releases,alias:&alias,
             anchor:anchor.as_ref().map(|(id,_)|id.as_str()),visited:0,keep:HashSet::new(),alias_used:false,alias_blocked:false,store_used:false,
-            rewrites:BTreeMap::new(),plan:true,old_builds:BTreeMap::new()};
+            rewrites:BTreeMap::new(),plan:true,check_alias:true,old_builds:BTreeMap::new()};
         scan.roots(&roots).unwrap_or_else(|e|panic!("{id} at {} entries: {e}",scan.visited));
         eprintln!("{id}: {} entries, {} verified direct rewrites, alias seen={}, alias blocked={}, release-root reference={}",
             scan.visited,scan.rewrites.len(),scan.alias_used,scan.alias_blocked,scan.store_used);

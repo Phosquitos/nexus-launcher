@@ -1,0 +1,111 @@
+import { ScrollView } from "std-widgets.slint";
+import { Tokens } from "../tokens.slint";
+import { SecondaryButton, PadScrollHook, PadScrollLayer } from "../primitives.slint";
+
+component RemovalCopy inherits Text {
+    color: #c1c9c7;
+    font-size: 17px;
+    wrap: word-wrap;
+    accessible-role: text;
+}
+
+export component RemoveGameDialog inherits Rectangle {
+    in property <string> heading;
+    in property <string> game;
+    in property <string> folder-label;
+    in property <string> folder;
+    in property <string> safe-note;
+    in property <string> warning;
+    in property <string> cancel-label;
+    in property <string> confirm-label;
+    in property <string> danger-label;
+    in property <bool> permanent;
+    in property <bool> show-confirm;
+    in property <bool> busy;
+    callback cancel;
+    callback confirm;
+    callback danger;
+
+    background: #000000b3;
+    TouchArea { enabled: !root.busy; clicked => { root.cancel(); } }
+    panel := Rectangle {
+        width: min(740px, root.width - 32px);
+        height: min(root.height - 32px, root.permanent ? 414px : (stack ? 660px : 556px));
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        private property <length> inset: self.width < 600px ? 22px : 34px;
+        private property <length> inner: self.width - 2 * inset;
+        private property <length> cancel-size: max(124px, cancel-text.preferred-width + 40px);
+        private property <length> confirm-size: root.show-confirm ? max(root.permanent ? 265px : 230px, confirm-text.preferred-width + 40px) : 0px;
+        private property <length> danger-size: root.danger-label != "" ? max(265px, danger-text.preferred-width + 40px) + 12px : 0px;
+        private property <bool> stack: cancel-size + confirm-size + danger-size + 12px > inner;
+        private property <length> button-h: root.height < 550px ? 38px : 48px;
+        private property <length> step: button-h + 8px;
+        private property <length> footer-y: self.height - (self.width < 600px ? 20px : 30px) - button-h;
+        background: @linear-gradient(180deg, #253730 0%, #1d2424 40%, #1b1f22 100%);
+        border-color: #ffffff30;
+        border-width: 1px;
+        border-radius: 26px;
+        TouchArea { }
+        cancel-text := Text { visible: false; text: root.cancel-label; font-weight: 600; font-size: 16px; }
+        confirm-text := Text { visible: false; text: root.confirm-label; font-weight: 600; font-size: 16px; }
+        danger-text := Text { visible: false; text: root.danger-label; font-weight: 600; font-size: 16px; }
+        body := ScrollView {
+            x: panel.inset; y: panel.inset - 2px;
+            width: panel.inner;
+            height: max(0px, panel.footer-y - self.y - 14px - (panel.stack ? (root.danger-label != "" ? 2 : 1) * panel.step : 0px));
+            content-width: self.visible-width;
+            content-height: copy.preferred-height;
+            PadScrollHook { layer: PadScrollLayer.dialog; advance(delta) => { body.content-y = max(min(0px, body.visible-height - body.content-height), min(0px, body.content-y - delta)); } }
+            copy := VerticalLayout {
+                width: body.visible-width;
+                height: self.preferred-height;
+                RemovalCopy { text: root.heading; color: Tokens.text; font-size: panel.stack ? 25px : 30px; font-weight: 700; }
+                Rectangle { height: panel.stack ? 10px : 17px; }
+                RemovalCopy { text: root.game; color: Tokens.text; font-size: panel.stack ? 19px : 21px; font-weight: 600; }
+                Rectangle { height: panel.stack ? 10px : 23px; }
+                RemovalCopy { text: root.folder-label; font-size: 14px; }
+                Rectangle { height: 6px; }
+                HorizontalLayout {
+                    spacing: 9px;
+                    Image { source: @image-url("../../assets/icons/folder.svg"); colorize: #a8b8b2; width: 19px; height: 19px; }
+                    RemovalCopy { text: root.folder; color: #b6c8c0; font-size: 16px; horizontal-stretch: 1; wrap: char-wrap; }
+                }
+                Rectangle { height: panel.stack ? 12px : 22px; }
+                Rectangle { height: 1px; background: Tokens.dark-border; }
+                if !root.permanent: Rectangle { height: panel.stack ? 12px : 26px; }
+                if !root.permanent: RemovalCopy { text: root.confirm-label; color: #ecf5f0; font-size: 20px; font-weight: 650; }
+                if !root.permanent: Rectangle { height: 6px; }
+                if !root.permanent: RemovalCopy { text: root.safe-note; font-size: panel.stack ? 15px : 17px; }
+                Rectangle { height: panel.stack ? 12px : 27px; }
+                if root.danger-label != "": RemovalCopy { text: root.danger-label; color: #ffb0b0; font-size: 20px; font-weight: 650; }
+                if root.danger-label != "": Rectangle { height: 6px; }
+                RemovalCopy { text: root.warning; font-size: panel.stack ? 15px : 17px; color: root.permanent ? #ffb0b0 : #c1c9c7; }
+            }
+        }
+        SecondaryButton {
+            x: panel.inset; y: panel.footer-y;
+            width: panel.stack ? panel.inner : panel.cancel-size;
+            control-height: panel.button-h; label-size: 16px;
+            label: root.cancel-label; focus-id: 8800; enabled: !root.busy;
+            clicked => { root.cancel(); }
+        }
+        if root.show-confirm: SecondaryButton {
+            x: panel.stack ? panel.inset : panel.width - panel.inset - panel.confirm-size - panel.danger-size;
+            y: panel.footer-y - (panel.stack ? (root.danger-label != "" ? 2 : 1) * panel.step : 0px);
+            width: panel.stack ? panel.inner : panel.confirm-size;
+            control-height: panel.button-h; label-size: 16px;
+            label: root.confirm-label; focus-id: 8830; enabled: !root.busy; busy: root.busy;
+            danger: root.permanent; dark: true;
+            clicked => { root.confirm(); }
+        }
+        if root.danger-label != "": SecondaryButton {
+            x: panel.stack ? panel.inset : panel.width - panel.inset - self.width;
+            y: panel.footer-y - (panel.stack ? panel.step : 0px);
+            width: panel.stack ? panel.inner : panel.danger-size - 12px;
+            control-height: panel.button-h; label-size: 16px;
+            label: root.danger-label; focus-id: 8840; enabled: !root.busy; danger: true; dark: true;
+            clicked => { root.danger(); }
+        }
+    }
+}

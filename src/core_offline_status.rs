@@ -80,7 +80,7 @@ fn read_with_lease(profile:&Path,lease:&std::fs::File,account:&str,backend:&std:
 }
 
 fn compatible_runtime(profile:&Path)->bool {
-    crate::core::snapshot(profile).and_then(|snapshot|crate::core_runtime::configured_root(&snapshot))
+    crate::core::runtime_root_view(profile).and_then(|snapshot|crate::core_runtime::configured_root(&snapshot))
         .ok().is_some_and(|root|crate::core_runtime::families(&root)["variants"].as_array().is_some_and(|rows|
             rows.iter().any(|row|row["offlineIdentitySupported"]==true)))
 }

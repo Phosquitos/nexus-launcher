@@ -112,15 +112,16 @@ pub(crate) fn projection(dir: &File, uid: u32) -> io::Result<Vec<Value>> {
         else {
             continue;
         };
-        let (row, _) = receipt(dir, uid, id)?;
-        rows.push(public_row(
-            &row,
-            if row["status"] == "completed" {
-                "completed"
-            } else {
-                "paused"
-            },
-        ));
+        let (row, meta) = receipt(dir, uid, id)?;
+        if row["status"] == "completed" {
+            let mut item = public_row(&row, "completed");
+            let stamp = version_key(&meta);
+            item["historyOwner"] = crate::core_queue_history::owner_tag(id, &stamp, row["accountKey"].as_str().unwrap()).into();
+            item["historyVersion"] = stamp.into();
+            rows.push(item);
+        } else {
+            rows.push(public_row(&row, "paused"));
+        }
     }
     rows.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
     Ok(rows)
@@ -137,6 +138,13 @@ pub(crate) fn folder(profile: &Path, id: &str) -> io::Result<Value> {
 
 pub(crate) fn version(dir: &File, uid: u32, id: &str) -> io::Result<String> {
     receipt(dir,uid,id).map(|(_,meta)|version_key(&meta))
+}
+pub(crate) fn completed_version(dir: &File, uid: u32, id: &str, account_key: &str) -> io::Result<String> {
+    let (row, meta) = receipt(dir, uid, id)?;
+    if row["status"] != "completed" || row["accountKey"] != account_key {
+        return Err(invalid("Queue entry not found"));
+    }
+    Ok(version_key(&meta))
 }
 pub(super) fn checkpoint_identity(dir:&File,uid:u32,id:&str)->io::Result<(String,Value)> {
     let (row,meta)=receipt(dir,uid,id)?;
@@ -216,18 +224,23 @@ fn ensure_destination(
     Ok(())
 }
 
+// Select from the same fresh, complete view used for overlap checks. Apply
+// normal library visibility only to the selection, never to its neighbours.
+fn visible_target(view: &Value, dir: &File, uid: u32, id: &str) -> Option<Value> {
+    let target = view["games"].as_array()?.iter().find(|row| row["id"] == id)?;
+    let mut selected = vec![target.clone()];
+    crate::core_game_visibility::filter(Some(dir), uid, &mut selected);
+    selected.pop()
+}
+
 pub(super) fn capture_target(profile: &Path, game: &str, id: &str, verified:Option<(&str,&str,&str)>) -> io::Result<Value> {
     if !crate::game_shortcuts::valid_id(game) {
         return Err(invalid("Choose an installed game"));
     }
     let uid = owner()?;
     let dir = profile_directory(profile, uid)?;
-    let view = crate::core::snapshot(profile)?;
-    let entry = view["games"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|g| g["id"] == game)
+    let view = crate::core::snapshot_including_hidden(profile)?;
+    let entry = &visible_target(&view, &dir, uid, game)
         .filter(|g| g["storeId"].as_str().is_some_and(product_id))
         .ok_or_else(|| invalid("No verified Store installation to update"))?;
     if projection(&dir, uid)?
@@ -241,12 +254,7 @@ pub(super) fn capture_target(profile: &Path, game: &str, id: &str, verified:Opti
             .as_str()
             .ok_or_else(|| invalid("Missing game path"))?,
     );
-    ensure_destination(
-        profile,
-        &crate::core::snapshot_including_hidden(profile)?,
-        entry,
-        path,
-    )?;
+    ensure_destination(profile, &view, entry, path)?;
     let proof = crate::core_folders::game(profile, entry)?;
     let inspected = crate::core_import::inspect(path)?;
     if verified.is_some_and(|(product,expected_path,version)|entry["storeId"]!=product
@@ -441,7 +449,9 @@ impl Queue {
         queued_account: Option<String>,
         during_play: Option<PlayTransfer>,
     ) -> io::Result<Self> {
-        let row = Arc::new(Mutex::new(public_row(&binding, "queued")));
+        let mut preparing = public_row(&binding, "queued");
+        preparing["phase"] = "initializing".into();
+        let row = Arc::new(Mutex::new(preparing));
         let (send, rx) = Controls::new();
         let stopping = rx.stopping.clone();
         let (shared, task, profile, market) = (
@@ -528,11 +538,7 @@ fn run(
     let snapshot = crate::core::snapshot_including_hidden(profile)?;
     ensure_destination(profile, &snapshot, &game, &path)?;
     if !recovering
-        && (!crate::core::snapshot(profile)?["games"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|g| g["id"] == game["id"])
+        && (visible_target(&snapshot, dir, uid, game["id"].as_str().unwrap_or_default()).is_none()
             || crate::core_import::inspect(&path)?["packageName"] != binding["packageName"]
             || projection(dir, uid)?
                 .iter()

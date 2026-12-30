@@ -142,6 +142,7 @@ pub const INVOKE_CHANNELS: &[&str] = &[
     "update-game",
     "game-locales",
     "remove-game",
+    "home-game-runtime",
     "game-runtime-readiness",
     "game-launch-options",
     "game-details",

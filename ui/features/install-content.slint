@@ -1,118 +1,148 @@
-import { PadScrollHook, PadScrollLayer } from "../primitives.slint";
-// Installation content selection, separate from installed content management.
 import { ScrollView } from "std-widgets.slint";
 import { Tokens } from "../tokens.slint";
-import { CheckField, PrimaryButton, SecondaryButton, SelectControl, Ring, Focus, Kind } from "../primitives.slint";
+import { PadScrollHook, PadScrollLayer, PrimaryButton, SecondaryButton, Ring, Focus, Kind } from "../primitives.slint";
 import { InstallContentRow } from "../models.slint";
+
+// Keep the original row indices: intents and controller focus use the same model.
+component InstallRows inherits Rectangle {
+    in property <[InstallContentRow]> items;
+    in property <int> start;
+    in property <int> count;
+    in property <bool> locations;
+    in property <bool> bases;
+    in property <bool> active-scroll;
+    private property <length> pitch: locations ? 96px : 68px;
+    private property <int> cursor: Focus.focused - 11900 - start;
+    function scroll-to(offset: length) {
+        list.content-y = max(min(0px, list.visible-height - list.content-height), min(0px, offset));
+    }
+    function reveal() {
+        if root.cursor >= 0 && root.cursor < root.count {
+            root.scroll-to(min(-root.cursor * root.pitch, max(list.content-y, list.visible-height - (root.cursor + 1) * root.pitch)));
+        }
+    }
+    changed cursor => { reveal(); }
+    changed height => { reveal(); }
+    changed count => { scroll-to(0px); reveal(); }
+    private property <bool> initial: true;
+    Timer { interval: 1ms; running: root.initial; triggered => { root.reveal(); root.initial = false; } }
+    list := ScrollView {
+        width: parent.width; height: parent.height;
+        content-width: self.visible-width; content-height: root.count * root.pitch;
+        PadScrollHook { layer: PadScrollLayer.install; enabled: root.active-scroll; advance(delta) => { root.scroll-to(list.content-y - delta); } }
+        for n in root.count: Rectangle {
+            private property <int> index: n + root.start;
+            private property <InstallContentRow> item: root.items[self.index];
+            x: 0px; y: n * root.pitch; width: list.visible-width - 4px; height: root.pitch - (root.locations ? 6px : 0px);
+            background: ring.active || (hit.has-hover && item.enabled) ? #34383d : root.locations && item.checked ? #303438 : root.locations ? #212428 : transparent;
+            border-radius: 9px;
+            opacity: item.enabled ? 1 : 0.6;
+            accessible-role: button; accessible-label: item.title + " · " + item.detail;
+            Rectangle {
+                x: 10px; y: (parent.height - 22px) / 2; width: 22px; height: 22px;
+                border-radius: root.locations || root.bases ? 11px : 5px;
+                background: item.checked ? #415c57 : transparent; border-width: 1px; border-color: #9aa2a7;
+                if item.checked: Image { source: @image-url("../../assets/icons/check.svg"); width: 16px; height: 16px; colorize: white; }
+            }
+            Text { x: 46px; y: 7px; width: parent.width - 58px; height: 24px; text: item.title; color: Tokens.text; font-size: 16px; font-weight: 650; overflow: elide; }
+            Text { x: 46px; y: 32px; width: parent.width - 58px; height: parent.height - 36px; text: item.detail; color: #c3c8ce; font-size: 14px; wrap: word-wrap; overflow: elide; }
+            ring := Ring { id: 11900 + index; enabled: item.enabled; radius: 9px; inset: true; }
+            if ring.active: Rectangle { border-radius: 9px; border-color: white; border-width: 2px; }
+            hit := TouchArea {
+                enabled: item.enabled;
+                clicked => { Focus.request(11900 + index, root.locations ? Kind.Button : Kind.Toggle); root.toggled(item.content-id); }
+            }
+        }
+    }
+    callback toggled(string);
+}
 
 export component InstallContentDialog inherits Rectangle {
     in property <string> title;
+    in property <string> game;
+    in property <image> art;
     in property <string> detail;
     in property <string> summary;
     in property <string> cancel-label;
     in property <string> next-label;
     in property <bool> next-enabled;
-    in property <bool> location-step: false;
-    in property <bool> pad: false;
+    in property <bool> location-step;
     in property <string> location-label;
-    in property <string> location-name;
-    in property <string> location-detail;
-    in-out property <bool> dropdown-open: false;
-    public function dismiss-dropdown() -> bool {
-        if !root.dropdown-open { return false; }
-        root.dropdown-open = false;
-        Focus.request(8821, Kind.Button);
-        return true;
-    }
+    in property <string> content-label;
+    in property <int> base-count;
     in property <[InstallContentRow]> items;
     callback toggled(string);
     callback cancelled;
     callback confirmed;
-    background: #000000b3;
-    TouchArea { clicked => { if !root.dismiss-dropdown() { root.cancelled(); } } }
+    private property <int> bases: location-step ? 0 : min(items.length, base-count);
+    private property <int> rows: items.length - bases;
+    private property <bool> small: self.height < 760px;
+    private property <length> gap: small ? 10px : 16px;
+    private property <length> inset: self.width < 840px ? 22px : 34px;
+    private property <length> wanted: rows * (location-step ? 96px : 68px);
+    background: #050709bb;
+    TouchArea { clicked => { root.cancelled(); } }
     dialog := Rectangle {
-        width: min(parent.width - 40px, root.location-step ? 550px : 760px);
-        height: min(parent.height - 40px, root.location-step
-            ? max(300px, body.preferred-height + 44px)
-            : max(380px, title-copy.preferred-height + detail-copy.preferred-height + summary-copy.preferred-height + min(root.items.length, 4) * 100px + 134px));
-        x: (parent.width - self.width) / 2;
-        y: (parent.height - self.height) / 2;
-        background: Tokens.dialog-background;
-        border-width: 1px; border-color: Tokens.dialog-border; border-radius: 8px;
+        width: min(parent.width - 32px, 836px);
+        height: min(parent.height - 32px, head.height + steps.height + base.height + info.height + root.wanted + footer.height);
+        x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+        background: #181b1f; border-width: 1px; border-color: #484c51; border-radius: 17px; clip: true;
         TouchArea { }
-        body := VerticalLayout {
-            x: 24px; y: 22px; width: parent.width - 48px; height: parent.height - 44px; spacing: 12px;
-            title-copy := Text { text: root.title; color: Tokens.text; font-size: 22px; font-weight: 650; wrap: word-wrap; }
-            detail-copy := Text { text: root.detail; color: Tokens.muted; font-size: 12px; wrap: word-wrap; }
-            if root.location-step: VerticalLayout {
-                spacing: 6px;
-                Text { text: root.location-label; color: Tokens.text; font-size: 13px; font-weight: 600; }
-                SelectControl {
-                    control-width: parent.width; control-height: 44px; value: root.location-name;
-                    label: root.location-label; focus-id: 8821; keyboard-navigation: !root.pad;
-                    opened => { if !root.dismiss-dropdown() { root.dropdown-open = true; } }
-                }
-                if root.dropdown-open: Rectangle {
-                    height: min(240px, max(132px, root.height - 300px)); border-radius: 6px;
-                    background: Tokens.canvas; border-width: 1px; border-color: Tokens.control-border;
-                    location-list := ScrollView {
-                        PadScrollHook { layer: PadScrollLayer.install; advance(delta) => { location-list.content-y = max(min(0px, location-list.visible-height - location-list.content-height), min(0px, location-list.content-y - delta)); } }
-                        x: 8px; y: 8px; width: parent.width - 16px; height: parent.height - 16px;
-                        content-width: self.visible-width; content-height: location-rows.preferred-height;
-                        location-rows := VerticalLayout {
-                            width: location-list.visible-width - 8px; height: self.preferred-height;
-                            for item[i] in root.items: Rectangle {
-                                height: 68px;
-                                border-radius: 5px;
-                                background: item.checked ? #283d32 : pick-hit.has-hover && item.enabled ? Tokens.secondary-hover : transparent;
-                                opacity: item.enabled ? 1 : 0.55;
-                                VerticalLayout {
-                                    x: 8px; y: 8px; width: parent.width - 16px; height: parent.height - 16px; spacing: 3px;
-                                    Text { text: item.title; font-size: 13px; font-weight: 600; color: Tokens.text; overflow: elide; }
-                                    Text { text: item.detail; font-size: 12px; color: Tokens.muted; overflow: elide; }
-                                }
-                                Ring { id: 11900 + i; enabled: item.enabled; radius: 5px; inset: true; }
-                                pick-hit := TouchArea {
-                                    enabled: item.enabled;
-                                    clicked => {
-                                        // Acknowledge the real target before emitting its intent.
-                                        Focus.request(11900 + i, Kind.Button);
-                                        root.toggled(item.content-id);
-                                        root.dismiss-dropdown();
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                if !root.dropdown-open: Text { text: root.location-detail; color: Tokens.muted; font-size: 12px; wrap: word-wrap; }
+        head := Rectangle {
+            x: 0px; y: 0px; width: parent.width; height: root.small ? 92px : 144px;
+            background: @linear-gradient(110deg, #1d272c, #51473e);
+            if root.art.width > 0: Image { width: parent.width; height: parent.height; source: root.art; image-fit: cover; vertical-alignment: top; }
+            Rectangle { background: @linear-gradient(90deg, #080a0df7, #101216a8 62%, #10121650); }
+            Text { x: root.inset; y: parent.height / 2 - 38px; width: parent.width - 2 * root.inset; height: 42px; text: root.game; color: white; font-size: root.small ? 25px : 31px; font-weight: 700; overflow: elide; }
+            Text { x: root.inset; y: root.game == "" ? (parent.height - self.height) / 2 : parent.height / 2 + 5px; width: parent.width - 2 * root.inset; height: 30px; text: root.title; color: white; font-size: 19px; font-weight: 600; overflow: elide; }
+        }
+        steps := Rectangle {
+            x: root.inset; y: head.height; width: parent.width - 2 * root.inset; height: root.small ? 46px : 60px;
+            for i in 2: Rectangle {
+                private property <color> ink: (i == 1) == root.location-step ? #f6f7f8 : #aeb3ba;
+                width: (steps.width - 10px) / 2; height: parent.height; x: i * (self.width + 10px);
+                Text { text: "\{i + 1}    " + (i == 0 ? root.content-label : root.location-label); color: ink; font-size: 15px; font-weight: 650; horizontal-alignment: center; overflow: elide; }
+                Rectangle { y: parent.height - 3px; height: 3px; background: (i == 1) == root.location-step ? white : #393c41; }
             }
-            if !root.location-step: results := ScrollView {
-                PadScrollHook { layer: PadScrollLayer.install; advance(delta) => { results.content-y = max(min(0px, results.visible-height - results.content-height), min(0px, results.content-y - delta)); } }
-                min-height: 60px; vertical-stretch: 1;
-                content-width: self.visible-width;
-                content-height: rows.preferred-height;
-                rows := VerticalLayout {
-                    width: results.visible-width - 8px; height: self.preferred-height; spacing: 8px;
-                    for item[i] in root.items: Rectangle {
-                        height: max(68px, item-copy.height + 20px);
-                        background: row-focus.active && Focus.pad ? #242d27 : row-hit.has-hover && item.enabled ? #25292d : #1b1e21;
-                        border-width: 1px; border-color: #40444a; border-radius: 6px;
-                        item-copy := CheckField {
-                            x: 12px; y: 10px; width: parent.width - 24px;
-                            label: item.title; description: item.detail;
-                            checked: item.checked; enabled: false;
-                        }
-                        row-focus := Ring { id: 11900 + i; enabled: item.enabled; radius: 6px; inset: true; }
-                        row-hit := TouchArea { enabled: item.enabled; clicked => { Focus.request(11900 + i, Kind.Toggle); root.toggled(item.content-id); } }
-                    }
-                }
+        }
+        base := Rectangle {
+            x: root.inset; width: steps.width; y: steps.y + steps.height;
+            height: root.bases == 0 ? 0px : root.gap + (root.bases == 1 ? 66px : min(2, root.bases) * 68px);
+            if root.bases == 1: Rectangle {
+                y: root.gap; height: 66px;
+                Image { x: 0px; y: 3px; width: 22px; height: 22px; source: @image-url("../../assets/icons/package-check.svg"); colorize: #d7dadf; }
+                Text { x: 34px; y: 0px; width: parent.width - 34px; height: 26px; text: root.items[0].title; color: white; font-size: 17px; font-weight: 650; overflow: elide; }
+                Text { x: 34px; y: 28px; width: parent.width - 34px; height: 38px; text: root.items[0].detail; color: #d7dadf; font-size: 14px; wrap: word-wrap; overflow: elide; }
             }
-            summary-copy := Text { visible: root.summary != ""; text: root.summary; color: Tokens.text; font-size: 13px; wrap: word-wrap; }
+            if root.bases > 1: InstallRows {
+                y: root.gap; width: parent.width; height: parent.height - root.gap;
+                items: root.items; count: root.bases; bases: true;
+                active-scroll: root.rows == 0 || (Focus.focused >= 11900 && Focus.focused < 11900 + root.bases);
+                toggled(id) => { root.toggled(id); }
+            }
+        }
+        info := Text {
+            x: root.inset; width: steps.width; y: base.y + base.height;
+            height: self.preferred-height + 2 * root.gap; vertical-alignment: center;
+            text: root.detail; color: #d5d7db; font-size: 14px; wrap: word-wrap;
+        }
+        if root.rows > 0: InstallRows {
+            x: root.inset; width: steps.width; y: info.y + info.height; height: max(0px, footer.y - self.y);
+            items: root.items; start: root.bases; count: root.rows; locations: root.location-step;
+            active-scroll: root.bases <= 1 || Focus.focused < 11900 || Focus.focused >= 11900 + root.bases;
+            toggled(id) => { root.toggled(id); }
+        }
+        footer := Rectangle {
+            x: root.inset; width: steps.width; height: summary-copy.height + 46px + 3 * root.gap; y: parent.height - self.height;
+            Rectangle { y: 0px; height: 1px; background: #393c41; }
+            summary-copy := Text {
+                x: 0px; y: root.gap; width: parent.width; height: root.summary == "" ? 0px : self.preferred-height + root.gap;
+                text: root.summary; color: root.location-step ? Tokens.amber : Tokens.text; font-size: 15px; font-weight: 600; wrap: word-wrap;
+            }
             HorizontalLayout {
-                alignment: end; spacing: 8px; height: 42px;
-                SecondaryButton { label: root.cancel-label; focus-id: 11898; clicked => { if !root.dismiss-dropdown() { root.cancelled(); } } }
-                PrimaryButton { label: root.next-label; enabled: root.next-enabled && !root.dropdown-open; focus-id: 11899; clicked => { root.confirmed(); } }
+                width: parent.width; height: 46px; y: summary-copy.y + summary-copy.height; alignment: end; spacing: 14px;
+                SecondaryButton { label: root.cancel-label; dark: true; control-height: 46px; focus-id: 11898; clicked => { root.cancelled(); } }
+                PrimaryButton { label: root.next-label; dark: true; play-accent: root.location-step; button-width-floor: 176px; control-height: 46px; enabled: root.next-enabled; focus-id: 11899; clicked => { root.confirmed(); } }
             }
         }
     }

@@ -400,6 +400,19 @@ pub(crate) fn register_during_download(profile:&Path,path:&Path,download:crate::
     register_row(dir,owner,game,true)
 }
 
+/// A hidden import bypasses register_row. Bind only the verified folder that
+/// the user explicitly reimported, without changing historical DLC/prefix keys.
+pub(crate) fn rebind_restored(dir: &File, owner: u32, game: &Value, folder: &Value) -> io::Result<()> {
+    let changed = || invalid("The imported game folder changed");
+    let number = |key: &str| folder[key].as_str().and_then(|n| n.parse::<u64>().ok()).ok_or_else(changed);
+    let mut state = read_state(dir, owner)?;
+    let saved = state["games"].as_array_mut().and_then(|rows| rows.iter_mut().find(|row| row["id"] == game["id"]))
+        .filter(|row| row["origin"] == "import" && row["path"] == folder["folder"] && same_import(row, game))
+        .ok_or_else(changed)?;
+    saved["removalBinding"] = json!({"device":number("device")?, "inode":number("inode")?});
+    save(dir, &state)
+}
+
 fn register_row(dir:&File,owner:u32,mut game:Value,local_only:bool)->io::Result<Value> {
     let mut state = read_state(dir, owner)?;
     if state.get("games").is_none() {
@@ -420,6 +433,7 @@ fn register_row(dir:&File,owner:u32,mut game:Value,local_only:bool)->io::Result<
         if same_import(old, &game) && old["importIdentity"].is_object() {
             // Existing hide records and installed add-ons still refer to this
             // historical registration token, not to the current mount.
+            game["removalBinding"] = game["importIdentity"].clone();
             game["importIdentity"] = old["importIdentity"].clone();
         }
         if local_only && ["storeId","packageName"].iter().all(|key| old[*key]==game[*key]) {
@@ -526,12 +540,25 @@ pub(crate) fn project(saved: &Value) -> Option<Value> {
     if crate::core_saved_accounts::license_account(&row["licenseAccount"]).is_none() {
         row.as_object_mut()?.remove("licenseAccount");
     }
-    let Some(actual) = inspect(path).ok().filter(|actual| same_import(saved, actual)) else {
+    // Never inherit a removal identity from saved JSON. Bind it to the same
+    // open directory used for the normal library projection, not a later lookup.
+    row.as_object_mut()?.remove("removalIdentity");
+    let inspected = path.canonicalize().ok().and_then(|resolved| {
+        let root = directory(&resolved).ok()?;
+        let actual = inspect_opened(&resolved, &root).ok()?;
+        same_import(saved, &actual).then_some((actual, root))
+    });
+    let Some((actual, root)) = inspected else {
         row["installState"] = "missing".into();
         row["installMessage"] =
             "The registered game directory is not available. No files were moved or removed.".into();
         return Some(row);
     };
+    if saved.get("removalBinding").unwrap_or(&saved["importIdentity"]) == &actual["importIdentity"] {
+        if let Ok(identity) = crate::core::game_removal::folder_identity(path, &root, Some(saved)) {
+            row["removalIdentity"] = identity.into();
+        }
+    }
     if actual["updateIncomplete"] == true {
         row["updateIncomplete"] = true.into();
     }
