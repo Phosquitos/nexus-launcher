@@ -181,6 +181,61 @@ mod pad_walk_tests {
         }
     }
 
+    #[test]
+    fn shoulder_cycle_wraps_and_restores_focus() {
+        const LB: usize = 4;
+        const RB: usize = 5;
+        let mut w = Walk::new(1280, 800);
+        let pages = [("home", 1101), ("library", 1102), ("store", 1103),
+                     ("settings", 1104), ("downloads", 1003)];
+        w.expect("home", 1101);
+        for (button, order) in [(RB, [1, 2, 3, 4, 0]), (LB, [4, 3, 2, 1, 0])] {
+            for index in order {
+                let (page, id) = pages[index];
+                w.press(button);
+                w.expect(page, id);
+                if page == "downloads" {
+                    assert!(!w.ui.get_queue_updates());
+                    w.capture(if button == RB { "queue-rb" } else { "queue-lb" });
+                }
+            }
+        }
+        let mut held = PadFrame::default();
+        held.buttons[LB] = true;
+        w.sample(held.clone(), Duration::from_millis(16));
+        w.sample(held, REPEAT_FIRST + REPEAT_NEXT);
+        w.expect("downloads", 1003);
+        w.sample(PadFrame::default(), Duration::from_millis(16));
+        w.press(RIGHT);
+        w.expect("downloads", 5097);
+        w.press(RIGHT);
+        w.expect("downloads", 5098);
+        assert!(w.ui.get_queue_updates());
+        w.press(LB);
+        w.expect("settings", 1104);
+        w.press(RB);
+        w.expect("downloads", 5098);
+        assert!(w.ui.get_queue_updates());
+        w.capture("queue-updates-restored");
+        w.press(LEFT);
+        w.expect("downloads", 5097);
+        assert!(!w.ui.get_queue_updates());
+        w.press(LB);
+        w.press(RB);
+        w.expect("downloads", 5097);
+        assert!(!w.ui.get_queue_updates());
+        w.capture("queue-downloads-restored");
+        w.host.show_download_close_warning(&w.ui, "inert");
+        w.draw();
+        for button in [LB, RB] {
+            w.press(button);
+            assert!(w.ui.get_dialog_open());
+            w.expect("downloads", 8800);
+        }
+        w.press(BACK);
+        w.expect("downloads", 5097);
+    }
+
     fn footer(width: u32, height: u32) {
         let mut w = Walk::new(width, height);
         w.to_footer();

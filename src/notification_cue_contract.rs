@@ -1,8 +1,4 @@
-// Private notification cue contract.
-//
-// The selected recording and decoded PCM are private build inputs; neither
-// the raw MP3 nor the PCM is part of this source tree or a public asset.
-// The build script and the crate tests share this exact size/hash contract.
+// The build script and crate tests share the bundled notification cue contract.
 use sha2::{Digest, Sha256};
 
 pub(crate) const SIZE: usize = 373_248;

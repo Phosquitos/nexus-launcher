@@ -1,4 +1,4 @@
-//! Play the selected cue only inside the app-owned in-game overlay.
+//! Play the notification cue only inside the app-owned in-game overlay.
 //!
 //! Desktop notifications remain on the OS notification route and never call
 //! this module. The overlay has no portable desktop DND signal, so this cue
@@ -21,8 +21,8 @@ use std::{
     process::{Child, Command, Stdio},
 };
 
-#[cfg(nexus_notification_cue)]
-const CUE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/notification-017.pcm"));
+const CUE: &[u8; 373_248] = include_bytes!("../assets/audio/notification-017.pcm");
+const _: &str = include_str!("../assets/audio/notification-cue-license.txt");
 
 #[must_use]
 pub(super) struct Playback(Child);
@@ -36,12 +36,6 @@ impl Drop for Playback {
     }
 }
 
-#[cfg(test)]
-pub(super) fn available() -> bool {
-    cfg!(nexus_notification_cue)
-}
-
-#[cfg(nexus_notification_cue)]
 fn cue_file() -> io::Result<File> {
     let mut file = File::from(memfd_create(
         c"nexus-notification-cue",
@@ -61,15 +55,13 @@ fn cue_file() -> io::Result<File> {
     Ok(file)
 }
 
-#[cfg(nexus_notification_cue)]
 fn trusted_player(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|m| {
         m.is_file() && m.uid() == 0 && m.mode() & 0o6022 == 0 && m.mode() & 0o111 != 0
     })
 }
 
-#[cfg(nexus_notification_cue)]
-fn play_cue() -> Option<Playback> {
+pub(super) fn play() -> Option<Playback> {
     let uid = fs::metadata("/proc/self").ok()?.uid();
     let runtime = format!("/run/user/{uid}");
     let socket = |name| {
@@ -141,33 +133,13 @@ fn play_cue() -> Option<Playback> {
     command.spawn().ok().map(Playback)
 }
 
-pub(super) fn play() -> Option<Playback> {
-    #[cfg(nexus_notification_cue)]
-    {
-        play_cue()
-    }
-    #[cfg(not(nexus_notification_cue))]
-    {
-        None
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[cfg(not(nexus_notification_cue))]
     #[test]
-    fn notification_cue_is_silent_without_private_input() {
-        assert!(!available());
-        assert!(play().is_none());
-    }
-
-    #[cfg(nexus_notification_cue)]
-    #[test]
-    fn embedded_notification_cue_matches_private_contract() {
+    fn embedded_notification_cue_matches_contract() {
         use std::io::Read;
-        assert!(available());
         assert_eq!(CUE.len(), crate::notification_cue_contract::SIZE);
         assert!(crate::notification_cue_contract::matches(CUE));
         let mut file = cue_file().unwrap();

@@ -144,7 +144,26 @@ impl State{
  fn write_keys(path:PathBuf,keys:&[String]){let Some(root)=path.parent()else{return;};let save=||->std::io::Result<()>{use std::os::unix::fs::{DirBuilderExt,OpenOptionsExt};std::fs::DirBuilder::new().recursive(true).mode(0o700).create(root)?;let suffix=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();let tmp=root.join(format!(".reads-{}-{suffix}.tmp",std::process::id()));let mut file=std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;file.write_all(serde_json::to_string(keys)?.as_bytes())?;file.sync_all()?;drop(file); // Both absolute paths are confined to this profile's dedicated read-state directory.
  std::fs::rename(&tmp,&path)?;Ok(())};if save().is_err(){eprintln!("[nexus-notifications] read-state persistence unavailable; session acknowledgement retained");}}
  pub fn items(&self,snapshot:&Json)->Vec<Item>{self.items_for(snapshot,&snapshot::games(snapshot))}
- fn current(&self,snapshot:&Json,games:&[snapshot::GameVm])->Vec<Item>{let mut rows=Vec::new();if self.scope.is_some(){if let Some(inbox)=&self.inbox{for row in inbox.items(""){let peers=row.items("participants");let Some(peer)=peers.first().and_then(Json::as_str).filter(|p|crate::core_social::xuid(p))else{continue;};let Some(message)=row.child("lastMessage")else{continue;};let Some(id)=message.text("id").filter(|s|!s.is_empty())else{continue;};if row.text("type")!=Some("OneToOne")||peers.len()!=1||row.flag("unread")!=Some(true){continue;}let name=self.friends.as_ref().and_then(|v|v.items("").iter().find(|r|r.text("xuid")==Some(peer))).and_then(|r|r.text("gamertag")).or_else(||row.text("gamertag").filter(|v|*v!="Xbox player")).unwrap_or("");rows.push(Item{key:message_key(peer,id),kind:"message",target:peer.into(),title:name.into(),detail:message.text("timestamp").unwrap_or("").into(),unread:true});}}}
+ // The Guide has its own block filter. Keep its account-local read projection
+ // independent of the bell's viewport, dismissal actions and row limit.
+ pub fn unread_message_peers(&self) -> Vec<&str> {
+     let Some(inbox) = self.inbox.as_ref().filter(|_| self.scope.is_some()) else { return Vec::new(); };
+     // Legacy bell dismissals hid a notice, not the unread conversation.
+     let reads: HashSet<_> = self.reads.iter().collect();
+     // One direct chat per peer, not one badge entry per received message.
+     let mut seen = HashSet::new();
+     inbox.items("").iter().filter_map(|row| {
+         if row.text("type") != Some("OneToOne") || row.flag("unread") != Some(true) { return None; }
+         let [participant] = row.items("participants") else { return None; };
+         let peer = participant.as_str().filter(|peer| crate::core_social::xuid(peer))?;
+         let last = row.child("lastMessage")?;
+         if last.flag("mine") != Some(false) || last.text("sender") != Some(peer) { return None; }
+         let id = last.text("id").filter(|id| !id.is_empty())?;
+         (!reads.contains(&message_key(peer, id)) && seen.insert(peer)).then_some(peer)
+     }).collect()
+ }
+ // Bell actions (including Clear all) only enumerate bell entries.
+ fn current(&self,snapshot:&Json,games:&[snapshot::GameVm])->Vec<Item>{let mut rows=Vec::new();
  if let Some(updates)=snapshot.child("gameUpdates"){for game in games{let Some(update)=updates.child(&game.id)else{continue;};let Some(version)=update.text("latestVersion").filter(|v|!v.is_empty())else{continue;};if update.flag("available")!=Some(true)||update.text("error").is_some_and(|e|!e.is_empty())||update.flag("error")==Some(true){continue;}rows.push(Item{key:serde_json::json!(["update",game.id,version]).to_string(),kind:"update",target:game.id.clone(),title:game.title.clone(),detail:version.into(),unread:true});}}
   rows
  }
@@ -283,37 +302,86 @@ pub(crate) fn active_download(download:&Json)->bool{
           "Cloud conflicts keep the desktop warning, but must not duplicate the inline detail status in the bell");
  }
  #[test]fn automatic_update_check_waits_for_idle_signed_in_stale_installed_game(){let base=serde_json::json!({"settings":{"firstRunCompleted":true},"auth":{"stored":true,"username":"fixture-store"},"credentialStore":{"provider":"portable"},"connectivity":{"state":"online"},"games":[{"id":"g","path":"/inert","installState":"ready","storeId":"9NJDD0JGPP2Q","installedVersion":"1.0.0.0"}],"downloads":[]});let now=chrono::Utc::now();assert!(updates_due(&Json::from_value(&base),now));let mut busy=base.clone();busy["downloads"]=json!([{"status":"paused"}]);assert!(!updates_due(&Json::from_value(&busy),now));let mut fresh=base.clone();fresh["gameUpdates"]=json!({"g":{"checkedAt":now.to_rfc3339(),"path":"/inert","installedVersion":"1.0.0.0"}});assert!(!updates_due(&Json::from_value(&fresh),now));let mut signed_out=base;signed_out["auth"]["stored"]=false.into();assert!(!updates_due(&Json::from_value(&signed_out),now));}
- #[test]fn exact_message_and_update_keys_no_ownership_or_availability_inference(){let snapshot=Json::from_value(&json!({"auth":{"player":"fixture"},"games":[{"id":"g","title":"Game","path":"/not-executed"}],"gameUpdates":{"g":{"available":true,"latestVersion":"2"}}}));let mut state=State::default();state.sync(&snapshot);state.inbox=Some(Json::from_value(&json!([{"type":"OneToOne","participants":["123"],"unread":true,"lastMessage":{"id":"one"},"gamertag":"Peer"},{"type":"Group","participants":["123"],"unread":true,"lastMessage":{"id":"ignored"}}])));let rows=state.items(&snapshot);assert_eq!(rows.len(),2);state.remember([rows[1].key.clone()]);assert!(!state.items(&snapshot)[1].unread);assert!(state.items(&snapshot)[0].unread);state.viewed("123",&Json::from_value(&json!([{"id":"one"}])));assert!(!state.items(&snapshot)[0].unread);assert_ne!(message_key("123","one"),message_key("123","two"));state.sync(&Json::from_value(&json!({"auth":{"player":"other"}})));assert!(state.inbox.is_none());assert!(state.reads.is_empty());}
+ #[test]
+ fn exact_message_and_update_keys_no_ownership_or_availability_inference() {
+     let snapshot = Json::from_value(&json!({"auth":{"player":"fixture"},"games":[{"id":"g","title":"Game","path":"/not-executed"}],"gameUpdates":{"g":{"available":true,"latestVersion":"2"}}}));
+     let mut state = State::default();
+     state.sync(&snapshot);
+     state.inbox = Some(Json::from_value(&json!([
+         {"type":"OneToOne","participants":["123"],"unread":true,"lastMessage":{"id":"one","mine":false,"sender":"123"}},
+         {"type":"OneToOne","participants":["123"],"unread":true,"lastMessage":{"id":"one","mine":false,"sender":"123"}},
+         {"type":"OneToOne","participants":["456"],"unread":true,"lastMessage":{"id":"mine","mine":true,"sender":"789"}},
+         {"type":"OneToOne","participants":["456"],"unread":false,"lastMessage":{"id":"read","mine":false,"sender":"456"}},
+         {"type":"Group","participants":["123"],"unread":true,"lastMessage":{"id":"ignored"}}
+     ])));
+     let rows = state.items(&snapshot);
+     assert_eq!(rows.len(), 1);
+     assert_eq!(rows[0].kind, "update");
+     assert!(!state.dismiss(&snapshot, &message_key("123","one")));
+     state.remember([rows[0].key.clone()]);
+     assert!(!state.items(&snapshot)[0].unread);
+     assert_eq!(state.unread_message_peers(), ["123"]);
+     state.viewed("123", &Json::from_value(&json!([{"id":"one"}])));
+     assert!(state.unread_message_peers().is_empty());
+     assert_ne!(message_key("123","one"), message_key("123","two"));
+     state.inbox = Some(Json::from_value(&json!([
+         {"type":"OneToOne","participants":["123"],"unread":true,"lastMessage":{"id":"two","mine":false,"sender":"123"}}
+     ])));
+     assert_eq!(state.unread_message_peers(), ["123"]);
+     state.sync(&Json::from_value(&json!({"auth":{"player":"other"}})));
+     assert!(state.inbox.is_none());
+     assert!(state.reads.is_empty());
+ }
  #[test]fn stale_response_never_consumes_a_new_owner_request(){let mut state=State{scope:Some("new".into()),inbox_request:Some(("new-request".into(),"new".into())),..State::default()};assert!(!state.accept("old-request",true));assert!(state.inbox_request.is_some());assert!(state.accept("new-request",true));assert!(state.inbox_request.is_none());}
  #[test]fn account_local_read_state_round_trips_in_private_test_root(){let root=std::env::var_os("NEXUS_NOTIFICATION_TEST_ROOT").map(PathBuf::from).unwrap_or_else(||PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("private/notification-read-proof").join(format!("{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos())));eprintln!("[notification-read-proof] {}",root.display());let snapshot=Json::from_value(&json!({"auth":{"player":"read-proof-a"}}));let mut s=State{storage:Some(std::path::PathBuf::from(&root)),..State::default()};s.sync(&snapshot);s.remember(["read-proof-key".into()]);let mut loaded=State{storage:Some(root.into()),..State::default()};loaded.sync(&snapshot);assert!(loaded.reads.contains(&"read-proof-key".into()));loaded.sync(&Json::from_value(&json!({"auth":{"player":"read-proof-b"}})));assert!(loaded.reads.is_empty());}
+ #[test]
+ fn legacy_bell_dismissal_and_its_eviction_never_acknowledge_chat() {
+     let snapshot = Json::from_value(&json!({"auth":{"player":"fixture"},
+         "games":[{"id":"g","title":"Game"}],"gameUpdates":{"g":{"available":true,"latestVersion":"2"}}}));
+     let mut state = State::default();
+     state.sync(&snapshot);
+     state.inbox = Some(Json::from_value(&json!([{"type":"OneToOne","participants":["123"],
+         "unread":true,"lastMessage":{"id":"a","sender":"123","mine":false}}])));
+     let old = message_key("123", "a");
+     state.dismissed.push(old.clone());
+     state.dismissed.extend((1..500).map(|i| message_key("456", &i.to_string())));
+     assert_eq!(state.unread_message_peers(), ["123"]);
+     assert!(state.dismiss_all(&snapshot));
+     assert!(!state.dismissed.contains(&old));
+     assert_eq!(state.unread_message_peers(), ["123"]);
+     assert!(state.viewed("123", &Json::from_value(&json!([{"id":"a"}]))));
+     assert!(state.unread_message_peers().is_empty());
+ }
  #[test]
  fn clear_notifications_is_local_and_version_specific() {
      let dir = tempfile::tempdir().unwrap();
      let mut raw = json!({"auth":{"player":"a"},"games":[{"id":"game","title":"Fixture"}],
          "gameUpdates":{"game":{"available":true,"latestVersion":"1"}}});
      let snapshot = Json::from_value(&raw);
-     let mut inbox = json!([{"type":"OneToOne","participants":["1234567890123456"],"unread":true,"lastMessage":{"id":"a"}}]);
+     let mut inbox = json!([{"type":"OneToOne","participants":["1234567890123456"],"unread":true,"lastMessage":{"id":"a","sender":"1234567890123456","mine":false}}]);
      let mut state = State {storage: Some(dir.path().into()), ..State::default()};
      state.sync(&snapshot);
      state.inbox = Some(Json::from_value(&inbox));
      state.remember([state.items(&snapshot)[0].key.clone()]);
-     assert_eq!(state.items(&snapshot).len(), 2);
+     assert_eq!(state.items(&snapshot).len(), 1);
      assert!(state.dismiss_all(&snapshot));
      assert!(!state.dismiss_all(&snapshot));
      assert_eq!(state.reads.len(), 1);
+     assert_eq!(state.unread_message_peers(), ["1234567890123456"]);
+     assert_eq!(state.dismissed.len(), 1);
      assert!(state.inbox.as_ref().unwrap().items("")[0].flag("unread").unwrap());
      raw["auth"]["player"] = json!("b");
      let other = Json::from_value(&raw);
      state.sync(&other);
      state.inbox = Some(Json::from_value(&inbox));
-     assert_eq!(state.items(&other).len(), 2);
+     assert_eq!(state.items(&other).len(), 1);
      state.sync(&snapshot);
      state.inbox = Some(Json::from_value(&inbox));
      assert!(state.items(&snapshot).is_empty());
      inbox[0]["lastMessage"]["id"] = json!("b");
      state.inbox = Some(Json::from_value(&inbox));
-     assert!(state.items(&snapshot)[0].unread);
-     assert_eq!(state.items(&snapshot).len(), 1);
+     assert!(state.items(&snapshot).is_empty());
+     assert_eq!(state.unread_message_peers(), ["1234567890123456"]);
  }
  #[test]
  fn clear_notifications_includes_rows_beyond_the_display_limit() {

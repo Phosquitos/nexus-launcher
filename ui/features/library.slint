@@ -296,6 +296,7 @@ export component LibraryPage inherits Rectangle {
     in property <string> manage-label;
     in property <bool> reduce-motion;
     in property <string> social-label;
+    in property <int> social-unread;
     callback social-clicked;
     in property <bool> expanded;
     in property <bool> compact;
@@ -431,7 +432,7 @@ export component LibraryPage inherits Rectangle {
                     HeaderAction { x: parent.width - 186px; grouped: true; label: root.check-updates; icon: @image-url("../../assets/icons/package-check.svg"); enabled: root.updates-enabled; busy: root.checking; focus-id: 2201; clicked => { root.check-updates-clicked(); } }
                     HeaderAction { x: parent.width - 126px; grouped: true; label: root.import-game; icon: @image-url("../../assets/icons/plus.svg"); enabled: root.import-enabled; focus-id: 2203; clicked => { root.import-clicked(); } }
                     Rectangle { x: parent.width - 63px; width: 1px; height: 22px; background: #ffffff50; }
-                    HeaderAction { x: parent.width - 64px; grouped: true; label: root.social-label; clicked => { root.social-clicked(); } }
+                    HeaderAction { x: parent.width - 64px; grouped: true; label: root.social-label; unread: root.social-unread; clicked => { root.social-clicked(); } }
                 }
             }
             Rectangle { height: 18px; }

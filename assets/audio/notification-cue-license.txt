@@ -1,0 +1,11 @@
+New Notification 017 by Universfield
+Source: https://pixabay.com/sound-effects/film-special-effects-new-notification-017-352293/
+License: Pixabay Content License, https://pixabay.com/service/license-summary/
+Terms: https://pixabay.com/service/terms/
+
+This sound is embedded in the Nexus Launcher in-game overlay. It is not
+covered by the launcher's MIT license or by CC0. The Pixabay Content License
+does not permit standalone distribution of the recording.
+
+Format: 48,000 Hz, signed 16-bit little-endian stereo PCM.
+Embedded PCM SHA-256: d278414fa3f30efeba3f08d334859c565d2acfd7bb306379bfe33131adf7dd5f

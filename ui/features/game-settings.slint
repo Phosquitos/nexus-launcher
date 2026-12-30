@@ -20,6 +20,7 @@ export struct LaunchToolFields {
     gamescope-label: string,
     gamescope-args-label: string,
     launch-options-label: string,
+    launch-options-example: string,
     launch-options-help: string,
     dual-sense: ControllerModeFieldData,
     dual-shock: ControllerModeFieldData,
@@ -194,7 +195,7 @@ export component GameSettingsDialog inherits Rectangle {
                     TextField { text: root.tools.gamescope-args; enabled: !root.busy; focus-id: 5314; edited(value) => { root.edited("gamescope-args", value); } }
                 }
                 Text { text: root.tools.launch-options-label; color: Tokens.text; font-size: 15px; font-weight: 600; }
-                TextArea { text: root.tools.launch-options; placeholder: "PROTON_ENABLE_WAYLAND=1 gamemoderun %command% --launcher-skip"; box-height: 58px; box-max-height: 110px; enabled: !root.busy; focus-id: 5315; edited(value) => { root.edited("launch-options", value); } }
+                TextArea { text: root.tools.launch-options; placeholder: root.tools.launch-options-example; box-height: 58px; box-max-height: 110px; enabled: !root.busy; focus-id: 5315; edited(value) => { root.edited("launch-options", value); } }
                 Text { text: root.tools.launch-options-help; color: #c2c6cd; font-size: 14px; wrap: word-wrap; }
                 if root.validation != "": Text { text: root.validation; color: Tokens.danger; font-size: 13px; wrap: word-wrap; }
             }
