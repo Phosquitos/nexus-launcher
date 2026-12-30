@@ -198,6 +198,8 @@ pub(super) fn install(profile:&Path,approval:&ApprovedRelease,work:&Work,state:&
             let input=core_components::asset_response(url,true,&work.cancel)?.into_body().into_reader();
             Ok(Meter::reader(transfer,input,Some(size)))
         })?;
+    work.phase(crate::steamrt::PHASE);
+    let _steamrt = crate::steamrt::acquire(&work.cancel, false, transfer)?;
     prepared.publish_update(profile,work,state)?;
     work.phase("Runtime installed");
     Ok(())

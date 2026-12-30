@@ -550,7 +550,16 @@ pub(crate) fn materialize(
         deadline: Instant::now() + Duration::from_secs(600),
     };
     policy.check()?;
-    let result = extract(archive, stage, top, maximum, &policy);
+    let result = extract(archive, stage, top, maximum, &policy, Identity::Nexus);
+    policy.check()?;
+    result
+}
+
+enum Identity { Nexus, Valve }
+
+pub(crate) fn materialize_steamrt(archive: &File, stage: &File, cancel: &AtomicBool) -> io::Result<PathBuf> {
+    let policy = Policy { cancel, deadline: Instant::now() + Duration::from_secs(600) };
+    let result = extract(archive, stage, "SteamLinuxRuntime_4", GIB, &policy, Identity::Valve);
     policy.check()?;
     result
 }
@@ -561,6 +570,7 @@ fn extract(
     top: &str,
     maximum: u64,
     policy: &Policy<'_>,
+    identity: Identity,
 ) -> io::Result<PathBuf> {
     if top.is_empty()
         || top.len() > 200
@@ -705,7 +715,10 @@ fn extract(
     // Verify the producer's original buildId contract before permissions are
     // applied. No symlink is followed, including the x64 template Z: mapping.
     let root = open_dir(&beneath(stage).join(top), owner, false)?;
-    manifest::verify(&root, owner)?;
+    match identity {
+        Identity::Nexus => manifest::verify(&root, owner)?,
+        Identity::Valve => crate::steamrt::verify(&path.join(top), policy.cancel)?,
+    }
     let mut directories: Vec<_> = entries
         .iter()
         .filter(|entry| entry.kind == Kind::Directory)

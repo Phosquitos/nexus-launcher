@@ -173,9 +173,13 @@ impl Runner {
         {
             return Err(unsafe_context());
         }
-        let mut command = Command::new(self.files.join("bin/wineserver"));
+        let mut command = crate::steamrt::helper(self.files.join("bin/wineserver"))?;
         command.env_clear().stdin(Stdio::null()).arg(argument);
+        for key in ["DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "LIBGL_ALWAYS_SOFTWARE"] {
+            if let Some(value) = std::env::var_os(key) { command.env(key, value); }
+        }
         self.environment(&mut command)?;
+        crate::steamrt::environment(&mut command, self.proton.parent().ok_or_else(unsafe_context)?, &self.compat, false)?;
         command.status()
     }
 
@@ -194,13 +198,7 @@ impl Runner {
                     .map(|steam| steam.overlay_libraries(&plan.home))
             })
             .unwrap_or_default();
-        let mut command = if let Some(tools) = tools {
-            tools.command(&self.proton, game_args, &overlay)
-        } else {
-            let mut command = Command::new(&self.proton);
-            command.args(game_args);
-            command
-        };
+        let (mut command, _nocode_alias) = crate::steamrt::game(&self.proton, game_args, tools, &overlay)?;
         self.environment(&mut command)?;
         apply_game_xdg_config_home(&mut command, self.shared.as_ref());
         let verbose = self.shared.as_ref().map_or_else(
@@ -246,6 +244,7 @@ impl Runner {
             |plan| plan.shader_limit,
         );
         crate::shader_cache::game_environment(&mut command, &self.compat, shader_limit)?;
+        crate::steamrt::environment(&mut command, self.proton.parent().ok_or_else(unsafe_context)?, &self.compat, true)?;
         let finish = |result: ExitStatus| {
             if !self.prefix().exists() {
                 return Ok(result);
@@ -330,6 +329,17 @@ mod tests {
     }
 
     #[test]
+    fn scoped_runner_fixture() {
+        if std::env::var_os("NEXUS_RUNNER_TOOL_FIXTURE").is_none() {
+            return;
+        }
+        let runner = Runner::from_environment().unwrap();
+        let args = [OsString::from("/fixture/game.exe"), OsString::from("original-arg")];
+        assert!(runner.launch(args.into_iter()).unwrap().success());
+        assert!(runner.wine_server("-k").unwrap().success());
+    }
+
+    #[test]
     fn captured_tools_affect_only_game_not_wait_or_stop_helpers() {
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
         let slot = tempfile::Builder::new()
@@ -376,25 +386,15 @@ mod tests {
         let private = crate::play_context::create_runner_directory(&profile).unwrap();
         let file = private.path().join("session.json");
         plan.write(&file).unwrap();
-        let plan = crate::play_context::Shared::read(&file).unwrap();
-        let runner = Runner {
-            proton,
-            files: root.join("files"),
-            compat: compat.clone(),
-            home,
-            shared: Some(plan),
-        };
-        assert!(runner
-            .launch(
-                vec![
-                    OsString::from("/fixture/game.exe"),
-                    OsString::from("original-arg")
-                ]
-                .into_iter()
-            )
-            .unwrap()
-            .success());
-        assert!(runner.wine_server("-k").unwrap().success());
+        // As with the SDK, only the private monitor can admit the game writer.
+        let mut command = Command::new("/proc/self/exe");
+        command.env_clear()
+            .env("NEXUS_RUST_SESSION_CONTEXT", &file)
+            .env("NEXUS_RUNNER_TOOL_FIXTURE", "1")
+            .args(["--exact", "play_runner::tests::scoped_runner_fixture", "--nocapture"]);
+        let mut child = crate::steamrt::Scope::spawn(&command, Stdio::null(), Stdio::inherit(), None).unwrap();
+        assert!(child.wait().unwrap().success());
+        assert!(child.entered());
         let observed = std::fs::read_to_string(compat.join("pfx/game-observed")).unwrap();
         assert!(observed.starts_with(
             "game-only\ncustom\n456\nrun\nZ:/fixture/game.exe\noriginal-arg\n--literal=$HOME\nzh-TW\nzh-Hant\nzh_TW.UTF-8\n"

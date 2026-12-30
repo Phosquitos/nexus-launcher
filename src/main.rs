@@ -101,6 +101,7 @@ mod play_log;
 mod play_runner;
 mod shader_cache;
 mod play_context;
+mod steamrt;
 mod steam_context;
 mod process_signals;
 mod native_instance;
@@ -140,6 +141,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(play_runner::entry());
     }
     let mode = args.next();
+    if mode.as_deref()==Some(std::ffi::OsStr::new(steamrt::scope::MODE)) {
+        std::process::exit(if args.next().is_none() && steamrt::scope::entry().is_ok() {0} else {125});
+    }
     if mode.as_deref()==Some(std::ffi::OsStr::new(core_connectivity::MODE)) {
         if args.next().is_some() {return Err("Unexpected connectivity probe argument".into());}
         std::process::exit(core_connectivity::probe_exit_code());

@@ -14,6 +14,10 @@ fn bad() -> io::Error {
 }
 #[derive(Clone)]
 pub(crate) struct Shared {
+    // Core only. Never serialize a lease into the runner context.
+    pub writer_lease: Option<std::sync::Arc<std::fs::File>>,
+    // Core-only stage/status sink, never serialized or passed to installers.
+    pub prefix_log: Option<std::sync::Arc<std::fs::File>>,
     schema: u32,
     pub root: PathBuf,
     pub compat: PathBuf,
@@ -124,6 +128,8 @@ impl Shared {
         owned_directory(compat, owner, true, true)?;
         validate_home(home)?;
         Ok(Self {
+            writer_lease: None,
+            prefix_log: None,
             schema: 1,
             root: root.into(),
             compat: compat.into(),
@@ -251,6 +257,8 @@ impl Shared {
             return Err(bad());
         }
         let context = Self {
+            writer_lease: None,
+            prefix_log: None,
             schema: 1,
             root: PathBuf::from(text("root", 4096)?),
             compat: PathBuf::from(text("compat", 4096)?),

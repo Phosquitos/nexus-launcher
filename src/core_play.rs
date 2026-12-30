@@ -7,7 +7,8 @@ use std::os::unix::{
     process::CommandExt,
 };
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
+use crate::steamrt::Scope;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -314,9 +315,26 @@ fn cloud_save_policy_fails_closed_on_a_runtime_without_the_disable_capability() 
     assert!(cloud_save_policy(&disabled, &capable).unwrap());
 }
 
+enum ExitProbe {
+    Waiting { job: std::thread::JoinHandle<io::Result<bool>>, drain: std::sync::Arc<std::sync::atomic::AtomicBool> },
+    Failed,
+}
+impl ExitProbe {
+    fn is_finished(&self) -> bool {
+        match self { Self::Waiting { job, .. } => job.is_finished(), Self::Failed => true }
+    }
+    fn drain(self) {
+        if let Self::Waiting { job, drain } = self {
+            drain.store(true, std::sync::atomic::Ordering::Release);
+            let _ = job.join();
+        }
+    }
+}
+
 pub(crate) struct Session {
     pub id: String,
-    child: Child,
+    child: Scope,
+    stop_writer: Option<Scope>,
     guide_process: Option<crate::guide_process::GuideProcess>,
     runtime: Runtime,
     compat: PathBuf,
@@ -326,8 +344,9 @@ pub(crate) struct Session {
     transfer_scope: Option<(String,crate::core_install::PlayPaths)>,
     _prefix: Option<crate::core_proton::Prepared>,
     _runtime_lease: Option<File>,
+    _steamrt: Option<File>,
     next_exit_check: Instant,
-    exit_probe: Option<std::thread::JoinHandle<io::Result<bool>>>,
+    exit_probe: Option<ExitProbe>,
     settled: bool,
     cloud: Option<crate::core_game_service::GameService>,
     cloud_session: bool,
@@ -504,7 +523,7 @@ impl Session {
         let mut invite_title = None;
         let mut achievement_title = None;
         let mut invite_unavailable = if offline {"offline"} else {"unsupported-runtime"};
-        let mut runtime_lease=None;
+        let runtime_lease;
         let mut transfer_paths=Vec::new();
         let mut transfer_possible=!offline && override_runtime.is_none();
         let mut imported_content=None;
@@ -512,6 +531,9 @@ impl Session {
         // Resolved once from the preference and the captured runtime. The
         // account service is independent of the runtime's save provider mode.
         let mut cloud_saves_disabled = false;
+        crate::core_vc_runtime::phase(prerequisite_progress, crate::steamrt::PHASE);
+        let steamrt = crate::steamrt::acquire(cancel, offline, None)?;
+        crate::core_vc_runtime::phase(prerequisite_progress, "");
         let (runtime, compat, prepared) = if let Some(runtime) = override_runtime {
             runtime.verify()?;
             // The isolated runner starts no cloud service at all, so the
@@ -526,6 +548,19 @@ impl Session {
             let compat = profile.join(format!("play-{id}"));
             ensure_private(&compat, owner)?;
             ensure_private(&compat.join("home"), owner)?;
+            let isolated=crate::core::directory(&compat)?;
+            isolated.try_lock().map_err(|_|invalid("This game prefix is already in use by another launcher session"))?;
+            if compat.join("pfx").try_exists()? {
+                let mut probe=Command::new("/proc/self/exe");
+                probe.arg0(play_runner::ENTRY).env_clear().arg("--nexus-wait-prefix")
+                    .envs(runtime.display.iter().map(|(k,v)|(*k,v))).process_group(0)
+                    .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+                bind(&mut probe,runtime,&compat);
+                if !matches!(Self::run_server_command(probe,true,Instant::now()+crate::steamrt::probe_timeout(true),None),Ok(true)) {
+                    return Err(invalid(crate::steamrt::START_FAILED));
+                }
+            }
+            runtime_lease=Some(isolated);
             (runtime.clone(), compat, None)
         } else {
             let root = crate::core_runtime::root_for_game(&fresh,game)?;
@@ -622,16 +657,14 @@ impl Session {
                 check()?;
                 crate::core_proton::reserve_title_prefix(profile, &lease, game, &original, proposed)?;
             }
-            let prepared = match crate::core_proton::prepare(context, &home, &prefix_display, cancel, Some(bootstrap_log)) {
-                Ok(prepared) => prepared,
-                Err(error) => {
-                    if error.kind() != io::ErrorKind::Interrupted
-                        && crate::core_game_diagnostic_history::keep(&lease, id, &bootstrap_path).is_err() {
-                        eprintln!("[nexus] The Proton prefix diagnostic log could not be retained");
-                    }
-                    return Err(crate::core_diagnostics::failure::Stage::Prefix.wrap(error));
+            let retain_prefix = |error: &io::Error| {
+                if error.kind() != io::ErrorKind::Interrupted
+                    && crate::core_game_diagnostic_history::keep(&lease, id, &bootstrap_path).is_err() {
+                    eprintln!("[nexus] The Proton prefix diagnostic log could not be retained");
                 }
             };
+            let prepared = crate::core_proton::prepare(context, &home, &prefix_display, cancel, Some(bootstrap_log.try_clone()?))
+                .inspect_err(retain_prefix).map_err(|error|crate::core_diagnostics::failure::Stage::Prefix.wrap(error))?;
             check()?;
             let mut plan = crate::play_context::Shared::capture(
                 &context.runtime.root,
@@ -640,15 +673,18 @@ impl Session {
                 prepared.host_libraries,
                 prepared.wine_overrides.clone(),
             )?;
-            crate::core_vc_runtime::automatic_after_prepare(vc_required,context,&plan,&display,offline,download.is_some(),cancel,prerequisite_progress)?;
+            plan.writer_lease=Some(prepared._prefix_lease.clone());
+            plan.prefix_log=Some(std::sync::Arc::new(bootstrap_log));
+            crate::core_vc_runtime::automatic_after_prepare(vc_required,context,&plan,&display,offline,download.is_some(),cancel,prerequisite_progress).inspect_err(retain_prefix)?;
             check()?;
-            crate::core_elytra::after_prepare(elytra,&plan,runner_dir.path(),&display,download.is_some(),cancel,prerequisite_progress)?;
+            crate::core_elytra::after_prepare(elytra,&plan,runner_dir.path(),&display,download.is_some(),cancel,prerequisite_progress).inspect_err(retain_prefix)?;
             check()?;
             plan.steam = steam;
             plan.tools = Some(tools);
             language_warnings.extend(crate::game_locale::sync_prefix(
                 &plan, &locale, &display, cancel,
-            )?);
+            ).inspect_err(retain_prefix)?);
+            plan.prefix_log=None;
             check()?;
             let title = match crate::game_locale::title_id(&path) {
                 Ok(title) => title,
@@ -837,12 +873,12 @@ impl Session {
             transfer_paths.sort();transfer_paths.dedup();
             crate::core_install::PlayPaths::capture(transfer_paths).ok().map(|paths|(account.to_owned(),paths))
         });
-        command.stderr(Stdio::from(log)).process_group(0);
-        let child = command.spawn().map_err(|e|crate::core_diagnostics::failure::Stage::RunnerSpawn.wrap(e))?;
-        let guide_process = crate::guide_process::GuideProcess::capture(child.id());
+        let child = Scope::spawn(&command,Stdio::from(log.try_clone()?),Stdio::from(log),None)
+            .map_err(|e|crate::core_diagnostics::failure::Stage::RunnerSpawn.wrap(e))?;
+        let guide_process = child.main_pid.and_then(crate::guide_process::GuideProcess::capture);
         Ok(Self {
             id: id.into(),
-            child,
+            child, stop_writer:None,
             guide_process,
             runtime,
             compat,
@@ -852,6 +888,7 @@ impl Session {
             transfer_scope,
             _prefix: prepared,
             _runtime_lease: runtime_lease,
+            _steamrt: Some(steamrt),
             next_exit_check: Instant::now(),
             exit_probe: None,
             settled: false,
@@ -1003,18 +1040,28 @@ impl Session {
     pub(crate) fn projection(&self) -> Value {
         let (live, previews) = self.invitation.as_ref().map(|(_, bridge)| bridge.invite_views()).unwrap_or_default();
         json!({"id":self.operation_id(),"requestId":self.request_id,"steamGameId":self.runtime.shared.as_ref().and_then(|(plan,_)|plan.steam.as_ref().map(|steam|steam.game_id())),"gameId":self.id,"kind":"launch","guideProcess":self.guide_process.filter(|_|!self.finalizing&&!self.settled).map(crate::guide_process::GuideProcess::value),"status":if self.finalizing{"finalizing"}else{"running"},"phase":if self.finalizing {if self.offline {"Finishing the offline game session..."} else {"Finishing the game session and cloud service..."}}
+            else if self.evidence_lost() {crate::steamrt::LOST}
+            else if matches!(self.exit_probe, Some(ExitProbe::Failed)) {crate::steamrt::WAIT_FAILED}
             else if self.offline {"Running with offline license checks."} else {"Game session is active."},"offline":self.offline,"achievementNotices":self.can_show_achievements(),"runtimeRoot":self.runtime.path,"compatibilityDataPath":self.compat,"cloudSaveWarning":self.warning(),"cloudSaveWarningKind":self.diagnostics.diagnostics.status(),"cloudSaveReason":self.diagnostics.diagnostics.reason(),"cloudSaveErrorCode":self.diagnostics.diagnostics.error_code(),"cloudSession":self.cloud_session,"languageWarning":self.language_warning(),"inviteState":self.invite_state(),"inviteInboxTitle":self.invitation.as_ref().and_then(|(_,bridge)|bridge.inbox_title()),"incomingInvites":live,"invitePreviews":previews,"invitePickerRequests":self.invitation.as_ref().map_or_else(Vec::new,|(_,bridge)|bridge.picker_requests())})
     }
     pub(crate) fn terminal_projection(&self, exit: ExitStatus) -> Value {
         let mut terminal = self.projection();
         terminal["status"] = if exit.success() { "complete" } else { "failed" }.into();
-        terminal["phase"] = if self.warning().is_some() { "Cloud saves need attention." } else { "The game session has finished." }.into();
-        if !exit.success() {
-            if let Some(failure) = self.diagnostics.license.failure() {
-                let guidance = failure.to_string();
-                terminal["phase"] = guidance.clone().into();
-                terminal["error"] = guidance.into();
-            }
+        let warning = self.warning().is_some();
+        if exit.success() {
+            terminal["phase"] = if warning { "Cloud saves need attention." } else { "The game session has finished." }.into();
+        } else {
+            let guidance = if let Some(failure) = self.diagnostics.license.failure() {
+                failure.to_string()
+            } else if self.diagnostics.diagnostics.preparation_failed {
+                "Cloud save preparation failed before the game started. Local files were kept.".to_owned()
+            } else if warning {
+                "Cloud saves need attention.".to_owned()
+            } else {
+                "The game session ended with an error.".to_owned()
+            };
+            terminal["phase"] = guidance.clone().into();
+            terminal["error"] = guidance.into();
         }
         terminal["diagnosticsPath"] = if exit.success() && self.warning().is_none() { Value::Null } else { json!(self.log_path()) };
         terminal
@@ -1024,9 +1071,11 @@ impl Session {
     }
     fn server_command(&self, wait: bool) -> io::Result<Command> {
         let mut command = if let Some((plan, _)) = &self.runtime.shared {
-            let mut command = Command::new(plan.root.join("files/bin/wineserver"));
-            command.env_clear().arg(if wait { "-w" } else { "-k" });
+            let mut command = crate::steamrt::helper(plan.root.join("files/bin/wineserver"))?;
+            command.env_clear().envs(self.runtime.display.iter().map(|(k, v)| (*k, v)))
+                .arg(if wait { "-w" } else { "-k" });
             plan.environment(&mut command)?;
+            crate::steamrt::environment(&mut command, &plan.root, &plan.compat, false)?;
             command
         } else {
             let mut command = Command::new(crate::core::beneath(&self.runner_exe));
@@ -1036,6 +1085,7 @@ impl Session {
                 "--nexus-stop-prefix"
             });
             bind(&mut command, &self.runtime, &self.compat);
+            command.envs(self.runtime.display.iter().map(|(k, v)| (*k, v)));
             command
         };
         command
@@ -1045,18 +1095,35 @@ impl Session {
             .process_group(0);
         Ok(command)
     }
-    fn server_operation(&self, wait: bool) -> io::Result<bool> {
-        if !self.compat.join("pfx").exists() {
-            return Ok(true);
+    fn stop_drained(&mut self) -> io::Result<bool> {
+        if let Some(writer)=self.stop_writer.as_mut() {
+            if writer.try_wait()?.is_none() { return Ok(false); }
+            self.stop_writer=None;
         }
-        Self::run_server_command(self.server_command(wait)?, wait)
+        Ok(true)
     }
-    fn run_server_command(mut command: Command, wait: bool) -> io::Result<bool> {
+    fn evidence_lost(&self)->bool {
+        self.child.unconfirmed() || self.stop_writer.as_ref().is_some_and(Scope::unconfirmed)
+    }
+    fn idle_until(&self, deadline: Instant) -> io::Result<bool> {
+        if !self.compat.join("pfx").try_exists()? {return Ok(!self.child.entered());}
+        Self::run_server_command(self.server_command(true)?, true, deadline, None)
+    }
+    fn run_server_command(mut command: Command, wait: bool, deadline: Instant, drain: Option<&std::sync::atomic::AtomicBool>) -> io::Result<bool> {
+        let mut end = deadline.min(Instant::now() + crate::steamrt::probe_timeout(wait));
+        if Instant::now() >= end { return Ok(false); }
         let mut helper = command.spawn()?;
-        let end = Instant::now() + Duration::from_millis(if wait { 250 } else { 2000 });
         loop {
             if let Some(status) = helper.try_wait()? {
+                // -k can find an already idle prefix. Only a successful -w
+                // proves idle; a failed invocation is not a busy server.
+                if wait && !status.success() {
+                    return Err(io::Error::other(format!("SteamRT prefix waiter exited with {status}")));
+                }
                 return Ok(status.success());
+            }
+            if drain.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+                end = end.min(Instant::now() + Duration::from_millis(250));
             }
             if Instant::now() >= end {
                 let _ = nix::sys::signal::killpg(
@@ -1075,18 +1142,34 @@ impl Session {
     fn prefix_exited(&mut self) -> io::Result<bool> {
         if let Some(job) = &self.exit_probe {
             if !job.is_finished() { return Ok(false); }
-            return self.exit_probe.take().unwrap().join().map_err(|_| unavailable())?;
+            if matches!(job, ExitProbe::Failed) { return Ok(false); }
+            if let Some(ExitProbe::Waiting { job, .. }) = self.exit_probe.take() {
+                return job.join().map_err(|_| unavailable())?;
+            }
         }
         if Instant::now() < self.next_exit_check { return Ok(false); }
         self.next_exit_check = Instant::now() + Duration::from_millis(750);
-        if !self.compat.join("pfx").exists() { return Ok(true); }
-        let command = self.server_command(true)?;
-        match std::thread::Builder::new().name("prefix-exit".into())
-            .spawn(move || Self::run_server_command(command, true)) {
-            Ok(job) => self.exit_probe = Some(job),
-            Err(_) => return self.server_operation(true),
+        if !self.compat.join("pfx").try_exists()? {
+            return if self.child.entered(){Err(invalid(crate::steamrt::WAIT_FAILED))}else{Ok(true)};
         }
+        let command = self.server_command(true)?;
+        let drain = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = drain.clone();
+        let deadline = Instant::now() + crate::steamrt::probe_timeout(true);
+        let job = std::thread::Builder::new().name("prefix-exit".into())
+            .spawn(move || Self::run_server_command(command, true, deadline, Some(&flag)))?;
+        self.exit_probe = Some(ExitProbe::Waiting { job, drain });
         Ok(false)
+    }
+    fn failed_wait(&mut self, error: io::Error) -> io::Error {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        self.exit_probe = Some(ExitProbe::Failed);
+        self._runner_dir.disable_cleanup(true);
+        if let Ok(mut log) = fs::OpenOptions::new().append(true).custom_flags(nix::libc::O_NOFOLLOW).open(self.log_path()) {
+            let _ = writeln!(log, "[nexus] SteamRT prefix exit not confirmed: {error}");
+        }
+        invalid(if self.evidence_lost(){crate::steamrt::LOST}else{crate::steamrt::WAIT_FAILED})
     }
     fn begin_finalization(&mut self) {
         if self.finalizing {
@@ -1111,15 +1194,21 @@ impl Session {
                 self.diagnostics.diagnostics.cleanup_failed();
             }
         }
-        let Some(status) = self.child.try_wait()? else {
-            return Ok(None);
+        if matches!(self.exit_probe,Some(ExitProbe::Failed)) {return Ok(None);}
+        match self.stop_drained() {
+            Ok(false)=>return Ok(None), Err(e)=>{self.failed_wait(e);return Ok(None);}, _=>()
+        }
+        let status=match self.child.try_wait(){
+            Ok(Some(s))=>s,Ok(None)=>return Ok(None),Err(e)=>{self.failed_wait(e);return Ok(None);}
         };
         if self.invitation.is_some() {
             self.close_invitations();
         }
         if !self.finalizing {
-            if !self.prefix_exited()? {
-                return Ok(None);
+            match self.prefix_exited() {
+                Ok(true) => (),
+                Ok(false) => return Ok(None),
+                Err(error) => { self.failed_wait(error); return Ok(None); }
             }
             self.begin_finalization();
             return Ok(None);
@@ -1171,7 +1260,8 @@ impl Session {
     pub(crate) fn stop(&mut self) -> io::Result<ExitStatus> {
         // Explicit Stop, shutdown and Drop share this path. Drain the bounded
         // passive waiter before any -k, then verify and stop afresh as before.
-        if let Some(job) = self.exit_probe.take() { let _ = job.join(); }
+        let deadline = Instant::now() + Duration::from_secs(7);
+        if let Some(job) = self.exit_probe.take() { job.drain(); }
         if self.settled {
             return self.child.try_wait()?.ok_or_else(unavailable);
         }
@@ -1180,51 +1270,48 @@ impl Session {
         }
         self.runtime.verify()?;
         self.close_invitations();
-        // The SDK has its own group from the moment it is spawned. Terminating
-        // that owned group also cancels authentication/launch-chain work which
-        // has not created a Wine server yet, so it cannot launch a game later.
-        if self.child.try_wait()?.is_none() {
-            if self.cloud_session {
-                self.diagnostics.diagnostics.forced_stop();
-            }
-            let _ = nix::sys::signal::killpg(
-                nix::unistd::Pid::from_raw(self.child.id() as i32),
-                nix::sys::signal::Signal::SIGTERM,
-            );
+        if self.evidence_lost() {return Err(self.failed_wait(unavailable()));}
+        if self.child.try_wait().map_err(|e|self.failed_wait(e))?.is_none() {
+            if self.cloud_session {self.diagnostics.diagnostics.forced_stop();}
+            self.child.stop();
         }
-        let deadline = Instant::now() + Duration::from_secs(7);
+        // A delayed -k is itself a writer. Never let it reach the next session.
+        if self.stop_writer.is_none() && self.compat.join("pfx").try_exists()? {
+            let cmd=self.server_command(false).map_err(|e|self.failed_wait(e))?;
+            let arg0=self.runtime.shared.is_none().then_some(play_runner::ENTRY);
+            self.stop_writer=Some(Scope::spawn(&cmd,Stdio::null(),Stdio::null(),arg0).map_err(|e|self.failed_wait(e))?);
+        }
         loop {
-            self.server_operation(false)?;
-            if let Some(status) = self.child.try_wait()? {
-                if self.server_operation(true)? {
-                    let _ = status;
-                    self.begin_finalization();
-                    return self.await_finalization();
-                }
-            }
-            if Instant::now() >= deadline {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(40));
-        }
-        // Never signal a reaped/reused group id. Escalation is allowed only
-        // while this exact SDK child is still owned and unreaped.
-        if self.child.try_wait()?.is_none() {
-            let _ = nix::sys::signal::killpg(
-                nix::unistd::Pid::from_raw(self.child.id() as i32),
-                nix::sys::signal::Signal::SIGKILL,
-            );
-            let _ = self.child.kill();
-        }
-        self.server_operation(false)?;
-        if let Some(status) = self.child.try_wait()? {
-            if self.server_operation(true)? {
-                let _ = status;
+            if self.stop_drained().map_err(|e| self.failed_wait(e))?
+                && self.child.try_wait().map_err(|e|self.failed_wait(e))?.is_some()
+                && self.idle_until(deadline).map_err(|e|self.failed_wait(e))? {
                 self.begin_finalization();
                 return self.await_finalization();
             }
+            if Instant::now() >= deadline {break;}
+            std::thread::sleep(Duration::from_millis(40));
         }
-        Err(invalid("The captured game session has not exited yet"))
+        if let Some(writer)=&mut self.stop_writer {writer.stop();}
+        Err(self.failed_wait(unavailable()))
+    }
+
+    // No GUI remains to retry Stop. Keep the existing safety invariant: never
+    // drop the prefix lease or sync while Wine could still be writing. Retry
+    // only the passive, bounded check, with backoff on infrastructure errors.
+    pub(crate) fn drain_after_disconnect(&mut self) {
+        while !self.settled {
+            if self.evidence_lost() {
+                if let Some(service)=self.cloud.take(){service.abort_without_sync();}
+                self._runner_dir.disable_cleanup(true);
+                break;
+            }
+            if matches!(self.exit_probe, Some(ExitProbe::Failed)) {
+                std::thread::sleep(Duration::from_secs(5));
+                self.exit_probe = None;
+            }
+            if !matches!(self.poll(), Ok(None)) { break; }
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 }
 
@@ -1236,11 +1323,9 @@ impl Drop for Session {
             self._runner_dir.disable_cleanup(true);
             // Losing the GUI/control pipe must not take an authenticated cloud
             // service away from a still-live owned Wine session.
-            while matches!(self.poll(), Ok(None)) {
-                std::thread::sleep(Duration::from_millis(100));
-            }
+            self.drain_after_disconnect();
         }
-        if let Some(job) = self.exit_probe.take() { let _ = job.join(); }
+        if let Some(job) = self.exit_probe.take() { job.drain(); }
     }
 }
 
@@ -1295,9 +1380,9 @@ pub(crate) mod session_tests {
         let child=Command::new("/bin/sh").env_clear().stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::from(log))
             .args(["-c",r#"printf '%s' "$1" >&2; exit "$2""#,"inert-license-fixture",lines,&status.to_string()]).spawn().unwrap();
         let mut session=Session {
-            id:"fixture".into(), child, guide_process:None, runtime:Runtime{path:slot.path().join("no-runtime"),display:vec![],shared:None},
+            id:"fixture".into(), child:child.into(),stop_writer:None, guide_process:None, runtime:Runtime{path:slot.path().join("no-runtime"),display:vec![],shared:None},
             compat:slot.path().join("no-prefix"),runner_exe:File::open("/proc/self/exe").unwrap(),
-            _runner_dir:runner,_lease:File::open(slot.path()).unwrap(),transfer_scope:None,_prefix:None,_runtime_lease:None,next_exit_check:Instant::now(),
+            _runner_dir:runner,_lease:File::open(slot.path()).unwrap(),transfer_scope:None,_prefix:None,_runtime_lease:None,_steamrt:None,next_exit_check:Instant::now(),
             settled:false,cloud:None,cloud_session:false,display_inhibit:None,diagnostics:crate::core_cloud_diagnostics::Log::new(File::open(&log_path).unwrap()),
             exit_probe:None,finalizing:false,last_log_scan:Instant::now(),request_id:Some("fixture-request".into()),language_warnings:vec![],
             invitation:None,achievements:None,invite_unavailable:"unsupported-runtime",offline:false,
@@ -1323,9 +1408,9 @@ pub(crate) mod session_tests {
         let guide_process=crate::guide_process::GuideProcess::capture(child.id());
         assert!(guide_process.is_some());
         let mut session=Session {
-            id:"fixture".into(), child, guide_process, runtime:Runtime{path:slot.path().join("no-runtime"),display:vec![],shared:None},
+            id:"fixture".into(), child:child.into(),stop_writer:None, guide_process, runtime:Runtime{path:slot.path().join("no-runtime"),display:vec![],shared:None},
             compat:slot.path().join("no-prefix"),runner_exe:File::open("/proc/self/exe").unwrap(),
-            _runner_dir:runner,_lease:File::open(slot.path()).unwrap(),transfer_scope:None,_prefix:None,_runtime_lease:None,next_exit_check:Instant::now(),
+            _runner_dir:runner,_lease:File::open(slot.path()).unwrap(),transfer_scope:None,_prefix:None,_runtime_lease:None,_steamrt:None,next_exit_check:Instant::now(),
             settled:false,cloud:None,cloud_session:false,display_inhibit:None,diagnostics:crate::core_cloud_diagnostics::Log::new(log),
             exit_probe:None,finalizing:false,last_log_scan:Instant::now(),request_id:None,language_warnings:vec![],
             invitation:None,achievements:Some((42,InviteOwner::from_auth(&auth).unwrap())),invite_unavailable:"unsupported-runtime",offline:false,
@@ -1342,7 +1427,7 @@ pub(crate) mod session_tests {
         session.offline=true;
         assert_eq!(session.achievement_title(&id,"fixture",&auth),None);
         session.offline=false;
-        drop(session.child.stdin.take());session.child.wait().unwrap();
+        session.child.close_fixture_input();session.child.wait().unwrap();
         assert_eq!(session.achievement_title(&id,"fixture",&auth),None);
         session.settled=true;
     }
@@ -1356,9 +1441,9 @@ pub(crate) mod session_tests {
         let child=Command::new("/bin/sh").env_clear().stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::from(log))
             .args(["-c","read line; exit 0"]).spawn().unwrap();
         let mut session=Session {
-            id:"fixture".into(), child, guide_process:None,runtime:Runtime{path:slot.path().join("no-runtime"),display:vec![],shared:None},
+            id:"fixture".into(), child:child.into(),stop_writer:None, guide_process:None,runtime:Runtime{path:slot.path().join("no-runtime"),display:vec![],shared:None},
             compat:slot.path().join("no-prefix"),runner_exe:File::open("/proc/self/exe").unwrap(),
-            _runner_dir:runner,_lease:File::open(slot.path()).unwrap(),transfer_scope:None,_prefix:None,_runtime_lease:None,next_exit_check:Instant::now(),
+            _runner_dir:runner,_lease:File::open(slot.path()).unwrap(),transfer_scope:None,_prefix:None,_runtime_lease:None,_steamrt:None,next_exit_check:Instant::now(),
             settled:false,cloud:None,cloud_session:false,display_inhibit:None,diagnostics:crate::core_cloud_diagnostics::Log::new(File::open(&log_path).unwrap()),
             exit_probe:None,finalizing:false,last_log_scan:Instant::now(),request_id:None,language_warnings:vec![],
             invitation:None,achievements:None,invite_unavailable:"unsupported-runtime",offline:false,
@@ -1368,7 +1453,7 @@ pub(crate) mod session_tests {
         session.inhibit_display_with(||Some(GameDisplay::fixture(&portal.address)));
         portal.acquired();
         session.inhibit_display_with(||panic!("Do not acquire twice for a running game"));
-        drop(session.child.stdin.take().unwrap());
+        session.child.close_fixture_input();
         let deadline=Instant::now()+Duration::from_secs(4);
         while !session.finalizing {
             assert!(session.poll().unwrap().is_none());
@@ -1393,7 +1478,10 @@ pub(crate) mod session_tests {
         assert!(!terminal.to_string().contains("DO_NOT_EXPOSE"));
         let server=fixture_license_terminal(1,&format!("{limit}NEXUS_CONTENT_LICENSE_DIAGNOSTIC_V1 content-http 501\n"));
         assert!(server["error"].as_str().unwrap().contains("server error (HTTP 501)"));
-        assert!(fixture_license_terminal(1,&format!("{limit}NEXUS_CONTENT_LICENSE_DIAGNOSTIC_V1 content-parsed 200\nLater failure\n"))["error"].is_null());
+        let later = fixture_license_terminal(1,&format!("{limit}NEXUS_CONTENT_LICENSE_DIAGNOSTIC_V1 content-parsed 200\nLater failure\n"));
+        assert_eq!(later["error"], "The game session ended with an error.");
+        assert_eq!(later["phase"], later["error"]);
+        assert!(!later.to_string().contains("account.microsoft.com/devices/content"));
         assert!(fixture_license_terminal(0,limit)["error"].is_null());
     }
 
@@ -1429,7 +1517,7 @@ pub(crate) mod session_tests {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        let child = command.spawn().unwrap();
+        let child = Scope::spawn(&command,Stdio::null(),Stdio::null(),None).unwrap();
         let runner_dir = tempfile::Builder::new()
             .prefix("runner-")
             .tempdir_in(root)
@@ -1438,7 +1526,7 @@ pub(crate) mod session_tests {
         fs::write(&fixture_log, b"").unwrap();
         Session {
             id: "fixture".into(),
-            child,
+            child, stop_writer:None,
             guide_process: None,
             runtime: Runtime {
                 path: runtime,
@@ -1452,6 +1540,7 @@ pub(crate) mod session_tests {
             transfer_scope: None,
             _prefix: None,
             _runtime_lease: None,
+            _steamrt: None,
             next_exit_check: Instant::now(),
             exit_probe: None,
             settled: false,
@@ -1508,6 +1597,85 @@ exit 0
             }
             contender.try_lock().unwrap();
         }
+    }
+
+    #[test]
+    fn adopted_new_session_between_entry_and_exec_blocks_cloud_and_reuse() {
+        // The SDK parent exits before its new-session child requests entry.
+        // The child cannot create the synthetic payload until explicitly released.
+        let script=r#"exec /usr/bin/python3 -I -S -B -c '
+import os,socket,sys,time
+if os.fork(): os._exit(0)
+os.setsid()
+s=socket.socket(socket.AF_UNIX)
+s.connect(b"\0"+os.environb[b"NEXUS_RUST_ENTER"])
+assert s.recv(1)==b"G"
+path=sys.argv[1]
+open(path+".ready","x").close()
+end=time.monotonic()+12
+while not os.path.exists(path+".release"):
+    if time.monotonic()>end: os._exit(7)
+    time.sleep(.01)
+open(path,"x").close()
+' "$1""#;
+        for cancel in [false,true] {
+            let slot=tempfile::Builder::new().prefix("adopt-").tempdir_in(crate::core::profiles_root()).unwrap();
+            let trace=slot.path().join("runtime/files/bin/order");
+            let mut session=prefix_fixture(slot.path(),"#!/bin/sh\necho \"$1\" >> \"${0%/*}/order\"\n",script);
+            let lease=File::open(&session.compat).unwrap();lease.try_lock().unwrap();
+            let contender=File::open(&session.compat).unwrap();session._runtime_lease=Some(lease);
+            session.cloud=Some(crate::core_game_service::GameService::fixture_finish(slot.path(),&trace));
+            let marker=slot.path().join("must-not-launch");
+            let end=Instant::now()+Duration::from_secs(5);
+            while !marker.with_extension("ready").exists() {
+                assert!(Instant::now()<end);std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(session.poll().unwrap().is_none());
+            assert!(contender.try_lock().is_err() && !session.finalizing && !trace.exists());
+            if cancel {session.stop().unwrap();} else {
+                fs::write(marker.with_extension("release"),b"go").unwrap();
+                session.await_finalization().unwrap();
+            }
+            assert_eq!(marker.exists(),!cancel);
+            assert!(session.child.entered());
+            assert!(fs::read_to_string(trace).unwrap().ends_with("-w\nsync\n"));
+            drop(session);contender.try_lock().unwrap();
+        }
+    }
+
+    #[test]
+    fn missing_done_is_not_idle_even_if_monitor_exited_successfully() {
+        let slot=tempfile::Builder::new().prefix("missing-done-").tempdir_in(crate::core::profiles_root()).unwrap();
+        let trace=slot.path().join("runtime/files/bin/order");
+        let mut session=prefix_fixture(slot.path(),"#!/bin/sh\necho probe >> \"${0%/*}/order\"\n","exit 0");
+        session.cloud=Some(crate::core_game_service::GameService::fixture_finish(slot.path(),&trace));
+        session.child.discard_completion();
+        assert!(session.poll().unwrap().is_none());
+        assert_eq!(session.projection()["phase"],crate::steamrt::LOST);
+        assert!(session.stop().is_err() && !session.finalizing && !trace.exists());
+        drop(session);
+        assert!(!trace.exists());
+    }
+
+    #[test]
+    fn failed_container_probe_keeps_lease_and_cloud_until_explicit_retry() {
+        let slot = tempfile::Builder::new().prefix("probe-error-").tempdir_in(crate::core::profiles_root()).unwrap();
+        let server = "#!/bin/sh\nif [ ! -f \"$0.once\" ]; then : > \"$0.once\"; exit 125; fi\nexit 0\n";
+        let mut session = prefix_fixture(slot.path(), server, "exit 0");
+        let trace = slot.path().join("service-sync");
+        session.cloud = Some(crate::core_game_service::GameService::fixture_finish(slot.path(), &trace));
+        session.child.wait().unwrap();
+        let end = Instant::now() + Duration::from_secs(3);
+        while !matches!(session.exit_probe, Some(ExitProbe::Failed)) {
+            assert!(session.poll().unwrap().is_none());
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(session.projection()["phase"], crate::steamrt::WAIT_FAILED);
+        assert!(!session.finalizing && !session.settled && session.cloud.is_some());
+        assert!(!trace.exists());
+        assert!(session.stop().unwrap().success());
+        assert_eq!(fs::read_to_string(trace).unwrap(), "sync\n");
     }
 
     #[test]
