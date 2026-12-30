@@ -2,7 +2,7 @@
 use super::*;
 use std::{sync::Mutex, time::Instant};
 use super::transfer::Meter;
-use crate::core_runtime_import::{apply_component_runtime, reconcile_component_runtime};
+use crate::core_runtime_import::{apply_component_runtime, reconcile_component_runtime, InstallPhase};
 
 #[derive(Clone)]
 struct Row {
@@ -19,6 +19,7 @@ impl Row {
 struct Progress {
     plan_id:String,
     active_id:Option<String>,
+    runtime_phase:Option<Arc<Mutex<InstallPhase>>>,
     order:Vec<String>,
     items:Vec<Value>,
 }
@@ -27,12 +28,17 @@ impl Progress {
         Self {
             plan_id:plan_id.into(),
             active_id:None,
+            runtime_phase:None,
             order:plan_items.iter().filter_map(|item|item["id"].as_str().map(|id|id.to_owned())).collect(),
             items:rows.iter().filter(|row|withheld.is_none_or(|id|row.view["id"].as_str()!=Some(id))).map(|row|row.view.clone()).collect(),
         }
     }
     fn view(&self,request_id:&str)->Value {
-        json!({"requestId":request_id,"planId":&self.plan_id,"activeId":&self.active_id,"items":&self.items})
+        let mut view=json!({"requestId":request_id,"planId":&self.plan_id,"activeId":&self.active_id,"items":&self.items});
+        if let Some(phase)=self.runtime_phase.as_ref().and_then(|p|p.lock().ok()).filter(|p|p.cleanup) {
+            view["cleanupPhase"]=json!(phase.text);
+        }
+        view
     }
     fn active(&mut self,id:&str) {self.active_id=Some(id.into());}
     fn record(&mut self,row:&Row) {
@@ -48,6 +54,7 @@ impl Progress {
             self.items.insert(index,row.view.clone());
         }
         self.active_id=None;
+        self.runtime_phase=None;
     }
 }
 
@@ -103,12 +110,12 @@ impl State {
         let profile=profile.to_owned();
         let backend_profile=profile.clone();
         let launcher_profile=profile.clone();
-        self.start_with_backend(request,plan,args,retry,move |target,old,signal,transfer|{
+        self.start_with_backend(request,plan,args,retry,move |target,old,signal,transfer,phase|{
             if let Some(build)=old {
                 let result=reconcile_component_runtime(&profile,target,build,signal);
                 Attempt {result,committed:true,confirmed:true,build:Some(build.into()),reconciling:true,old_runtime_cleanup:None}
             } else {
-                let (result,committed,confirmed,build,old_runtime_cleanup)=apply_component_runtime(&profile,target,signal.clone(),transfer);
+                let (result,committed,confirmed,build,old_runtime_cleanup)=apply_component_runtime(&profile,target,signal.clone(),transfer,phase);
                 Attempt {result,committed,confirmed,build,reconciling:false,old_runtime_cleanup}
             }
         },move |target,signal,transfer| {
@@ -120,10 +127,10 @@ impl State {
     #[cfg(test)]
     fn start_with(&mut self,request:&str,plan:&Value,args:&[Value],retry:bool,
                   mut install:impl FnMut(&ApprovedRelease,Option<&str>,&Arc<AtomicBool>)->Attempt+Send+'static)->io::Result<()> {
-        self.start_with_backend(request,plan,args,retry,move |target,old,signal,_|install(target,old,signal),|_,_,_|unreachable!("fixture has no backend update"),|_,_,_|unreachable!("fixture has no launcher update"))
+        self.start_with_backend(request,plan,args,retry,move |target,old,signal,_,_|install(target,old,signal),|_,_,_|unreachable!("fixture has no backend update"),|_,_,_|unreachable!("fixture has no launcher update"))
     }
     fn start_with_backend(&mut self,request:&str,plan:&Value,args:&[Value],retry:bool,
-                  install:impl FnMut(&ApprovedRelease,Option<&str>,&Arc<AtomicBool>,&Meter)->Attempt+Send+'static,
+                  install:impl FnMut(&ApprovedRelease,Option<&str>,&Arc<AtomicBool>,&Meter,Arc<Mutex<InstallPhase>>)->Attempt+Send+'static,
                   backend_install:impl FnMut(&crate::core_backend_release::InstallTarget,&AtomicBool,&Meter)->Attempt+Send+'static,
                   launcher_install:impl FnMut(&crate::core_launcher_release::InstallTarget,&AtomicBool,&Meter)->io::Result<()>+Send+'static)->io::Result<()> {
         if self.running() {return Err(invalid("A component update is already running"));}
@@ -198,7 +205,7 @@ fn stops_after(error: &io::Error, committed: bool) -> bool {
 }
 
 fn run(items:Vec<Value>,targets:Vec<ApprovedRelease>,mut rows:Vec<Row>,retry:Option<&str>,cancel:&Arc<AtomicBool>,phase:&Mutex<String>,progress:&Mutex<Progress>,transfer:&Meter,
-       mut install:impl FnMut(&ApprovedRelease,Option<&str>,&Arc<AtomicBool>,&Meter)->Attempt,
+       mut install:impl FnMut(&ApprovedRelease,Option<&str>,&Arc<AtomicBool>,&Meter,Arc<Mutex<InstallPhase>>)->Attempt,
         backend:Option<crate::core_backend_release::InstallTarget>,
         mut backend_install:impl FnMut(&crate::core_backend_release::InstallTarget,&AtomicBool,&Meter)->Attempt,
         launcher:Option<crate::core_launcher_release::InstallTarget>,
@@ -238,9 +245,10 @@ fn run(items:Vec<Value>,targets:Vec<ApprovedRelease>,mut rows:Vec<Row>,retry:Opt
             }
         } else if let Some(target)=targets.iter().find(|t|id.strip_prefix("runtime-")==Some(t.family())) {
             if let Ok(mut current)=phase.lock() {*current=item["label"].as_str().unwrap_or_default().into();}
-            if let Ok(mut current)=progress.lock() {current.active(id);}
+            let runtime_phase=Arc::new(Mutex::new(InstallPhase::default()));
+            if let Ok(mut current)=progress.lock() {current.active(id);current.runtime_phase=Some(runtime_phase.clone());}
             let old_build=previous.and_then(|index|rows[index].activated_build.as_deref());
-            let attempt=install(target,old_build,cancel,transfer);
+            let attempt=install(target,old_build,cancel,transfer,runtime_phase);
             match attempt.result {
                 Ok(())=>{
                     let mut row=Row::new(item,"updated",attempt.committed,false,Value::Null);

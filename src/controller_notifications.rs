@@ -10,6 +10,24 @@ fn inbox_delay(in_game: bool, failures: u8) -> Duration {
         .min(Duration::from_secs(60))
 }
 impl Controller {
+    pub(super) fn show_notifications(&mut self, ui: &App, wire: &Wire, open: bool) {
+        if open && self.text_entry_active {
+            use slint::ComponentHandle;
+            self.text_entry_active = false;
+            ui.global::<crate::generated::Focus>().set_text_entry(false);
+            ui.invoke_focus_navigation();
+        }
+        self.notifications_open = open;
+        self.paint(ui);
+        self.refresh_home_art(ui, wire);
+    }
+
+    pub(crate) fn notification_pointer_down(&mut self, ui: &App, wire: &Wire, x: f32, y: f32) {
+        if self.notifications_open && !ui.invoke_notification_contains(x, y) {
+            self.show_notifications(ui, wire, false);
+        }
+    }
+
     pub(crate) fn game_updates_requestable(&self) -> bool {
         self.can_check_game_updates()
             && self.package_request.is_none() && self.package_scope.is_none()
@@ -203,6 +221,36 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn deferred_social_poll_resumes_once_and_never_uses_the_previous_account() {
+        use slint::platform::software_renderer::{MinimalSoftwareWindow,RepaintBufferType};
+        struct TestPlatform(std::rc::Rc<MinimalSoftwareWindow>);
+        impl slint::platform::Platform for TestPlatform {
+            fn create_window_adapter(&self)->Result<std::rc::Rc<dyn slint::platform::WindowAdapter>,slint::PlatformError> { Ok(self.0.clone()) }
+        }
+        slint::platform::set_platform(Box::new(TestPlatform(MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer)))).unwrap();
+        let ui=App::new().unwrap();
+        for switched in [false,true] {
+            let (wire,frames)=Wire::capturing_for_tests();
+            let mut c=Controller::new(crate::i18n::Lang::new("en"));
+            c.implemented=vec!["xbox-social-conversation".into()];
+            let account=|name:&str|json!({"settings":{"firstRunCompleted":true},"auth":{"stored":true,"username":name}});
+            c.apply_snapshot(&ui,&account("original"));
+            c.social_open=true;c.social.identity=Some("original".into());c.social.initialized=true;
+            c.social.tab="chats".into();c.social.selected=Some("42".into());c.social.poll_after=Some(Instant::now());
+            c.advance_social_for_window(&ui,&wire,false);
+            assert!(frames.try_recv().is_err());
+            if switched { c.apply_snapshot(&ui,&account("replacement")); }
+            c.advance_social_for_window(&ui,&wire,true);
+            c.advance_social_for_window(&ui,&wire,true);
+            if !switched {
+                let request:Value=serde_json::from_slice(&frames.try_recv().unwrap()[4..]).unwrap();
+                assert_eq!(request["method"],"xbox-social-conversation");
+                assert_eq!(request["args"],json!(["42"]));
+            }
+            assert!(frames.try_recv().is_err());
+        }
+    }
     #[test]
     fn normal_message_toast_uses_current_owned_poll_even_when_minimized() {
         use slint::platform::software_renderer::{MinimalSoftwareWindow,RepaintBufferType};

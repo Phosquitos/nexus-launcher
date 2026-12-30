@@ -7,16 +7,17 @@
 
 import { Tokens } from "tokens.slint";
 import { Focus, Ring, Kind, Spinner, PrimaryButton, SecondaryButton, BootScreen } from "primitives.slint";
-import { Sidebar, QueuePreview, Topbar, SocialToggle, Toast, HintBar, NotificationPanel } from "features/shell.slint";
+import { Sidebar, QueuePreview, Topbar, HeaderAction, SocialToggle, Toast, HintBar, NotificationPanel } from "features/shell.slint";
 import { HomePage } from "features/home.slint";
 import { LibraryPage } from "features/library.slint";
 import { StorePage } from "features/store.slint";
-import { ContextMenu, DialogShell, SelectPicker, Tooltip } from "features/overlays.slint";
+import { ContextMenu, GamePopup, DialogShell, SelectPicker, Tooltip } from "features/overlays.slint";
+import { RemoveGameDialog } from "features/remove-game.slint";
 import { QueuePage } from "features/queue.slint";
 import { GameSettingsDialog, LaunchToolFields, ControllerModeFieldData } from "features/game-settings.slint";
 import { SettingsPage } from "features/settings.slint";
 import { ReleaseNotesPage, NotesView } from "features/release-notes.slint";
-import { QueuePreviewRow, DownloadRow, GameUpdateRow, FactRow, GalleryThumb, AchievementRow, RuntimeFamilyRow, LibraryLocationRow, ToggleRow } from "models.slint";
+import { QueuePreviewRow, UpdateMeter, DownloadRow, GameUpdateRow, FactRow, GalleryThumb, AchievementRow, RuntimeFamilyRow, LibraryLocationRow, ToggleRow } from "models.slint";
 import { GameDetailPage, GalleryLightbox, AchievementsDialog } from "features/detail.slint";
 import { FirstRunWizard } from "features/wizard.slint";
 import { ContentDialog } from "features/content.slint";
@@ -25,7 +26,7 @@ import { InstallContentRow, ComponentUpdateRow } from "models.slint";
 import { ContentItem } from "models.slint";
 import { SocialPanel, ChatView } from "features/social.slint";
 import { SocialPerson, SocialConversation, SocialMessage, RuntimeInviteRow, RuntimePickerRow, SocialTab, PartyAction, PartyPickRow, CatalogRow, LibraryRow, ProfileGame, ProfileCount } from "models.slint";
-import { MenuItem as MenuItemRow, MenuEntry, CatalogCard } from "models.slint";
+import { MenuItem as MenuItemRow, MenuEntry, CatalogCard, FeaturedTile } from "models.slint";
 import { NavRow, RecentRow, Notice, GameCard } from "models.slint";
 
 export { Tokens }
@@ -107,6 +108,7 @@ export component App inherits Window {
     in property <[NavRow]> bottom-nav;
     in property <[image]> bottom-icons;
     in property <[RecentRow]> recents;
+    in-out property <int> sidebar-capacity: 5;
     in property <string> recents-label;
     in property <string> account-name;
     in property <string> membership;
@@ -121,6 +123,7 @@ export component App inherits Window {
     in property <int> queue-preview-count;
     in property <string> queue-preview-more;
     private property <bool> queue-hovered: false;
+    private property <bool> settings-social: !root.booting && !root.pad && !root.detail-open && (root.page == "settings" || root.page == "downloads" || root.page == "release-notes");
     out property <bool> queue-preview-visible: root.queue-hovered && root.queue-preview-count > 0 && root.height >= 150px
         && !root.booting && !root.first-run && !root.pad && !root.dialog-open && !root.picker-open
         && !root.shutdown-pending && !root.notifications-open && !root.social-open && !root.gallery-open
@@ -128,7 +131,19 @@ export component App inherits Window {
     in property <int> unread-count: 0;
     in property <[Notice]> notices;
     in property <string> notices-title;
+    in property <string> notices-messages;
+    in property <string> notices-updates;
+    in property <int> message-count;
     in property <string> notices-dismiss-label;
+    in property <string> notices-clear-label;
+    private property <{left: length, top: length, right: length, bottom: length}> bell-bounds;
+    private property <{left: length, top: length, right: length, bottom: length}> notification-bounds;
+    public function notification-contains(x: length, y: length) -> bool {
+        let b = root.bell-bounds;
+        let p = root.notification-bounds;
+        return (x >= b.left && x < b.right && y >= b.top && y < b.bottom)
+            || (x >= p.left && x < p.right && y >= p.top && y < p.bottom);
+    }
     in property <string> notices-empty;
     in property <string> notices-failed;
     in property <string> notices-unsupported;
@@ -144,6 +159,7 @@ export component App inherits Window {
     in property <string> search-label;
     in property <bool> show-search-all;
     in property <bool> show-update;
+    in property <bool> update-available;
     in property <string> update-label;
     in property <string> update-tooltip;
     in property <string> social-label;
@@ -178,6 +194,7 @@ export component App inherits Window {
     in property <string> recent-title;
     in property <string> see-all;
     in property <[GameCard]> recent-games;
+    pure callback panorama-outline(length, length, length, length, float) -> image;
     in property <string> home-empty-title;
     in property <string> home-empty-detail;
     in property <string> home-empty-action;
@@ -192,7 +209,23 @@ export component App inherits Window {
     in property <string> gamepass-error;
 
     // Library page.
+    in property <image> ambient;
+    in property <bool> ambient-loaded;
+    in property <image> social-ambient;
+    in property <int> library-scope;
+    in property <int> library-access;
+    in property <bool> library-compact;
+    in property <bool> library-expanded;
+    in property <bool> library-alphabetical;
+    in property <[string]> library-tabs;
+    in property <[string]> library-chips;
+    in property <string> library-count;
+    in property <string> library-filters-label;
+    in property <string> library-large-label;
+    in property <string> library-compact-label;
+    in property <string> library-order-label;
     in property <string> library-title;
+    in property <string> library-manage-label;
     in property <string> library-check-updates;
     in property <string> library-stop-updates;
     in property <bool> library-checking: false;
@@ -253,11 +286,8 @@ export component App inherits Window {
     in property <bool> store-page-loading: false;
     in property <bool> store-stalled: false;
     in property <int> store-columns: 5;
-    in property <[string]> store-featured-ids;
-    in property <[string]> store-featured-titles;
-    in property <[string]> store-featured-subtitles;
-    in property <[image]> store-featured-art;
-    in property <[bool]> store-featured-art-loaded;
+    in property <[FeaturedTile]> store-featured;
+    in-out property <int> store-featured-index;
     in property <[CatalogRow]> store-rows;
 
     // Queue page.
@@ -275,6 +305,7 @@ export component App inherits Window {
     in property <string> queue-updates-label;
 
     // Settings page.
+    in property <[string]> settings-index-labels;
     in property <string> settings-title;
     in property <string> settings-language-label;
     in property <string> settings-system-language;
@@ -532,6 +563,7 @@ export component App inherits Window {
     in property <bool> detail-play-enabled: false;
     in property <bool> detail-play-busy: false;
     in property <string> detail-update-label;
+    in property <UpdateMeter> detail-update-meter;
     in property <bool> detail-update-enabled;
     in property <string> detail-store-label;
     in property <bool> detail-store-enabled: false;
@@ -800,6 +832,10 @@ export component App inherits Window {
     in property <bool> content-open: false;
     in property <string> content-title;
     in property <string> content-game-title;
+    in property <image> content-banner;
+    in property <string> content-addon-label;
+    in property <string> content-access-label;
+    in property <string> content-status-label;
     in property <string> content-policy;
     in property <string> content-loading-label;
     in property <string> content-error;
@@ -815,12 +851,19 @@ export component App inherits Window {
 
     // Overlays: context menu, dialog, select picker.
     in property <bool> menu-open: false;
+    in property <bool> game-popup;
+    in property <string> popup-title;
+    in property <string> popup-status;
+    in property <image> popup-cover;
     in property <length> menu-x: 0px;
     in property <length> menu-y: 0px;
     in property <[MenuItemRow]> menu-items;
     in property <bool> install-content-open: false;
     in property <bool> install-location-step: false;
-    in-out property <bool> install-library-dropdown-open: false;
+    in property <image> install-art;
+    in property <string> install-game;
+    in property <string> install-content-label;
+    in property <int> install-base-count;
     in property <string> install-location-label;
     in property <string> install-location-name;
     in property <string> install-location-detail;
@@ -829,6 +872,7 @@ export component App inherits Window {
     in property <bool> dialog-open: false;
     in property <bool> probe-install-geometry: false;
     in property <bool> dialog-game-settings: false;
+    in property <image> game-settings-poster;
     in property <string> game-settings-name;
     in property <LaunchToolFields> game-settings-launch-tools;
     in property <string> game-settings-locale;
@@ -847,6 +891,10 @@ export component App inherits Window {
     in property <bool> game-settings-locale-scanning;
     in property <string> game-settings-locale-hint;
     in property <string> dialog-title;
+    in property <bool> dialog-steam;
+    in property <bool> picker-steam;
+    in property <string> dialog-symbol;
+    in property <string> dialog-subject;
     in property <bool> dialog-report-editor;
     in property <string> dialog-editor-key;
     in property <string> dialog-editor-note;
@@ -864,6 +912,12 @@ export component App inherits Window {
     in property <bool> dialog-show-cancel: true;
     in property <bool> dialog-show-confirm: true;
     in property <bool> dialog-show-danger: false;
+    in property <bool> dialog-game-removal: false;
+    in property <string> removal-title;
+    in property <string> removal-path;
+    in property <string> removal-folder-label;
+    in property <string> removal-safe-note;
+    in property <string> removal-warning;
     in property <bool> dialog-confirm-danger: false;
     in property <string> dialog-delete-hint;
     in property <string> dialog-progress-note;
@@ -878,6 +932,8 @@ export component App inherits Window {
     in property <bool> dialog-import-path: false;
     in property <bool> dialog-busy: false;
     in property <bool> picker-open: false;
+    changed picker-open => { if !root.picker-open && !root.dialog-open { root.focus-navigation(); } }
+    changed menu-open => { if !root.menu-open && !root.dialog-open { root.focus-navigation(); } }
     in property <string> picker-title;
     in property <[MenuEntry]> picker-options;
     in property <string> picker-cancel;
@@ -894,7 +950,7 @@ export component App inherits Window {
     in property <string> pad-hint-label;
     in property <string> pad-hint-social-label;
     private property <bool> show-pad-hints: root.pad && !root.booting && !root.shutdown-pending && !root.first-run
-        && !root.dialog-open && !root.install-content-open && !root.picker-open && !root.gallery-open
+        && !root.dialog-open && !root.install-content-open && !(root.picker-open && root.picker-steam) && !root.gallery-open
         && !root.achievements-dialog-open && !root.content-open;
     // Both the page viewport and the visible dock end at the same boundary.
     out property <float> pad-bottom-inset: root.show-pad-hints ? pad-hints.height / 1px : 0;
@@ -969,6 +1025,8 @@ export component App inherits Window {
         background: Tokens.canvas;
 
         if !root.booting: sidebar := Sidebar {
+            init => { root.bell-bounds = self.bell-bounds; }
+            changed bell-bounds => { root.bell-bounds = self.bell-bounds; }
             x: 0px;
             y: 0px;
             width: root.narrow-sidebar ? 82px : 242px;
@@ -981,6 +1039,7 @@ export component App inherits Window {
             bottom-nav: root.bottom-nav;
             bottom-icons: root.bottom-icons;
             recents: root.recents;
+            capacity-changed(count) => { root.sidebar-capacity = count; }
             recents-label: root.recents-label;
             account-name: root.account-name;
             membership: root.membership;
@@ -1013,7 +1072,11 @@ export component App inherits Window {
 
             // Same stacking as Home: the page art continues under the shared
             // transparent search bar without a horizontal break at y=62.
-            if root.detail-open: Image {
+            if root.expanded-profile || (!root.detail-open && (root.page == "library" || root.page == "store" || root.page == "settings" || root.page == "downloads" || root.page == "release-notes")): Rectangle {
+                background: #101215;
+                if root.ambient-loaded: Image { x: 0px; y: 0px; width: parent.width; height: parent.height * 0.58; source: root.ambient; image-fit: fill; }
+            }
+            if root.detail-open && !root.expanded-profile: Image {
                 x: root.page-offset; y: 0px; width: parent.width; height: parent.height;
                 source: root.detail-backdrop; image-fit: fill;
                 property <float> loaded-opacity: root.detail-backdrop-loaded ? 0.39 : 0;
@@ -1022,6 +1085,8 @@ export component App inherits Window {
                 animate faded-opacity { duration: root.reduce-motion ? 0ms : 160ms; easing: ease-out; }
             }
             page-area := Rectangle {
+                // Preserve page state but never paint Home through the profile or search bar.
+                visible: !root.expanded-profile;
                 x: root.page-offset;
                 y: (root.page == "home" && !root.detail-open ? 0px : Tokens.topbar-height);
                 width: parent.width;
@@ -1029,6 +1094,10 @@ export component App inherits Window {
                 clip: true;
 
                 if root.page=="home"&&!root.detail-open: HomePage {
+                    panorama-outline(w, h, left, right, scale) => { return root.panorama-outline(w, h, left, right, scale); }
+                    panorama-active: !root.search-open && !root.social-open && !root.notifications-open && !root.dialog-open && !root.picker-open && !root.first-run;
+                    social-label: root.social-label;
+                    social-clicked => { root.intent("social-toggle", "", ""); }
                     visible: root.page == "home" && !root.detail-open;
                     width: parent.width;
                     height: parent.height;
@@ -1096,15 +1165,29 @@ export component App inherits Window {
                     gamepass-all-clicked => { root.intent("home-gamepass-all", "", ""); }
                 }
 
-                if root.page=="library"&&!root.detail-open: LibraryPage {
+                // Preserve the grid viewport behind detail; visibility gates scrolling.
+                if root.page=="library": LibraryPage {
+                    reduce-motion: root.reduce-motion;
+                    social-label: root.social-label;
+                    social-clicked => { root.intent("social-toggle", "", ""); }
+                    scope: root.library-scope;
+                    access: root.library-access;
+                    compact: root.library-compact;
+                    expanded: root.library-expanded;
+                    alphabetical: root.library-alphabetical;
+                    tabs: root.library-tabs;
+                    chips: root.library-chips;
+                    count: root.library-count;
+                    filters-label: root.library-filters-label;
+                    large-label: root.library-large-label;
+                    compact-label: root.library-compact-label;
+                    order-label: root.library-order-label;
+                    choice(action, value) => { root.intent(action, "", value); }
                     pad: root.pad;
-                    suspend-selects: root.dialog-open || root.picker-open;
+                    suspend-selects: root.dialog-open;
                     access-options: root.library-access-options;
                     play-options: root.library-play-options;
                     sort-options: root.library-sort-options;
-                    access-selected(value) => { root.intent("library-access-select", "", value); }
-                    play-selected(value) => { root.intent("library-play-select", "", value); }
-                    sort-selected(value) => { root.intent("library-sort-select", "", value); }
                     x: 0px;
                     y: 0px;
                     visible: root.page == "library" && !root.detail-open;
@@ -1112,6 +1195,7 @@ export component App inherits Window {
                     height: parent.height;
                     narrow: root.narrow-page;
                     title: root.library-title;
+                    manage-label: root.library-manage-label;
                     check-updates: root.library-check-updates;
                     stop-updates: root.library-stop-updates;
                     checking: root.library-checking;
@@ -1162,10 +1246,12 @@ export component App inherits Window {
                     card-menu(key) => { root.intent("library-card-menu", key, ""); }
                     card-menu-at(key, x, y) => { root.intent("library-card-menu", key, "\{x / 1px},\{y / 1px}"); }
                     open-product(id) => { root.intent("library-product", id, ""); }
-                    install-product(id) => { root.intent("library-install", id, ""); }
+                    store-page(id) => { root.intent("library-store-page", id, ""); }
                 }
 
                 if root.page=="store"&&!root.detail-open: StorePage {
+                    social-label: root.social-label;
+                    social-clicked => { root.intent("social-toggle", "", ""); }
                     x: 0px;
                     y: 0px;
                     width: parent.width;
@@ -1191,11 +1277,8 @@ export component App inherits Window {
                     page-loading: root.store-page-loading;
                     stalled: root.store-stalled;
                     columns: root.store-columns;
-                    featured-ids: root.store-featured-ids;
-                    featured-titles: root.store-featured-titles;
-                    featured-subtitles: root.store-featured-subtitles;
-                    featured-art: root.store-featured-art;
-                    featured-art-loaded: root.store-featured-art-loaded;
+                    featured: root.store-featured;
+                    featured-index <=> root.store-featured-index;
                     rows: root.store-rows;
                     art-window(first,last) => { root.intent("store-art-window", "\{first}", "\{last}"); }
                     retry => { root.intent("store-retry", "", ""); }
@@ -1205,6 +1288,7 @@ export component App inherits Window {
                 }
 
                 if root.page=="downloads"&&!root.detail-open: QueuePage {
+                    reduce-motion: root.reduce-motion;
                     x: 0px;
                     y: 0px;
                     visible: root.page == "downloads" && !root.detail-open;
@@ -1222,6 +1306,7 @@ export component App inherits Window {
                     update-rows: root.queue-update-rows;
                     updates-view: root.queue-updates;
                     downloads-label: root.queue-downloads-label; updates-label: root.queue-updates-label;
+                    art-change(old,new) => { root.intent("queue-art", old, new); }
                     tab(key) => { root.intent("queue-tab", key, ""); }
                     update(id) => { root.intent("queue-update", id, ""); }
                     clear-clicked => { root.intent("queue-clear", "", ""); }
@@ -1262,6 +1347,7 @@ export component App inherits Window {
                     play-enabled: root.detail-play-enabled;
                     play-busy: root.detail-play-busy;
                     update-label: root.detail-update-label; update-enabled: root.detail-update-enabled;
+                    update-meter: root.detail-update-meter;
                     update-clicked => { root.intent("detail-update", "", ""); }
                     store-label: root.detail-store-label;
                     store-enabled: root.detail-store-enabled;
@@ -1350,6 +1436,7 @@ export component App inherits Window {
                 }
 
                 if root.page=="settings"&&!root.detail-open: SettingsPage {
+                    reduce-motion: root.reduce-motion;
                     pad: root.pad;
                     language-options: root.settings-language-options;
                     language-enabled: root.settings-language-enabled;
@@ -1361,16 +1448,15 @@ export component App inherits Window {
                     scale-note: root.settings-scale-note;
                     scale-value: root.settings-scale-value;
                     scale-options: root.settings-scale-options;
-                    scale-selected(value) => { root.intent("settings-scale-select", "", value); }
                     tray-editable: root.settings-tray-editable;
                     shader-enabled: root.settings-shader-enabled;
-                    language-selected(value) => { root.intent("settings-language-select", "", value); }
                     x: 0px;
                     y: 0px;
                     visible: root.page == "settings" && !root.detail-open;
                     width: parent.width;
                     height: parent.height;
                     narrow: root.narrow-page;
+                    index-labels: root.settings-index-labels;
                     title: root.settings-title;
                     language-label: root.settings-language-label;
                     system-language: root.settings-system-language;
@@ -1634,8 +1720,6 @@ export component App inherits Window {
                     backend-diagnostics-clicked => { root.intent("settings-backend-diagnostics", "", ""); }
                     diagnostic-report-clicked => { root.intent("settings-diagnostic-report", "", ""); }
                      diagnostic-game-clicked => { root.intent("settings-diagnostic-game", "", ""); }
-                      diagnostic-game-selected(index, value) => { root.intent("settings-diagnostic-select", "\{index}", value); }
-                      guide-side-selected(value) => { root.intent("native-guide-side-select", "", value); }
                 }
             }
 
@@ -1653,7 +1737,7 @@ export component App inherits Window {
                 init => { root.editing-search = false; }
                 x: 0px;
                 y: 0px;
-                width: parent.width;
+                width: parent.width - (root.settings-social ? 76px : 0px);
                 height: Tokens.topbar-height;
                 query: root.query;
                 placeholder: root.search-placeholder;
@@ -1665,6 +1749,7 @@ export component App inherits Window {
                 search-popup-bottom: parent.height - root.pad-bottom-inset * 1px - 8px;
                 narrow: root.narrow-page;
                 show-update: root.show-update;
+                update-available: root.update-available;
                 update-label: root.update-label;
                 update-tooltip: root.update-tooltip;
                 search-id: 1010;
@@ -1682,7 +1767,7 @@ export component App inherits Window {
                 y: Tokens.topbar-height;
                 width: parent.width;
                 height: parent.height - Tokens.topbar-height;
-                background: #00000033;
+                background: root.expanded-profile ? transparent : #00000033;
                 clip: true;
                 // The panel starts fully off-screen and animates to 0 over
                 // 180 ms (cubic-bezier(.2,.8,.2,1) approximated by ease-out).
@@ -1692,16 +1777,26 @@ export component App inherits Window {
                 init => { drawer-host.entered = true; }
                 scrim := TouchArea { clicked => { root.intent("social-close", "", ""); } }
                 panel := Rectangle {
-                    x: root.expanded-profile ? 0px : drawer-host.entered ? parent.width - 440px : parent.width;
-                    animate x { duration: root.expanded-profile ? 0ms : 180ms; easing: ease-out; }
-                    y: 0px;
-                    width: root.expanded-profile ? parent.width : 440px;
-                    height: max(0px, parent.height - (root.pad ? root.pad-bottom-inset * 1px : root.expanded-profile ? 0px : 60px));
-                    background: Tokens.social-app;
+                    property <length> gap: root.expanded-profile || parent.width < 468px || parent.height < 630px ? 0px : 14px;
+                    property <bool> floating-toggle: !root.settings-social && (root.detail-open || (root.page != "home" && root.page != "library" && root.page != "store"));
+                    x: root.expanded-profile ? 0px : drawer-host.entered ? parent.width - self.width - self.gap : parent.width;
+                    animate x { duration: root.expanded-profile || root.reduce-motion ? 0ms : 180ms; easing: ease-out; }
+                    y: self.gap;
+                    // Keep a tappable strip of scrim even in narrow windows.
+                    width: root.expanded-profile ? parent.width : min(max(0px, parent.width - 40px), Tokens.shelf-width);
+                    height: max(0px, parent.height - self.y - (root.pad ? root.pad-bottom-inset * 1px : root.expanded-profile ? 0px : self.floating-toggle ? 60px : self.gap));
+                    border-radius: self.gap > 0px ? 24px : 0px;
+                    background: transparent;
                     clip: true;
                     // The shelf itself consumes blank-area clicks, not the scrim behind it.
                     TouchArea { }
                     SocialPanel {
+                        reduce-motion: root.reduce-motion;
+                        ambient-art: root.social-ambient;
+                        social-label: root.social-label;
+                        border-radius: panel.border-radius;
+                        border-width: root.expanded-profile ? 0px : 1px;
+                        border-color: Tokens.dark-border;
                         x: 0px;
                         y: 0px;
                         width: parent.width;
@@ -1762,8 +1857,6 @@ export component App inherits Window {
                         people-list-label: root.people-list-label;
                          people-list-choice: root.people-list-choice;
                          people-list-options: root.people-list-options;
-                         people-pad: root.pad;
-                         choose-people-list(label) => { root.intent("social-people-select", "", label); }
                         people-list-empty: root.people-list-empty;
                         people-list-status: root.people-list-status;
                         people-list-busy: root.people-list-busy;
@@ -1873,7 +1966,6 @@ export component App inherits Window {
                         party-recipient-title: root.social-party-recipient-title;
                         party-recipient-send: root.social-party-recipient-send;
                         party-recipient-status: root.social-party-recipient-status;
-                        choose-party-recipient(key) => { root.intent("party-recipient-select", key, ""); }
                         open-party-recipient-picker => { root.intent("party-recipient-picker", "", ""); }
                         send-party-recipient(key) => { root.intent("party-recipient-send", key, root.social-party-session); }
                         party-action(key) => { root.intent("party-action", key, root.social-party-session); }
@@ -1883,13 +1975,11 @@ export component App inherits Window {
                         invite-accept: root.social-invite-accept;
                         invite-failure: root.social-invite-failure;
                         accept-invite(id) => { root.intent("social-runtime-invite-accept", id, root.social-invite-operation); }
-                        runtime-pad: root.pad;
                         outgoing-invites: root.social-runtime-outgoing;
                         runtime-recipients: root.social-runtime-recipients;
                         runtime-cancel: root.social-runtime-cancel;
                         runtime-error: root.social-runtime-error;
                         recipient-open(id) => { root.intent("runtime-recipient-open", id, ""); }
-                        recipient-stage(id, label) => { root.intent("runtime-recipient-stage", id, label); }
                         invite-send(id) => { root.intent("runtime-picker-invite", id, ""); }
                         invite-cancel(id) => { root.intent("runtime-picker-cancel", id, ""); }
                         closed => { root.intent("social-close", "", ""); }
@@ -1913,8 +2003,14 @@ export component App inherits Window {
 
         }
 
+        // Keep the entire scrolling form clear, including the last diagnostics action.
+        if root.settings-social: HeaderAction {
+            x: parent.width - self.width - 12px; y: (Tokens.topbar-height - self.height) / 2;
+            label: root.social-label; focus-id: 1060;
+            clicked => { root.intent("social-toggle", "", ""); }
+        }
         // Pointer-only shortcut. A controller opens/closes Social with View.
-        if !root.booting && !root.pad: SocialToggle {
+        if !root.settings-social && !root.booting && !root.pad && (root.detail-open || (root.page != "home" && root.page != "library" && root.page != "store")): SocialToggle {
             x: parent.width - self.width - 12px;
             y: parent.height - self.height - 12px;
             open: root.social-open;
@@ -1946,20 +2042,33 @@ export component App inherits Window {
         if root.notifications-open && !root.booting: notification-host := Rectangle {
             x: (root.narrow-sidebar ? 82px : 242px) + 8px;
             y: 70px;
-            width: max(220px, min(420px, root.width - self.x - 12px));
+            width: min(468px, root.width - self.x - 12px);
             height: max(100px, root.height - self.y - 24px);
             background: transparent;
             NotificationPanel {
+                private property <{left: length, top: length, right: length, bottom: length}> bounds: {
+                    left: self.absolute-position.x, right: self.absolute-position.x + self.width,
+                    top: self.absolute-position.y, bottom: self.absolute-position.y + self.height,
+                };
+                init => { root.notification-bounds = self.bounds; }
+                changed bounds => { root.notification-bounds = self.bounds; }
                 width: parent.width;
                 x: 0px;
                 y: 0px;
                 notices: root.notices;
+                unread: root.unread-count;
+                message-count: root.message-count;
+                messages: root.notices-messages;
+                updates: root.notices-updates;
                 title: root.notices-title;
                 empty: root.notices-empty;
                 failed: root.notices-failed;
                 unsupported: root.notices-unsupported;
                 close-label: root.close-label;
                 close-id: 1070;
+                clear-id: 1071;
+                clear-label: root.notices-clear-label;
+                cleared => { root.intent("notice-dismiss-all", "", ""); }
                 panel-max-height: root.height - 70px - max(40px, root.pad-bottom-inset * 1px + 8px);
                 dismiss-label: root.notices-dismiss-label;
                 picked(key) => { root.intent("notice-pick", key, ""); }
@@ -2030,6 +2139,10 @@ export component App inherits Window {
                 height: parent.height;
                 title: root.content-title;
                 game-title: root.content-game-title;
+                banner: root.content-banner;
+                addon-label: root.content-addon-label;
+                access-label: root.content-access-label;
+                status-label: root.content-status-label;
                 policy: root.content-policy;
                 loading-label: root.content-loading-label;
                 error: root.content-error;
@@ -2049,7 +2162,7 @@ export component App inherits Window {
         }
 
         if root.achievements-dialog-open && root.detail-open && !root.booting: AchievementsDialog {
-            pad: root.pad;
+            summary: root.detail-achievements-summary;
             width: parent.width; height: parent.height;
             title: root.detail-achievements-title;
             game-title: root.detail-title;
@@ -2091,25 +2204,6 @@ export component App inherits Window {
             }
         }
 
-        if root.detail-manage-open && root.detail-open: TouchArea {
-            width: parent.width; height: parent.height;
-            clicked => { root.intent("detail-manage", "", ""); }
-            scroll-event(event) => { root.intent("detail-manage", "", ""); reject }
-        }
-        if root.detail-manage-open && root.detail-open: detail-menu := Rectangle {
-            x: root.menu-x;
-            y: root.menu-y;
-            width: 215px;
-            height: root.menu-items.length * 38px + 10px;
-            background: transparent;
-            ContextMenu {
-                x: 0px; y: 0px;
-                items: root.menu-items;
-                menu-width: 215px;
-                 picked(index, key) => { root.intent("menu-pick", key, index); }
-            }
-        }
-
         if root.menu-open && !root.booting: TouchArea {
             width: parent.width;
             height: parent.height;
@@ -2121,10 +2215,11 @@ export component App inherits Window {
             }
         }
         if root.menu-open && !root.booting: menu-host := FocusScope {
-            x: root.menu-x;
-            y: root.menu-y;
-            width: 215px;
-            height: root.menu-items.length * 38px + 10px;
+            private property <length> available: root.height - 16px - root.pad-bottom-inset * 1px;
+            x: max(8px, min(root.game-popup ? root.menu-x : root.menu-x - self.width, root.width - self.width - 8px));
+            y: max(8px, min(root.menu-y, self.available + 8px - self.height));
+            width: min(root.game-popup ? 408px : 284px, root.width - 16px);
+            height: root.game-popup ? min(self.available, root.menu-items.length == 1 ? 156px : 230px + (root.menu-items.length - 2) * 46px) : min(self.available, root.menu-items.length * 42px + 16px);
             init => { self.focus(); }
             key-pressed(event) => {
                 if event.text == Key.Escape {
@@ -2134,20 +2229,21 @@ export component App inherits Window {
                 reject
             }
             TouchArea { width: parent.width; height: parent.height; }
-            ContextMenu {
+            if root.game-popup: GamePopup {
+                width: parent.width; height: parent.height;
+                title: root.popup-title; status: root.popup-status; artwork: root.popup-cover;
+                items: root.menu-items;
+                picked(index, key) => { root.intent("menu-pick", key, index); }
+            }
+            if !root.game-popup: ContextMenu {
                 x: 0px; y: 0px;
                 items: root.menu-items;
-                menu-width: 215px;
+                width: parent.width; height: parent.height;
                  picked(index, key) => { root.intent("menu-pick", key, index); }
             }
         }
 
         if root.dialog-open && root.dialog-game-settings && !root.booting: GameSettingsDialog {
-            pad: root.pad;
-            locale-options: root.game-settings-locale-options;
-            runtime-options: root.game-settings-runtime-options;
-            locale-selected(value) => { root.intent("game-locale-select", value, ""); }
-            runtime-selected(value) => { root.intent("game-runtime-select", value, ""); }
             width: parent.width;
             height: parent.height;
             title: root.dialog-title;
@@ -2159,6 +2255,7 @@ export component App inherits Window {
             locale-scanning: root.game-settings-locale-scanning;
             locale-opened => { root.intent("game-locale-picker", "", ""); }
             locale-hint: root.game-settings-locale-hint;
+            poster: root.game-settings-poster;
             game-name: root.game-settings-name;
             locale: root.game-settings-locale;
             runtime: root.game-settings-runtime;
@@ -2166,7 +2263,6 @@ export component App inherits Window {
             runtime-scanning: root.game-settings-runtime-scanning;
             runtime-opened => { root.intent("game-runtime-picker", "", ""); }
             controller-opened(key) => { root.intent("game-controller-picker", key, ""); }
-            controller-selected(key, value) => { root.intent("game-controller-select", key, value); }
             runtime-hint: root.game-settings-runtime-hint;
             cloud-saves-label: root.game-settings-cloud-saves-label;
             cloud-saves-detail: root.game-settings-cloud-saves-detail;
@@ -2193,11 +2289,31 @@ export component App inherits Window {
                 }
                 reject
             }
-            DialogShell {
+            if root.dialog-game-removal: RemoveGameDialog {
+                heading: root.dialog-title;
+                game: root.removal-title;
+                folder-label: root.removal-folder-label;
+                folder: root.removal-path;
+                safe-note: root.removal-safe-note;
+                warning: root.removal-warning;
+                cancel-label: root.dialog-cancel;
+                confirm-label: root.dialog-confirm;
+                danger-label: root.dialog-danger;
+                permanent: root.dialog-confirm-danger;
+                show-confirm: root.dialog-show-confirm;
+                busy: root.dialog-busy;
+                cancel => { root.intent("dialog-cancel", "", ""); }
+                confirm => { root.intent("dialog-confirm", "", ""); }
+                danger => { root.intent("dialog-danger", "", ""); }
+            }
+            if !root.dialog-game-removal: DialogShell {
+                steam: root.dialog-steam;
                 width: parent.width;
                 height: parent.height;
                 title: root.dialog-title;
                 detail: root.dialog-detail;
+                symbol: root.dialog-symbol;
+                subject: root.dialog-subject;
                 editable-detail: root.dialog-report-editor;
                 editor-note: root.dialog-editor-note;
                 detail-edited(value)=>{root.intent("diagnostic-report-edit",root.dialog-editor-key,value);}
@@ -2244,7 +2360,7 @@ export component App inherits Window {
             init => { self.focus(); }
             key-pressed(event) => {
                 if event.text == Key.Escape {
-                    if !install-content.dismiss-dropdown() { root.intent("dialog-cancel", "", ""); }
+                    root.intent("dialog-cancel", "", "");
                     return accept;
                 }
                 reject
@@ -2256,11 +2372,9 @@ export component App inherits Window {
                 cancel-label: root.dialog-cancel; next-label: root.dialog-confirm;
                 next-enabled: root.dialog-show-confirm && root.dialog-confirm-enabled;
                 location-step: root.install-location-step;
-                dropdown-open <=> root.install-library-dropdown-open;
-                pad: root.pad;
+                game: root.install-game; art: root.install-art;
+                content-label: root.install-content-label; base-count: root.install-base-count;
                 location-label: root.install-location-label;
-                location-name: root.install-location-name;
-                location-detail: root.install-location-detail;
                 toggled(id) => { root.intent(root.install-location-step ? "install-library-select" : "install-addon-toggle", id, ""); }
                 cancelled => { root.intent("dialog-cancel", "", ""); }
                 confirmed => { root.intent("dialog-confirm", "", ""); }
@@ -2272,6 +2386,7 @@ export component App inherits Window {
             height: parent.height;
             background: transparent;
             SelectPicker {
+                steam: root.picker-steam; bottom-inset: root.pad-bottom-inset * 1px;
                 width: parent.width;
                 height: parent.height;
                 title: root.picker-title;

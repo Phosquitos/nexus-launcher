@@ -28,7 +28,7 @@ const LOG_LIMIT: u64 = 1024 * 1024;
 const ROUTINE_READS: &[&str] = &[
     "get-snapshot", "backend-refresh", "account-refresh",
     crate::domain::wire::CREDENTIAL_PROVIDER_STATUS, "runtime-families",
-    "game-runtime-readiness", "game-launch-options", crate::core_catalog::ARTWORK,
+    "home-game-runtime", "game-runtime-readiness", "game-launch-options", crate::core_catalog::ARTWORK,
 ];
 const LOGIN_FAILURES: &[&str] = &[
     "browser-open", "browser-protocol", "backend-protocol",

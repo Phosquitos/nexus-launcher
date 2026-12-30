@@ -29,21 +29,40 @@ fn write(profile:&Path,kind:&str,scope:&str,value:&Value) {
 
 impl Controller {
     pub(super) fn restore_warm_home(&mut self) {
-        let Some(profile)=self.local_ui_profile.as_deref() else{return;};
+        let Some(profile)=self.local_ui_profile.clone() else{return;};
         let Some(owner)=Self::home_history_owner(&self.snapshot) else{return;};
         let configured_market=SettingsVm::from_json(&self.snapshot).market;
-        if self.home_history.is_none() {
-            // Xbox's own history is scoped to the current player, not the
-            // Microsoft Store market or the launcher's presentation locale.
-            let key=json!([owner]).to_string();
-            let legacy=json!([owner,configured_market]).to_string();
-            if let Some(value)=read(profile,"recent",&key).or_else(||read(profile,"recent",&legacy)) {
-                self.home_history=Some((owner.clone(), Json::from_value(&json!(project(&value["history"])))));
-            }
-        }
-        let Some(effective_market)=self.ui_catalog_market() else{return;};
-        let key=json!([owner,effective_market,self.lang.code()]).to_string();
-        let Some(value)=read(profile,"recent-art",&key) else{return;};
+        let market = self.ui_catalog_market();
+        let lang = self.lang.code().to_owned();
+        let epoch = self.history_epoch;
+        let missing = self.home_history.is_none();
+        self.cache_hint(move || {
+            let history = if missing {
+                let key=json!([owner]).to_string();
+                let legacy=json!([owner,configured_market]).to_string();
+                read(&profile,"recent",&key).or_else(||read(&profile,"recent",&legacy))
+                    .map(|value|Json::from_value(&json!(project(&value["history"]))))
+            } else {None};
+            let art = market.as_ref().and_then(|m| read(&profile,"recent-art",&json!([owner,m,lang]).to_string()));
+            Box::new(move |c| {
+                if c.history_epoch != epoch || c.ui_catalog_market() != market || c.lang.code() != lang
+                    || Self::home_history_owner(&c.snapshot).as_ref() != Some(&owner) {return false;}
+                let mut changed = false;
+                if let Some(rows) = history.filter(|_|c.home_history.is_none()) {
+                    c.home_history = Some((owner,rows));
+                    changed = true;
+                }
+                if let Some(value) = art {
+                    let before = c.recent_art.len();
+                    c.apply_warm_art(value,configured_market);
+                    changed |= before != c.recent_art.len();
+                }
+                changed
+            })
+        });
+    }
+
+    fn apply_warm_art(&mut self,value:Value,configured_market:String) {
         for entry in value.as_array().into_iter().flatten().take(12) {
             let Some(title_id)=entry["titleId"].as_u64().and_then(|id|u32::try_from(id).ok()).filter(|id|*id>0) else{continue;};
             let hero=entry["hero"].as_str().filter(|s|warm_art_url(s)&&crate::images::is_store_art(s)).map(str::to_owned);

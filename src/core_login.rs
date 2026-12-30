@@ -20,6 +20,36 @@ pub(crate) fn backend_available()->bool {
     !crate::app_paths::APPIMAGE || crate::core_managed_backend::versions().is_ok_and(|v|v.is_some())
 }
 
+/// Derive all snapshot fields from one observation. Login::start resolves again.
+pub(crate) fn credential_store(browser: &Value) -> Value {
+    describe_store(browser, backend_available(), can_offer())
+}
+
+fn describe_store(browser: &Value, backend: bool, offered: bool) -> Value {
+    let ready = backend && offered && browser["ready"] == true;
+    let reason = if ready { None }
+        else if !backend { Some("AUTH_BACKEND_UNAVAILABLE") }
+        else if browser["selected"].is_null() { Some("AUTH_BROWSER_NOT_SELECTED") }
+        else { Some("AUTH_BROWSER_UNAVAILABLE") };
+    json!({"provider":"portable", "transport":"installed-browser", "browser":browser,
+           "signIn":if ready {"available"} else {"unavailable"}, "reason":reason})
+}
+
+#[test]
+fn startup_browser_projection_tracks_missing_changed_and_unavailable_choices() {
+    let mut browser = json!({"selected":null,"ready":false});
+    assert_eq!(describe_store(&browser,true,true)["reason"],"AUTH_BROWSER_NOT_SELECTED");
+    browser["selected"] = "firefox".into();
+    browser["ready"] = true.into();
+    let valid = describe_store(&browser,true,true);
+    assert!(valid["signIn"]=="available" && valid["reason"].is_null());
+    assert_eq!(describe_store(&browser,false,true)["reason"],"AUTH_BACKEND_UNAVAILABLE");
+    assert_eq!(describe_store(&browser,true,false)["signIn"],"unavailable");
+    browser["ready"] = false.into();
+    let changed = describe_store(&browser,true,true);
+    assert!(changed["signIn"]=="unavailable" && changed["reason"]=="AUTH_BROWSER_UNAVAILABLE");
+}
+
 pub(crate) fn reauthentication(args:&[Value])->Option<bool> {
     match args {
         []=>Some(false),
@@ -56,6 +86,7 @@ pub(crate) enum Event {
     Finished { account:Value, library:Option<crate::core_library::Library>, result:Result<Value,&'static str>, diagnostic:Diagnostic },
     SignedOut { account:Value, result:io::Result<()> },
     SavedAccounts { mode:crate::core_saved_accounts::Mode, result:io::Result<crate::core_saved_accounts::Updated> },
+    PlayerList(crate::core_logout::Roles, io::Result<Option<Value>>),
     SavedPlayers(io::Result<crate::core_saved_players::Updated>),
 }
 pub(crate) struct Login {
@@ -109,6 +140,11 @@ impl Login {
         let profile=profile.to_owned();
         let (tx,receiver)=mpsc::channel();
         let worker=thread::Builder::new().name("saved-xbox-players".into()).spawn(move||{
+            if mode==crate::core_saved_players::Mode::Read {
+                let result=crate::core_saved_players::read(&profile,&expected);
+                let _=tx.send(Event::PlayerList(expected,result));
+                return;
+            }
             let result=crate::core_saved_players::run(&profile,mode,&expected,target.as_deref(),scope.as_deref());
             let _=tx.send(Event::SavedPlayers(result));
         })?;

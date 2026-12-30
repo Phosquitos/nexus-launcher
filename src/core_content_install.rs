@@ -207,7 +207,7 @@ impl Prepared {
             .protect_path(&fs::read_link(beneath(&parent))?)
     }
     fn current(&self, configured: &str) -> io::Result<()> {
-        if crate::core::snapshot(&self.profile)?["settings"]["market"].as_str() != Some(configured)
+        if crate::core_market::current(&self.profile)? != configured
         {
             return Err(invalid("The Store market changed"));
         }

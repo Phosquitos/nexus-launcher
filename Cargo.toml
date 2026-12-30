@@ -1,6 +1,6 @@
 [package]
 name = "nexus-launcher"
-version = "0.6.4"
+version = "0.6.5"
 edition = "2021"
 publish = false
 # Private accounts/games are runtime data, never build-script inputs or package files.
@@ -102,6 +102,8 @@ base64 = "0.23"
 
 # Browser identity feasibility example only. These are already cached transitive dependencies.
 [dev-dependencies]
+# Reproduce Winit animated wheel input in the offscreen Slint tests.
+i-slint-core = { version = "=1.18.1", default-features = false }
 lzma-rust2 = { version = "=0.25.0", default-features = false, features = ["std", "xz", "encoder"] }
 getrandom = "0.3"
 httparse = "1.10"

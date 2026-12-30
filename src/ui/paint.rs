@@ -2,7 +2,7 @@
 // only place that touches window properties, so no page can show stale state
 // and every control receives a value derived from the current snapshot.
 
-use crate::controller::{Controller, library_grid_filter, package_bytes};
+use crate::controller::{Controller, TitleOrder, library_grid_filter, package_bytes};
 use crate::domain::json::{Fields, Json};
 use crate::domain::snapshot::{self, AuthVm, BackendVm, GameVm, SettingsVm};
 use crate::game_tools::{DUAL_SENSE, DUAL_SHOCK_4};
@@ -75,8 +75,9 @@ fn paint_component_checklist(ui: &App, ctrl: &Controller, t: &crate::i18n::Lang)
             let Some(id) = item.text("id") else { continue };
             let label: String = item.text("label").unwrap_or(id).chars().filter(|ch| !ch.is_control()).take(112).collect();
             let title = if label.is_empty() { t.t("native.component") } else { t.text(&label) };
+            let cleanup=progress.filter(|_|active==Some(id) && id.starts_with("runtime-")).and_then(|p|p.text("cleanupPhase"));
             if active == Some(id) {
-                active_title = Some(progress.and_then(|progress| component_transfer_detail(progress, id, t)).unwrap_or_else(|| title.clone()));
+                active_title = Some(cleanup.map(|phase|t.text(phase)).or_else(||progress.and_then(|progress| component_transfer_detail(progress, id, t))).unwrap_or_else(|| title.clone()));
             }
             let row = results.get(id).copied();
             let (key, tone) = match row.and_then(|row| row.text("outcome")) {
@@ -94,6 +95,7 @@ fn paint_component_checklist(ui: &App, ctrl: &Controller, t: &crate::i18n::Lang)
                 Some("deferred") => ("updates.deferred", "idle"),
                 Some("unchanged") => ("updates.unchanged", "idle"),
                 Some(_) => ("native.result_could_not_be_verified_72141c5376", "attention"),
+                None if cleanup.is_some() => ("ui.installed_f8b32f4", "active"),
                 None if active == Some(id) => ("updates.in_progress", "active"),
                 None => (match item.text("state") {
                     Some("skipped") => "updates.skipped",
@@ -153,6 +155,7 @@ fn card_row(
         badge_tone: Default::default(),
         status: status.into(),
         status_tone: status_tone.into(),
+        transfer_percent: -1.,
         action: Default::default(),
         action_enabled: false,
         busy: false,
@@ -195,12 +198,41 @@ fn queue_cover(ctrl: &mut Controller, task: &snapshot::DownloadVm, games: &[Game
     ctrl.peek_art(art.as_deref())
 }
 
+// Prefer an already decoded panorama for this transfer only. The queue
+// should not start a full-resolution fetch on every progress notification.
+fn queue_banner(ctrl: &mut Controller, task: &snapshot::DownloadVm, games: &[GameVm]) -> Option<slint::Image> {
+    let game = games.iter().find(|g| task.game_id.as_deref() == Some(g.id.as_str()))
+        .or_else(|| games.iter().find(|g| !task.product_id.is_empty() && g.matches_product(&task.product_id)));
+    let recent = game.and_then(|g| ctrl.recent_hero(g, false));
+    let catalog = ctrl.store_product(&task.product_id);
+    let original = game.and_then(|g|g.hero_url.as_deref()).or_else(|| catalog.as_ref()?.text("heroUrl"))
+        .or_else(||ctrl.cached_product_art(&task.product_id, true)).map(str::to_owned);
+    [recent, original].into_iter().flatten().find_map(|url| ctrl.images().peek(&url)
+        .or_else(||ctrl.images().peek(&format!("nexus-thumb:{url}"))))
+}
+
 fn preview_state(t: &crate::i18n::Lang, task: &snapshot::DownloadVm) -> String {
     match task.status.as_str() {
+        _ if task.kind.as_deref() == Some("update") && task.cancelling => t.t("native.cancelling_20d55e8c33"),
+        _ if task.kind.as_deref() == Some("update") && task.control_pending => t.t("ui.working_5474eef"),
+        "queued" if task.kind.as_deref() == Some("update") && task.phase == "initializing" => t.t("ui.preparing_5d1fa38"),
+        "paused" if task.kind.as_deref() == Some("update") && task.recovered && !task.can_resume_recovered => t.t("native.interrupted_132d124d6b"),
         "queued" | "paused" => queue_status(t, &task.status),
         _ if task.cancelling => t.t("native.cancelling_20d55e8c33"),
+        _ if task.kind.as_deref() == Some("update") && matches!(task.phase.as_str(), "initializing" | "metadata" | "Preparing installation…") => t.t("ui.preparing_5d1fa38"),
+        _ if task.kind.as_deref() == Some("update") => t.t("updates.in_progress"),
         _ if matches!(task.phase.as_str(), "finalizing" | "complete") => t.t("native.installing_8749b1693f"),
         _ => t.t("ui.downloading_37b3455"),
+    }
+}
+
+// For updates, downloadedBytes counts reconstructed output, not network traffic.
+fn update_amount(t: &crate::i18n::Lang, current: Option<f64>, total: Option<f64>) -> String {
+    let current = current.filter(|n| n.is_finite() && *n >= 0.).map(snapshot::size_text);
+    if let Some(total) = total.filter(|n| n.is_finite() && *n > 0.) {
+        format!("{} / {}", current.unwrap_or_else(|| t.t("ui.size_pending_aedf846")), snapshot::size_text(total))
+    } else {
+        current.unwrap_or_else(|| t.t("ui.size_not_reported_yet_0686eec"))
     }
 }
 
@@ -210,6 +242,8 @@ fn queue_preview_row(t: &crate::i18n::Lang, task: &snapshot::DownloadVm, cover: 
     let total = task.total_bytes.filter(|n| n.is_finite() && *n > 0.0);
     let detail = if queued {
         t.t("ui.waiting_to_start_f5e5f81")
+    } else if task.kind.as_deref() == Some("update") {
+        update_amount(t, current, total)
     } else if let Some(total) = total {
         let current = current.map(snapshot::size_text).unwrap_or_else(|| t.t("ui.size_pending_aedf846"));
         format!("{} / {}", current, snapshot::size_text(total))
@@ -219,12 +253,13 @@ fn queue_preview_row(t: &crate::i18n::Lang, task: &snapshot::DownloadVm, cover: 
     } else {
         t.t("ui.size_not_reported_yet_0686eec")
     };
-    let progress = task.progress.filter(|value| !queued && value.is_finite()).map(|value| value.clamp(0., 100.));
-    let marker = if task.running() && !task.cancelling {
-        progress.map(|value| format!("{}%", value.round() as i64)).unwrap_or_else(|| preview_state(t, task))
-    } else { preview_state(t, task) };
+    let ceiling = if task.kind.as_deref() == Some("update") { 99. } else { 100. };
+    let progress = task.progress.filter(|value| !queued && value.is_finite()).map(|value| value.clamp(0., ceiling));
+    let state = preview_state(t, task);
+    let percent = progress.filter(|_| task.running() && !task.cancelling).map(|value| format!("{}%", value.round() as i64));
     QueuePreviewRow {
-        title: task.title.as_str().into(), detail: detail.into(), marker: marker.into(),
+        title: task.title.as_str().into(), detail: detail.into(), marker: percent.as_deref().unwrap_or(&state).into(),
+        state: state.into(), percent: percent.unwrap_or_default().into(),
         progress: progress.unwrap_or_default() as f32,
         indeterminate: task.running() && !task.cancelling && progress.is_none(),
         cover_loaded: cover.is_some(), cover: cover.unwrap_or_default(),
@@ -232,8 +267,10 @@ fn queue_preview_row(t: &crate::i18n::Lang, task: &snapshot::DownloadVm, cover: 
 }
 
 fn paint_queue_preview(ctrl: &mut Controller, ui: &App, t: &crate::i18n::Lang, snapshot: &Json, games: &[GameVm]) {
-    let mut active = snapshot::ordered_downloads(snapshot);
-    active.retain(|task| task.active());
+    let mut active = snapshot::active_downloads(snapshot);
+    active.sort_by_key(|task| task.status == "queued");
+    let queued = active.partition_point(|task| task.status != "queued");
+    active[queued..].reverse();
     // The active transfer wins over older paused checkpoints; the remaining
     // queued entries keep the same FIFO order as the full queue page.
     active.sort_by_key(|task| !task.running());
@@ -255,6 +292,41 @@ fn paint_queue_preview(ctrl: &mut Controller, ui: &App, t: &crate::i18n::Lang, s
         ui.set_queue_head(QueuePreviewRow::default());
     }
     ui.set_queue_preview_rows(sync_model(ui.get_queue_preview_rows(), rows));
+}
+
+fn popup_cover(ctrl: &mut Controller, game: &GameVm) -> Option<slint::Image> {
+    let url = ctrl.installed_cover(game, false).map(str::to_owned)
+        .or_else(|| ctrl.recent_hero(game, true))?;
+    let key = format!("nexus-thumb:{url}");
+    if let Some(image) = ctrl.images().peek(&key) { return Some(image); }
+    // The Library can already be displaying the portrait for this game.
+    // Do not wait for a second (square) rendition just to fill the bell.
+    if let Some(poster) = ctrl.installed_cover(game, true).filter(|p| *p != url).map(str::to_owned) {
+        if let Some(image) = ctrl.images().peek(&format!("nexus-thumb:{poster}")) { return Some(image); }
+    }
+    ctrl.images().request_shelf(&key)
+}
+
+fn notice_picture(ctrl: &mut Controller, games: &[GameVm], notice: &crate::notifications::Item) -> Option<slint::Image> {
+    if !ctrl.notifications_open { return None; }
+    if notice.kind == "update" {
+        return popup_cover(ctrl, games.iter().find(|game| game.id == notice.target)?);
+    }
+    // The notification poll owns these Social rows across player, Store and
+    // backend changes. Never look up an avatar by label or by repeater index.
+    let state = &ctrl.notifications;
+    state.scope.as_ref()?;
+    let peer = notice.target.as_str();
+    let url = state.friends.as_ref().and_then(|rows| rows.items("").iter()
+        .find(|row| row.text("xuid") == Some(peer)))
+        .and_then(|row| row.text("avatarUrl")).filter(|url| !url.is_empty())
+        .or_else(|| state.inbox.as_ref()?.items("").iter().find(|row| {
+            let peers = row.items("participants");
+            row.text("type") == Some("OneToOne") && peers.len() == 1 && peers[0].as_str() == Some(peer)
+                && row.child("lastMessage").and_then(|m| m.text("id"))
+                    .is_some_and(|id| crate::notifications::message_key(peer, id) == notice.key)
+        })?.text("avatarUrl"))?.to_owned();
+    ctrl.peek_avatar(Some(&url))
 }
 
 fn recent_game_detail(t: &crate::i18n::Lang, game: &GameVm) -> String {
@@ -290,7 +362,7 @@ fn recent_game_detail_localizes_elapsed_days_and_missing_history() {
     }
 }
 
-pub fn paint(ctrl: &mut Controller, ui: &App) {
+pub fn paint(ctrl: &mut Controller, ui: &App, textures_only: bool) {
     ctrl.pad_mode=ui.get_pad();
     ui.global::<crate::generated::Focus>().set_pad(ctrl.pad_mode);
     ui.set_page(ctrl.page.clone().into());
@@ -321,7 +393,8 @@ pub fn paint(ctrl: &mut Controller, ui: &App) {
     ui.set_pad_hint_label(t.t("native.d_pad_left_stick_move_a_select_b_back_x_op_61e13601b1").into());
     ui.set_pad_hint_social_label(t.t("native.d_pad_left_stick_move_a_select_b_back_view_5d60b7c03d").into());
     let snapshot = ctrl.snapshot().clone();
-    let games = snapshot::games(&snapshot);
+    let local = ctrl.local_games();
+    let games = local.games.as_slice();
     let auth = AuthVm::from_json(&snapshot);
     let backend = BackendVm(&snapshot);
     let settings = SettingsVm::from_json(&snapshot);
@@ -344,18 +417,23 @@ pub fn paint(ctrl: &mut Controller, ui: &App) {
 
     let mut recents = Vec::new();
     // Queue visible Home art before sidebar, decoration, or store shelves.
+    let recent = if ctrl.social_open || (!ctrl.detail.open && ctrl.page != "release-notes") { ctrl.home_recent() } else { Vec::new() };
     if ctrl.page=="home" && !ctrl.detail.open {
-        for (index,game) in ctrl.home_recent().iter().enumerate() {let _=ctrl.recent_image(game,index>0);}
+        for (index,game) in recent.iter().enumerate() {let _=ctrl.recent_image(game,index>0);}
     }
-    let mut sidebar_games=games.clone();sidebar_games.sort_by(|a,b|b.last_played.cmp(&a.last_played));
-    for (index, game) in sidebar_games.iter().take(5).enumerate() {
+    for (index, game) in local.sidebar_games(ui).enumerate() {
         let cover = ctrl.installed_cover(game, false).map(str::to_owned);
         let image = cover.as_deref().filter(|url| !url.is_empty())
             .and_then(|url| ctrl.images().request_shelf(&format!("nexus-thumb:{url}")));
         recents.push(RecentRow {
             id: game.id.clone().into(),
             title: game.title.clone().into(),
-            detail: recent_game_detail(&t, game).into(),
+            detail: if let Some(task) = ctrl.active_update(&game.id) {
+                if task.text("status") == Some("paused") { queue_status(&t, "paused") }
+                else { ctrl.update_label(task) }
+            } else if ctrl.update_pending(&game.id) {
+                t.t("ui.preparing_5d1fa38")
+            } else { recent_game_detail(&t, game) }.into(),
             art: image.clone().unwrap_or_default(),
             loaded: image.is_some(),
             focus_id: 1110 + index as i32,
@@ -384,7 +462,7 @@ pub fn paint(ctrl: &mut Controller, ui: &App) {
     ui.set_search_loading(ctrl.global_suggestions_loading());
     ui.set_notices_title(t.t("notifications.title").into());
     ui.set_notices_empty(t.t("notifications.empty").into());
-    let notices=ctrl.notifications.items(&snapshot);
+    let notices=ctrl.notifications.items_for(&snapshot, games);
     ui.set_unread_count(notices.iter().filter(|n|n.unread).count() as i32);
     ui.set_notices_failed(if ctrl.notifications.failed{t.t("notifications.refresh_failed")}else{String::new()}.into());
     let mut unavailable=Vec::new();
@@ -392,17 +470,29 @@ pub fn paint(ctrl: &mut Controller, ui: &App) {
     if !ctrl.implemented("check-game-updates"){unavailable.push(t.text("Game update notifications are not available in the native service yet."));}
     if ctrl.notifications.account.is_some()&&ctrl.notifications.inbox.is_none()&&!ctrl.notifications.failed&&ctrl.implemented("xbox-social-inbox"){unavailable.push(t.text("Loading notifications..."));}
     ui.set_notices_unsupported(unavailable.join(" ").into());
-    let rows = notices.into_iter().enumerate().map(|(index,n)|crate::generated::Notice{key:n.key.into(),target:n.target.into(),kind:n.kind.into(),title:if n.title.is_empty(){t.t("notifications.player")}else{n.title}.into(),detail:if n.kind=="message"{t.t("notifications.message")}else{t.t_values("notifications.update",&[("version",n.detail.as_str())])}.into(),unread:n.unread,focus_id:15100+index as i32,dismiss_id:21000+index as i32}).collect();
+    ui.set_notices_messages(t.t("native.messages_04d7b48339").into());
+    ui.set_notices_updates(t.t("notifications.game_updates").into());
+    ui.set_message_count(notices.iter().filter(|n| n.kind == "message").count() as i32);
+    let rows = notices.into_iter().enumerate().map(|(index,n)| {
+        let picture = ctrl.notifications_open.then(|| notice_picture(ctrl, games, &n)).flatten();
+        crate::generated::Notice {
+            key:n.key.into(), target:n.target.into(), kind:n.kind.into(),
+            loaded:picture.is_some(), picture:picture.unwrap_or_default(),
+            title:if n.title.is_empty(){t.t("notifications.player")}else{n.title}.into(),
+            detail:if n.kind=="message"{t.t("notifications.message")}else{n.detail}.into(),
+            unread:n.unread, focus_id:15100+index as i32, dismiss_id:21000+index as i32,
+        }
+    }).collect();
     ui.set_notices(sync_control_rows(ui.get_notices(),rows,|a,b| a.key == b.key && a.target == b.target && a.kind == b.kind));
     ui.set_notices_dismiss_label(t.t("native.remove_notification_6d34d82942").into());
+    ui.set_notices_clear_label(t.t("notifications.clear_all").into());
 
     // -------------------------------------------------------------- topbar
     ui.set_query(ctrl.search.clone().into());
     let term = ctrl.search.trim().to_lowercase();
-    let matches: Vec<&GameVm> = games
-        .iter()
-        .filter(|game| !term.is_empty() && format!("{} {}", game.title, game.store_id.clone().unwrap_or_default()).to_lowercase().contains(&term))
-        .collect();
+    let matches: Vec<&GameVm> = if term.is_empty() { Vec::new() } else {
+        local.search.iter().zip(games).filter_map(|(key,game)|key.contains(&term).then_some(game)).take(8).collect()
+    };
     let show_all = term.chars().count() >= 2;
     let open = ctrl.search_open && (!matches.is_empty() || show_all);
     let mut results = Vec::new();
@@ -429,18 +519,37 @@ pub fn paint(ctrl: &mut Controller, ui: &App) {
     ui.set_show_search_all(show_all);
     ui.set_search_results(sync_control_rows(ui.get_search_results(),results,|a,b| a.id == b.id));
     match snapshot::top_status(&snapshot, &t) {
-        Some((label, tooltip)) => {
+        Some(status) => {
             ui.set_show_update(true);
-            ui.set_update_label(label.into());
-            ui.set_update_tooltip(tooltip.into());
+            ui.set_update_available(status.update_available);
+            ui.set_update_label(status.label.into());
+            ui.set_update_tooltip(status.tooltip.into());
         }
         None => ui.set_show_update(false),
     }
 
+    let page_ambient = ui.get_expanded_profile() || (!ctrl.detail.open && matches!(ctrl.page.as_str(), "library" | "store" | "settings" | "downloads" | "release-notes"));
+    let shelf = ctrl.social_open && !ui.get_expanded_profile();
+    if page_ambient || shelf {
+        let primary = recent.first().and_then(|g| ctrl.recent_hero(g, false).or_else(|| g.art(false).map(str::to_owned)));
+        let featured = ctrl.store.featured.as_ref().and_then(|feed|feed.items("products").first())
+            .and_then(|p| p.text("heroUrl").or_else(||p.text("posterUrl"))).map(str::to_owned);
+        let ambient = [primary, featured].into_iter().flatten().find_map(|url|ctrl.images().peek(&format!("nexus-blur:{url}")));
+        if shelf {
+            ui.set_social_ambient(Ambient::shelf(&mut ctrl.shelf_ambient, ambient.clone().unwrap_or_default()));
+        }
+        if page_ambient {
+            let flat = ambient.or_else(|| ui.get_expanded_profile().then(slint::Image::default))
+                .and_then(|image| Ambient::compose(ctrl, ui, image));
+            ui.set_ambient_loaded(flat.is_some());
+            ui.set_ambient(flat.unwrap_or_default());
+        }
+    }
+    if !page_ambient { ctrl.ambient_cache = None; }
+    if !shelf && ctrl.shelf_ambient.take().is_some() { ui.set_social_ambient(Default::default()); }
     // Hidden pages must not fetch/compete for the visible page's textures.
     if ctrl.page=="home" && !ctrl.detail.open {
     // ---------------------------------------------------------------- home
-    let recent = ctrl.home_recent();
     let featured = recent.first();
     let mut primary = t.t("ui.import_a_game_54c0a6d");
     let mut primary_mode = "setup";
@@ -535,15 +644,21 @@ pub fn paint(ctrl: &mut Controller, ui: &App) {
     ui.set_spotlight_state(state.into());
     ui.set_spotlight_state_tone(tone.into());
 
-    let picks:Vec<Json>=ctrl.store.featured.as_ref().map(|feed|feed.items("products").iter().take(40).cloned().collect()).unwrap_or_default();
+    let (personalized, picks) = ctrl.home_picks();
     let secondary_cards:Vec<GameCard>=picks.iter().enumerate().map(|(index,product)|{
-        let art=product.text("squareUrl").or_else(||product.text("posterUrl")).or_else(||product.text("imageUrl"));
-        let image=ctrl.shelf_art(0,index,art);
+        let image=ctrl.shelf_art(0,index,product);
         let id=product.text("productId").unwrap_or("");let mut row=card_row(id,product.text("title").unwrap_or(""),product.text("publisher").unwrap_or(""),"",image,false,"","",1250+index as i32,0);
         if ctrl.product_access(id).as_deref()==Some("gamepass")||product.text("includedWith").is_some_and(|value|value.to_ascii_lowercase().contains("game pass")){row.badge=t.t("ui.game_pass_5c83b40").into();}row
     }).collect();
     ui.set_home_secondary(sync_control_rows(ui.get_home_secondary(),secondary_cards,same_game_controls));
-    ui.set_home_picks_title(t.text("Picks for you").into());
+    let heading = if personalized == 0 {
+        t.t("store.chart_games")
+    } else if personalized == picks.len() {
+        t.t("native.picks_for_you_96a49aab7a")
+    } else {
+        format!("{} ({personalized}) · {} ({})", t.t("native.picks_for_you_96a49aab7a"), t.t("store.chart_games"), picks.len()-personalized)
+    };
+    ui.set_home_picks_title(heading.into());
     ui.set_home_picks_busy(picks.is_empty() && ctrl.store.featured_loading);
     ui.set_home_picks_note(if let Some(error)=&ctrl.store.featured_error{t.text(error)}else if picks.is_empty() && ctrl.store.featured_loading{t.text("Loading game picks...")}else if picks.is_empty(){t.text("Browse the Store to discover games.")}else{String::new()}.into());
 
@@ -551,7 +666,8 @@ pub fn paint(ctrl: &mut Controller, ui: &App) {
         .enumerate()
         .map(|(index, game)| {
             let (image, contain) = if index == 0 { (None, true) } else { ctrl.recent_image(game, true) };
-            card_row(&game.id, &game.title, game.publisher.as_deref().unwrap_or_default(), "", image, contain, "", "", 1200 + index as i32, 0)
+            let detail = if index == 0 { String::new() } else { recent_game_detail(&t, game) };
+            card_row(&game.id, &game.title, &detail, "", image, contain, "", "", 1200 + index as i32, 0)
         })
         .collect();
     ui.set_recent_title(t.text("Recently played").into());
@@ -574,7 +690,7 @@ pub fn paint(ctrl: &mut Controller, ui: &App) {
                 .iter()
                 .enumerate()
                 .map(|(index, product)| {
-                    let image = ctrl.shelf_art(1,index,product.text("squareUrl").or_else(||product.text("posterUrl")));
+                    let image = ctrl.shelf_art(1,index,product);
                     let publisher = product.text("publisher").unwrap_or(product.text("productId").unwrap_or("")).to_string();
                     let mut row = card_row(product.text("productId").unwrap_or(""), product.text("title").unwrap_or(""), &publisher, "", image, false, "", "", 1300 + index as i32, 0);
                     row.badge = t.t("ui.game_pass_5c83b40").into();
@@ -607,10 +723,28 @@ pub fn paint(ctrl: &mut Controller, ui: &App) {
     // First run: blocks the app until `firstRunCompleted` is written.
     paint_wizard(ctrl, ui);
     let _ = settings;
-    paint_library(ctrl, ui, &snapshot, &games, &auth);
-    paint_store(ctrl, ui);
-    paint_queue(ctrl, ui);
-    paint_settings(ctrl, ui);
+    if ctrl.page != "library" || ctrl.detail.open {
+        ctrl.library_sources.clear();
+        ctrl.library_art_scope.clear();
+    } else if textures_only && !ctrl.library_sources.is_empty() {
+        let rows = ctrl.library_art_rows;
+        move_library_window(ctrl, ui, rows, rows);
+    } else {
+        paint_library(ctrl, ui, &snapshot, &games, &auth);
+    }
+    if textures_only && ctrl.page == "store" && !ctrl.detail.open {
+        move_store_window(ctrl, ui, ctrl.store_art_rows, ctrl.store_art_rows);
+    } else { paint_store(ctrl, ui); }
+    if ctrl.page == "downloads" && !ctrl.detail.open {
+        paint_queue(ctrl, ui);
+    } else {
+        if ui.get_queue_rows().row_count() != 0 {ui.set_queue_rows(Default::default());}
+        if ui.get_queue_update_rows().row_count() != 0 {ui.set_queue_update_rows(Default::default());}
+        ctrl.queue_visible.clear();
+    }
+    // Validation text must follow a locale switch even outside Settings.
+    ui.set_settings_shader_range_hint(t.t("message.shader_cache_limit_must_be_between_0_25_and_1024_bb31894").into());
+    if ctrl.page == "settings" || !settings.first_run_completed { paint_settings(ctrl, ui); }
     paint_detail(ctrl, ui);
     paint_social(ctrl, ui);
     paint_content(ctrl, ui);
@@ -639,7 +773,13 @@ fn paint_content(ctrl: &mut Controller, ui: &App) {
     let snapshot = ctrl.snapshot().clone();
     let game = snapshot::game(&snapshot, &content.game_id);
     let plan = content.plan.clone().unwrap_or(Json::Null);
-    ui.set_content_title(t.t_values("ui.content_for_73287b5", &[("game", game.as_ref().map(|game| game.title.as_str()).unwrap_or(""))]).into());
+    ui.set_content_title(t.t("ui.manage_content_459a3de").into());
+    ui.set_content_addon_label(t.t("ui.add_on").into());
+    ui.set_content_access_label(t.t("ui.access_ec5ba0a").into());
+    ui.set_content_status_label(t.t("ui.content_status").into());
+    let banner = game.as_ref().and_then(|g| ctrl.recent_hero(g, false)
+        .or_else(|| ctrl.installed_cover(g, false).map(str::to_owned)));
+    ui.set_content_banner(ctrl.peek_hero(banner.as_deref()).unwrap_or_default());
     ui.set_content_game_title(game.as_ref().map(|game| game.title.clone()).unwrap_or_default().into());
     let can_install = ctrl.implemented("install-game-content");
     ui.set_content_policy(if can_install { String::new() }
@@ -669,6 +809,16 @@ fn paint_content(ctrl: &mut Controller, ui: &App) {
         .unwrap_or(false);
     ui.set_content_busy(op_busy);
     let mut items = Vec::new();
+    if content.loading {
+        for (id, title) in &content.titles {
+            if content.retry.as_ref().is_some_and(|(_, product)| product != id) { continue; }
+            items.push(crate::generated::ContentItem {
+                product_id: id.as_str().into(), title: title.as_str().into(),
+                access: t.t("ui.checking_ec963ff").into(), status: t.t("ui.checking_ec963ff").into(),
+                state: "checking".into(), ..Default::default()
+            });
+        }
+    }
     for item in plan.items("items") {
         if content.retry.as_ref().is_some_and(|(_, product)| item.text("productId") != Some(product.as_str())) { continue; }
         let status = item.text("status").unwrap_or("");
@@ -689,18 +839,28 @@ fn paint_content(ctrl: &mut Controller, ui: &App) {
         };
         let enabled = ctrl.content_item_installable(item);
         let action = if enabled { t.t("ui.install_569ca49") } else { String::new() };
-        let mut detail = format!("{access} · {status_label}");
+        let mut detail = String::new();
         if let Some(bytes) = item.number("downloadBytes") {
-            detail.push_str(&format!(" · {}", &t.t("ui.download_7502fd3")));
+            detail.push_str(&t.t("ui.download_7502fd3"));
             detail.push_str(&format!(" {:.1} {}", bytes / 1024.0 / 1024.0, t.t("ui.mib_dea6cb8")));
         }
-        let note = item.text("note").unwrap_or("");
+        if let Some(note) = item.text("note").filter(|note| !note.is_empty()) {
+            if !detail.is_empty() { detail.push('\n'); }
+            // Only the canonical backend note repeats the separate status verbatim.
+            // Preserve all other notes (including offer-specific qualifications).
+            if status == "license-only" && note == "No download required. The game must verify this license through the runtime." {
+                detail.push_str(&t.t("ui.content_runtime_check"));
+            } else {
+                detail.push_str(&t.text(note));
+            }
+        }
         items.push(crate::generated::ContentItem {
             product_id: item.text("productId").unwrap_or("").into(),
             title: item.text("title").unwrap_or("").into(),
+            access: access.into(),
+            state: status.into(),
             status: status_label.into(),
-            detail: if note.is_empty() { detail } else { format!("{detail}
-{}", t.text(note)) }.into(),
+            detail: detail.into(),
             action: action.into(),
             action_enabled: enabled,
         });
@@ -836,8 +996,8 @@ fn paint_social(ctrl: &mut Controller, ui: &App) {
     if party_available {
         push("party", t.t("social.party_dfa82f"), slint::Image::default(), 0);
     }
-    push("friends", t.t("social.social_f1b750"), icons_global.get_people(), 1);
-    push("profile", t.t("social.your_xbox_profile_95979b"), icons_global.get_toast_info(), 3);
+    push("friends", t.t("social.people_and_chats"), icons_global.get_people(), 1);
+    push("profile", t.t("native.profile_d696a35bdd"), icons_global.get_toast_info(), 3);
     ui.set_social_tabs(sync_control_rows(ui.get_social_tabs(),tabs,|a,b| a.key == b.key));
     ui.set_social_tab_icons(sync_model(ui.get_social_tab_icons(),icons));
     let own_initial = auth.gamertag.clone().or_else(|| auth.player.clone()).unwrap_or_default();
@@ -1742,6 +1902,7 @@ fn paint_wizard(ctrl: &mut Controller, ui: &App) {
     let snapshot = ctrl.snapshot().clone();
     let settings = SettingsVm::from_json(&snapshot);
     ui.set_first_run(!settings.first_run_completed && ctrl.has_snapshot());
+    if settings.first_run_completed {return;}
     ui.set_wizard_overline(t.t("ui.welcome_26ded03").into());
     ui.set_wizard_title(t.t("ui.set_up_nexus_e3954fb").into());
     ui.set_wizard_disclaimer_title(t.t("ui.independent_unofficial_project_4197cf7").into());
@@ -1856,7 +2017,8 @@ fn paint_detail(ctrl: &mut Controller, ui: &App) {
     let column = (page_area * 0.88).clamp(1460.0, 2240.0).min(page_area)
         - if ui.get_narrow_page() { 32.0 } else { 76.0 };
     let text_column = if ui.get_narrow_page() { column } else { column - 263.0 };
-    let achievement_count = if column >= 2250.0 { 5 } else if column >= 1600.0 { 4 } else { 3 };
+    // Keep all four public entries ready while Slint adapts to a resize.
+    let achievement_count = 4;
     let screenshot_count = if text_column >= 1530.0 { 6 }
         else if text_column >= 1250.0 { 5 }
         else if text_column >= 970.0 { 4 }
@@ -1882,6 +2044,9 @@ fn paint_detail(ctrl: &mut Controller, ui: &App) {
             t.text("The selected backend cannot launch games.")
         } else if !ctrl.implemented("game-runtime-readiness") {
             t.text("The selected runtime could not be verified.")
+        } else if ctrl.active_update(&detail.id).is_some() {
+            // A completed refusal predating the update remains actionable.
+            detail.runtime_problem.as_deref().map(|reason|t.text(reason)).unwrap_or_default()
         } else if ctrl.detail_runtime_checking() {
             // Pending work is shown by the busy Play control, not a red error.
             String::new()
@@ -1901,18 +2066,49 @@ fn paint_detail(ctrl: &mut Controller, ui: &App) {
     let problem = detail.error.as_deref().map(|message|t.text(message)).unwrap_or(launch_note);
     ui.set_detail_problem(problem.into());
     let update = game.as_ref().and_then(|game| snapshot.child("gameUpdates").and_then(|updates| updates.child(&game.id)));
-    let (update_text, update_tone) = match update {
-        Some(status) if status.flag("checking") == Some(true) => (t.t("ui.checking_ec963ff"), "neutral"),
-        Some(status) if status.text("error").is_some() => (t.text(&status.string("error")), "error"),
-        Some(status) if status.flag("available") == Some(true) => {
+    let active = ctrl.active_update(&detail.id);
+    let failed = detail.update_failure_id.as_deref().and_then(|id|snapshot.items("downloads").iter().find(|row|row.text("id")==Some(id)));
+    let meter = active.filter(|task| task.text("status") == Some("running"))
+        .filter(|_| game.is_some() && !ctrl.game_busy(&detail.id))
+        .map(|task| {
+            let value = task.number("progress").filter(|n| n.is_finite()).map(|n| n.clamp(0., 99.));
+            crate::generated::UpdateMeter {
+                visible: true,
+                amount: update_amount(&t, task.number("downloadedBytes"), task.number("totalBytes")).into(),
+                percent: value.map(|v| format!("{}%", v.round() as i64)).unwrap_or_default().into(),
+                progress: value.unwrap_or_default() as f32,
+                indeterminate: value.is_none() && task.flag("cancelling") != Some(true),
+            }
+        }).unwrap_or_default();
+    let (update_text, update_tone) = match (update, active, failed) {
+        (Some(status), _, _) if status.text("error").is_some_and(|s|!s.is_empty()) => (t.text(&status.string("error")), "error"),
+        (_, Some(task), _) => {
+            if let Some(error) = task.text("error").filter(|s| !s.is_empty()) {
+                (t.download_error(error), "error")
+            } else if meter.visible {
+                (String::new(), "neutral")
+            } else {
+                let mut progress = Vec::new();
+                if task.text("status") == Some("paused") { progress.push(queue_status(&t, "paused")); }
+                if let Some(percent) = task.number("progress") {
+                    progress.push(format!("{}%", percent.round().clamp(0., 99.) as i64));
+                }
+                if let Some(total) = task.number("totalBytes").filter(|n| *n > 0.) {
+                    progress.push(format!("{} / {}", snapshot::size_text(task.number("downloadedBytes").unwrap_or(0.)), snapshot::size_text(total)));
+                }
+                (progress.join(" · "), "neutral")
+            }
+        }
+        _ if ctrl.update_pending(&detail.id) => (String::new(), "neutral"),
+        (_, _, Some(task)) => (task.text("error").filter(|s|!s.is_empty()).map(|e| t.download_error(e)).unwrap_or_else(||queue_status(&t,"failed")), "error"),
+        (Some(status), _, _) if status.flag("checking") == Some(true) => (t.t("ui.checking_ec963ff"), "neutral"),
+        (Some(status), _, _) if status.flag("available") == Some(true) => {
             let installed = game.as_ref().and_then(|game| game.installed_version.clone()).unwrap_or_else(|| t.t("game.installed_version"));
             (format!("{} {installed} → {}", t.t("ui.update_available_0ed88ac"), status.string("latestVersion")), "ready")
         }
-        Some(status) if status.flag("available") == Some(false) => {
-            (format!("{} {}", t.t("ui.up_to_date_0aa8a28"), status.string("latestVersion")), "neutral")
-        }
         _ => (String::new(), "neutral"),
     };
+    ui.set_detail_update_meter(meter);
     ui.set_detail_update_status(update_text.into());
     ui.set_detail_update_tone(update_tone.into());
     ui.set_detail_metadata_loading(detail.metadata_loading);
@@ -2056,11 +2252,12 @@ fn paint_detail(ctrl: &mut Controller, ui: &App) {
     // Like Electron's Installation details, only displayed for a saved game.
     let technical = game.as_ref().map(|game| {
         let missing = t.t("ui.not_found_e3ebaa1");
-        [
+        let version = game.installed_version.as_deref().map(str::trim).filter(|v| !v.is_empty());
+        version.into_iter().map(|v| ("game.installed_version", Some(v))).chain([
             ("ui.store_id_4a3eac6", game.store_id.as_deref()),
             ("ui.executable_72cd8a6", game.executable.as_deref()),
             ("ui.location_15b6197", Some(game.path.as_str())),
-        ].into_iter().map(|(label, value)| crate::generated::FactRow {
+        ]).map(|(label, value)| crate::generated::FactRow {
             label: t.t(label).into(), value: value.filter(|value| !value.is_empty()).unwrap_or(&missing).into(),
         }).collect()
     }).unwrap_or_default();
@@ -2215,15 +2412,7 @@ fn paint_detail(ctrl: &mut Controller, ui: &App) {
         ui.set_achievements_dialog_items(model(Vec::new()));
     }
 
-    // Manage menu items follow the source enablement rules.
-    ui.set_detail_manage_open(ctrl.manage_menu_open);
-    if ctrl.manage_menu_open && ctrl.menu.is_none(){
-        let manage_items = ctrl.manage_menu_items();
-        let (x,y)=ctrl.manage_menu_anchor;
-        ui.set_menu_x(x.clamp(8.0,(ui.get_rendered_width()-223.0).max(8.0)));
-        ui.set_menu_y(y.clamp(8.0,(ui.get_rendered_height()-manage_items.len()as f32*38.0-18.0).max(8.0)));
-        ui.set_menu_items(sync_control_rows(ui.get_menu_items(),manage_items,|a,b| a.key == b.key));
-    }
+
 }
 
 fn detail_operation(t: &crate::i18n::Lang, op: &Json) -> (String, String, &'static str) {
@@ -2277,8 +2466,9 @@ fn paint_queue(ctrl: &mut Controller, ui: &App) {
     let snapshot = ctrl.snapshot().clone();
     let tasks = snapshot::ordered_downloads(&snapshot);
     ui.set_queue_page_title(t.t("ui.install_queue_128d2c9").into());
-    ui.set_queue_clear_finished(t.t("ui.clear_finished_2a16b4f").into());
-    let finished = tasks.iter().any(|task| task.terminal());
+    ui.set_queue_clear_finished(t.t(if ctrl.queue_updates {"downloads.clear_completed_updates"} else {"ui.clear_finished_2a16b4f"}).into());
+    let history = if ctrl.queue_updates {ctrl.update_history(None)} else {Default::default()};
+    let finished = if ctrl.queue_updates {!history.is_empty()} else {tasks.iter().any(|task| task.kind.as_deref()!=Some("update") && task.terminal())};
     ui.set_queue_updates(ctrl.queue_updates);
     ui.set_queue_downloads_label(t.t("ui.downloads_d5fdc1a").into());
     ui.set_queue_updates_label(t.t("native.updates_22e2bada8f").into());
@@ -2286,7 +2476,7 @@ fn paint_queue(ctrl: &mut Controller, ui: &App) {
         || snapshot.flag(crate::core_game_content::INSTALL_ACTIVE) == Some(true)
         || tasks.iter().any(|task| task.cancelling);
     ui.set_queue_show_clear(ctrl.implemented("clear-finished-downloads"));
-    ui.set_queue_clear_enabled(finished && !cleanup_busy && tasks.iter().all(|task| {
+    ui.set_queue_clear_enabled(finished && !cleanup_busy && tasks.iter().filter(|task| (task.kind.as_deref()==Some("update"))==ctrl.queue_updates).all(|task| {
         task.active() || (task.terminal() && !task.control_pending)
     }));
     ui.set_queue_empty_title(if ctrl.queue_updates{t.t("native.no_game_updates_8428b0a11b")}else{t.t("ui.nothing_in_the_queue_ef2b1ef")}.into());
@@ -2299,19 +2489,20 @@ fn paint_queue(ctrl: &mut Controller, ui: &App) {
         t.t("ui.update_the_nexus_backend_in_settings_for_numeric_0385fd0")
     } else { String::new() }.into());
     let mut rows = Vec::new();
-    let games = snapshot::games(&snapshot);
+    let local = ctrl.local_games();
+    let games = local.games.as_slice();
     let updates = if ctrl.queue_updates {
         games.iter().filter_map(|game| {
             let version=snapshot.child("gameUpdates")?.child(&game.id)?;
             if version.flag("available")!=Some(true)||version.text("error").is_some_and(|e|!e.is_empty())||version.flag("error")==Some(true){return None;}
-            if tasks.iter().any(|task|task.kind.as_deref()==Some("update")&&task.game_id.as_deref()==Some(&game.id)&&task.active()){return None;}
+            if ctrl.update_pending(&game.id) || ctrl.active_update(&game.id).is_some() {return None;}
             let last=version.text("latestVersion").filter(|text|!text.is_empty())?;
             let version=game.installed_version.as_deref().map_or_else(||last.to_owned(),|old|format!("{old} → {last}"));
             Some((game,version))
-        }).take(256).enumerate().map(|(i,(game,version))|{
+        }).take(256).collect::<Vec<_>>().into_iter().enumerate().map(|(i,(game,version))|{
             let action=ctrl.game_update_button(&game.id);
             let url=game.art(false).or_else(||game.store_id.as_deref().and_then(|id|ctrl.cached_product_art(id,false))).map(str::to_owned);
-            let cover=ctrl.peek_art(url.as_deref());
+            let cover=ctrl.queue_visible.contains(&format!("u:{}",game.id)).then(||ctrl.peek_art(url.as_deref())).flatten();
             crate::generated::GameUpdateRow {
             id:game.id.clone().into(), title:game.title.clone().into(),version:version.into(),
             label:action.as_ref().filter(|item|item.action=="preview-update").map(|item|item.label.clone()).unwrap_or_else(||t.t("native.update_c1c1009d3f")).into(),
@@ -2319,17 +2510,39 @@ fn paint_queue(ctrl: &mut Controller, ui: &App) {
             cover_loaded:cover.is_some(), cover:cover.unwrap_or_default(),
         }}).collect::<Vec<_>>()
     }else{Vec::new()};
-    ui.set_queue_update_rows(sync_control_rows(ui.get_queue_update_rows(),updates,|a,b|
-        a.id==b.id && a.focus_id==b.focus_id));
+    let old = ui.get_queue_update_rows();
+    let updated = sync_control_rows(old.clone(),updates,|a,b| a.id==b.id && a.focus_id==b.focus_id);
+    if !std::ptr::eq(old.as_any(),updated.as_any()) {ctrl.queue_visible.retain(|key|!key.starts_with("u:"));}
+    ui.set_queue_update_rows(updated);
+    // Admission has no Core task id yet. Render a non-actionable placeholder,
+    // superseded by the first real row even when its RPC reply is still pending.
+    if ctrl.queue_updates {
+        for game in games.iter().filter(|g| ctrl.update_pending(&g.id) && ctrl.active_update(&g.id).is_none()) {
+            rows.push(crate::generated::DownloadRow {
+                id: format!("admission:{}",game.id).into(), state: "admission".into(),
+                heading: t.t_values("ui.update_dfb8b4a", &[("game", &game.title)]).into(),
+                state_label: t.t("ui.preparing_5d1fa38").into(), indeterminate: true,
+                detail: game.store_id.clone().unwrap_or_default().into(),
+                ..Default::default()
+            });
+        }
+    }
+    let mut featured_index = None;
     for (index, task) in tasks.iter().enumerate() {
         if (task.kind.as_deref()==Some("update")) != ctrl.queue_updates {continue;}
+        if history.get(&task.id).is_some_and(|stamp| ctrl.hiding_update(&task.id, stamp)) { continue; }
         let running = task.running();
+        let preparing = ctrl.queue_updates && task.status == "queued" && task.phase == "initializing";
+        let featured = (running || preparing) && featured_index.is_none();
+        if featured { featured_index = Some(rows.len()); }
         let recovering = task.recovered && ctrl.checkpoint_resume_pending(&task.id);
         let paused = task.status == "paused";
         let queued = task.status == "queued";
         let failed = task.status == "failed";
         let active = task.active();
-        let cover = queue_cover(ctrl, task, &games);
+        let cover = if featured || ctrl.queue_visible.contains(&format!("d:{}",task.id)) {
+            featured.then(||queue_banner(ctrl,task,games)).flatten().or_else(||queue_cover(ctrl,task,games))
+        } else { None };
         let complete = task.status == "complete";
         let progress = if complete { Some(100.0) } else { task.progress };
         let detail = if task.destination.is_empty() {task.product_id.clone()}else{format!("{} · {}", task.product_id, task.destination)};
@@ -2346,6 +2559,7 @@ fn paint_queue(ctrl: &mut Controller, ui: &App) {
             "addon-not-started"=>t.t("native.add_on_not_started_select_resume_to_instal_2fd3866d88"),
             "initializing"=>t.t("native.preparing_download_4aed751022"),
             "metadata"=>t.t("native.reading_package_metadata_180907991a"),
+            "downloading" if ctrl.queue_updates => t.t("updates.in_progress"),
             "downloading" if task.msixvc2 => t.t("native.downloading_game_files_b97afc0fe0"),
             "downloading" if task.reused_bytes.is_some()=>t.t("native.updating_files_from_local_data_and_downloa_fd4da9b671"),
             "downloading" if task.kind.as_deref()==Some("content")=>t.t("native.downloading_and_extracting_add_on_files_52063a2fbe"),
@@ -2355,7 +2569,9 @@ fn paint_queue(ctrl: &mut Controller, ui: &App) {
         }};
         if recovering { phase = t.text("Checking saved download…"); }
         if complete {
-            phase = if task.msixvc2 {
+            phase = if ctrl.queue_updates {
+                t.t("native.game_update_complete_9d261f8")
+            } else if task.msixvc2 {
                 t.t("native.installed_launch_unavailable_924ef27e33")
             } else {
                 t.t("message.installation_complete_2cee7aa")
@@ -2365,15 +2581,14 @@ fn paint_queue(ctrl: &mut Controller, ui: &App) {
         if let Some(total) = task.total_bytes.or_else(|| complete.then_some(task.downloaded_bytes).flatten()).filter(|total| *total > 0.0) {
             phase.push_str(&format!(" · {} / {}", snapshot::size_text(task.downloaded_bytes.unwrap_or(0.0)), snapshot::size_text(total)));
         }
-        let breakdown=match (task.reused_bytes,task.network_bytes) {
+        let breakdown=if ctrl.queue_updates { None } else { match (task.reused_bytes,task.network_bytes) {
             (Some(reused),Some(network))=>Some(t.t_values("downloads.reused_and_network",&[("reused",&snapshot::size_text(reused)),("network",&snapshot::size_text(network))])),
             (Some(reused),None)=>Some(format!("{} {}",snapshot::size_text(reused),t.t("native.reused_locally_5e1a45a0f7"))),
             (None,Some(network))=>Some(format!("{} {}",snapshot::size_text(network),t.t("native.downloaded_b7a8a844a6"))),
             (None,None)=>None,
-        };
-        if let Some(breakdown)=breakdown{phase.push_str(&format!(" · {breakdown}"));}
+        }};
         // Retain terminal byte counts, but not the last live speed or ETA.
-        if running && !task.cancelling && !task.control_pending {
+        if running && !task.cancelling && !task.control_pending && !matches!(task.phase.as_str(), "finalizing" | "complete") {
             let measured=task.bytes_per_second;
             let display=measured.map(|n|if n<1024.0 {format!("{n:.0} B/s")} else if n<1024.0*1024.0 {format!("{:.2} KiB/s",n/1024.0)}else{format!("{:.2} MiB/s",n/1048576.0)}).or_else(||task.transfer_rate.clone());
             if let Some(rate)=display {
@@ -2390,6 +2605,8 @@ fn paint_queue(ctrl: &mut Controller, ui: &App) {
                 phase.push_str(&format!(" · {}", localized_eta(&t, &eta)));
             }
         }
+        // Rate and ETA refer to reconstructed bytes above, not network bytes.
+        if let Some(breakdown)=breakdown{phase.push_str(&format!(" · {breakdown}"));}
         let expanded = ctrl.expanded_download.as_deref() == Some(task.id.as_str());
         let mut log = Vec::new();
         if expanded {
@@ -2405,6 +2622,11 @@ fn paint_queue(ctrl: &mut Controller, ui: &App) {
             if log.is_empty() { log.push(t.t("ui.xodus_has_not_emitted_text_output_yet_31c3664")); }
         }
         let row = crate::generated::DownloadRow {
+            featured,
+            state_label: (if preparing { t.t("ui.preparing_5d1fa38") }
+                else if task.recovered { queue_status(&t, "interrupted") }
+                else if running { preview_state(&t, task) }
+                else { queue_status(&t, &task.status) }).into(),
             id: task.id.clone().into(),
             heading: (if task.kind.as_deref() == Some("update") { t.t_values("ui.update_dfb8b4a", &[("game", &task.title)]) } else { task.title.clone() }).into(),
             detail: detail.into(),
@@ -2416,7 +2638,7 @@ fn paint_queue(ctrl: &mut Controller, ui: &App) {
                 }
             }).into(),
             progress: progress.unwrap_or(0.0) as f32,
-            indeterminate: progress.is_none() && running,
+            indeterminate: progress.is_none() && (running || preparing),
             state: (if task.recovered { "recovered" } else { task.status.as_str() }).into(),
             status: phase.clone().into(),
             cover: cover.clone().unwrap_or_default(),
@@ -2451,7 +2673,8 @@ fn paint_queue(ctrl: &mut Controller, ui: &App) {
                 _ if ctrl.install_preview_retry(&task.id) => t.t("ui.try_again_d8b839"),
                 _ => t.t("ui.retry_installation_c427806"),
             }.into(),
-            show_remove: task.terminal() && ctrl.implemented("remove-download"),
+            show_remove: task.terminal() && ctrl.implemented("remove-download") && (!ctrl.queue_updates || history.contains_key(&task.id)
+                || snapshot.items("downloads").iter().any(|row|row.text("id")==Some(&task.id) && row.flag("preTransferHistory")==Some(true))),
             busy: cleanup_busy || task.control_pending,
             pause_id: 5100 + index as i32,
             cancel_id: 5200 + index as i32,
@@ -2464,10 +2687,18 @@ fn paint_queue(ctrl: &mut Controller, ui: &App) {
         };
         rows.push(row);
     }
+    // Keep the original action IDs, and preserve the order of every other row.
+    if let Some(i) = featured_index { rows[..=i].rotate_right(1); }
+    else if ctrl.queue_updates {
+        if let Some(first) = rows.first_mut() { first.featured = first.state == "admission" || first.state == "queued"; }
+    }
     // Progress, speed and log changes must not destroy a pressed Pause button.
     // If the target or meaning changes, cancel the old press instead.
-    ui.set_queue_rows(sync_control_rows(ui.get_queue_rows(),rows,|a,b|
-        a.id==b.id && a.pause_id==b.pause_id && a.paused==b.paused && a.state==b.state));
+    let old = ui.get_queue_rows();
+    let updated = sync_control_rows(old.clone(),rows,|a,b|
+        a.id==b.id && a.pause_id==b.pause_id && a.paused==b.paused && a.state==b.state);
+    if !std::ptr::eq(old.as_any(),updated.as_any()) {ctrl.queue_visible.retain(|key|!key.starts_with("d:"));}
+    ui.set_queue_rows(updated);
 }
 
 fn library_display_name(id: &str, name: Option<&str>, t: &crate::i18n::Lang) -> String {
@@ -2518,6 +2749,19 @@ fn paint_settings(ctrl: &mut Controller, ui: &App) {
     }).collect();
     ui.set_settings_library_locations(sync_control_rows(ui.get_settings_library_locations(),rows,|a,b|
         a.id == b.id && a.path == b.path));
+    ui.set_settings_index_labels(sync_control_rows(ui.get_settings_index_labels(), vec![
+        t.t("settings.index_interface").into(),
+        t.t("native.launcher_22614ace1a").into(),
+        t.t("settings.index_controllers").into(),
+        t.t("settings.index_accounts").into(),
+        t.t("settings.index_offline").into(),
+        t.t("settings.index_backend").into(),
+        t.t("settings.index_runtime").into(),
+        t.t("native.game_libraries_e3ec15545d").into(),
+        t.t("ui.downloads_d5fdc1a").into(),
+        t.t("settings.index_shaders").into(),
+        t.t("native.advanced_9f088dbebd").into(),
+    ], PartialEq::eq));
     ui.set_settings_title(t.t("ui.settings_74a883a").into());
     ui.set_settings_language_options(sync_control_rows(ui.get_settings_language_options(),ctrl.interface_language_options().into_iter().map(|(_,label,_)|label.into()).collect(),PartialEq::eq));
     ui.set_settings_language_enabled(ctrl.supports_setting("interfaceLanguage") && !ctrl.interface_saving());
@@ -2771,7 +3015,6 @@ fn paint_settings(ctrl: &mut Controller, ui: &App) {
     ui.set_settings_shader_title(t.t("ui.shader_cache_d7b5738").into());
     ui.set_settings_shader_detail(t.t("ui.limit_mesa_and_nvidia_driver_caches_per_game_13f5b89").into());
     ui.set_settings_shader_label(t.t("ui.driver_cache_limit_gib_acf77d9").into());
-    ui.set_settings_shader_range_hint(t.t("message.shader_cache_limit_must_be_between_0_25_and_1024_bb31894").into());
     ui.set_settings_save_shader(t.t("ui.save_cache_limit_a1d0333").into());
     ui.set_settings_bandwidth_title(t.t("native.limit_download_speed_947aae8865").into());
     ui.set_settings_bandwidth_detail(t.t("ui.limit_the_combined_game_download_speed_across_al_baea745").into());
@@ -2894,6 +3137,38 @@ fn public_store_price(product: &Json, market: &str) -> (String, bool) {
 
 /// Store (ui-inventory S-04). One visible feed at a time; featured landing plus
 /// its continuation, or the search feed.
+pub(crate) fn move_store_window(ctrl: &mut Controller, ui: &App, old: (usize,usize), new: (usize,usize)) {
+    let rows = ui.get_store_rows();
+    let columns = ui.get_store_columns().max(1) as usize;
+    let visible = new.0..=new.1;
+    for i in (old.0..=old.1).filter(|i| !visible.contains(i)).chain(visible.clone()) {
+        let Some(row) = rows.row_data(i) else { continue };
+        for (j, mut card) in row.cards.iter().enumerate() {
+            let key = ctrl.store_posters.get(i*columns+j).and_then(Option::as_ref)
+                .filter(|_|visible.contains(&i)).map(|url|format!("nexus-thumb:{url}"));
+            let image = key.and_then(|key|ctrl.images().request_shelf(&key));
+            let loaded = image.is_some();
+            let art = image.unwrap_or_default();
+            if card.loaded != loaded || card.art != art {
+                card.loaded = loaded;
+                card.art = art;
+                row.cards.set_row_data(j,card);
+            }
+        }
+    }
+    if !ui.get_store_search_mode() && (old.0 == 0 || new.0 == 0) {
+        for (i,product) in ctrl.store.chart_products().iter().enumerate() {
+            let Some(mut tile) = ui.get_store_featured().row_data(i) else { continue };
+            let (art,cover) = if new.0 == 0 {
+                (ctrl.peek_hero(product.text("heroUrl")), ctrl.peek_art(product.text("squareUrl").or_else(||product.text("posterUrl"))))
+            } else { (None,None) };
+            tile.art = art.unwrap_or_default();
+            tile.cover = cover.unwrap_or_default();
+            ui.get_store_featured().set_row_data(i,tile);
+        }
+    }
+}
+
 fn paint_store(ctrl: &mut Controller, ui: &App) {
     if ctrl.page!="store" || ctrl.detail.open{return;}
     let t = ctrl.lang().clone();
@@ -2903,7 +3178,7 @@ fn paint_store(ctrl: &mut Controller, ui: &App) {
     let collection=ctrl.recent_collection_open;
     ui.set_store_title(if collection{t.text("Recently added to Game Pass")}else{t.t("ui.store_ee7da93")}.into());
     ui.set_store_source(t.t("ui.microsoft_store").into());
-    ui.set_store_featured_title(t.t("ui.featured_c533caf").into());
+    ui.set_store_featured_title(t.t("store.chart_games").into());
     ui.set_store_top_paid_title(t.t("ui.top_paid_games_8040f77").into());
     ui.set_store_loading(if state.searching{t.text("Searching games...")}else{t.t("ui.loading_live_store_collection_20763b0")}.into());
     ui.set_store_try_again(t.t("ui.try_again_d8b839").into());
@@ -2927,34 +3202,32 @@ fn paint_store(ctrl: &mut Controller, ui: &App) {
     let error = if collection {ctrl.gamepass.error.clone()}else if search_mode { state.search_error.clone() } else { state.featured_error.clone().or_else(|| state.browse_error.clone()) }.unwrap_or_default();
     ui.set_store_error(t.text(&error).into());
 
-    // Featured rail = first three products, artwork only (no price).
-    let featured: Vec<Json> = state.featured.as_ref().map(|page| page.items("products").iter().take(3).cloned().collect()).unwrap_or_default();
-    let mut ids = Vec::new();
-    let mut titles = Vec::new();
-    let mut subtitles = Vec::new();
-    let mut art = Vec::new();
-    let mut art_loaded = Vec::new();
+    let featured = state.chart_products();
+    // Keep the selected product across artwork repaints, reordering and detail return.
+    let previous = ui.get_store_featured();
+    let selected = previous.row_data(ui.get_store_featured_index() as usize);
+    let mut tiles = Vec::new();
     let publisher_fallback=t.t("ui.microsoft_store");
     for product in &featured {
-        let image = if search_mode || ctrl.store_art_rows.0>0 {None} else {
-            ctrl.peek_hero(product.text("heroUrl")).or_else(||ctrl.peek_art(product.text("posterUrl")))
+        let (art,cover) = if search_mode || ctrl.store_art_rows.0>0 {(None,None)} else {
+            (ctrl.peek_hero(product.text("heroUrl")), ctrl.peek_art(product.text("squareUrl").or_else(||product.text("posterUrl"))))
         };
-        ids.push(product.text("productId").unwrap_or("").into());
-        titles.push(product.text("title").unwrap_or("").into());
-        let publisher = product.text("publisher").unwrap_or(publisher_fallback.as_str());
-        let support = if product.text("installability") == Some("supported") { t.t("store.verified_pc") } else { t.t("ui.check_package_support_79592da") };
-        subtitles.push(format!("{publisher} · {support}").into());
-        art_loaded.push(image.is_some());
-        art.push(image.unwrap_or_default());
+        let verified = product.text("installability") == Some("supported");
+        tiles.push(crate::generated::FeaturedTile {
+            product_id: product.text("productId").unwrap_or("").into(),
+            title: product.text("title").unwrap_or("").into(),
+            publisher: product.text("publisher").unwrap_or(&publisher_fallback).into(),
+            support: t.t(if verified {"store.verified_pc"} else {"ui.check_package_support_79592da"}).into(),
+            verified,
+            cover: cover.unwrap_or_default(),
+            art: art.unwrap_or_default(),
+        });
     }
-    ui.set_store_featured_ids(sync_control_rows(ui.get_store_featured_ids(), ids, PartialEq::eq));
-    ui.set_store_featured_titles(sync_model(ui.get_store_featured_titles(), titles));
-    ui.set_store_featured_subtitles(sync_model(ui.get_store_featured_subtitles(), subtitles));
-    ui.set_store_featured_art_loaded(sync_model(ui.get_store_featured_art_loaded(), art_loaded));
-    ui.set_store_featured_art(sync_model(ui.get_store_featured_art(), art));
+    let active = selected.and_then(|old| tiles.iter().position(|tile| tile.product_id == old.product_id)).unwrap_or(0);
+    ui.set_store_featured_index(active as i32);
+    ui.set_store_featured(sync_control_rows(previous,tiles,|a,b| a.product_id == b.product_id));
 
-    // Grid rows: search results, or the featured landing after its first three
-    // tiles continued by the browse collection (deduplicated by product id).
+    // The landing grid skips only the selected chart products, not Home's first three.
     let products: Vec<Json> = ctrl.store_grid_products().into_iter().cloned().collect();
     let page = if state.search.is_some() { state.search.clone() } else { state.browse.clone() };
     let has_more = if collection {false}else if search_mode { state.search.as_ref().is_some_and(|page| page.bool_or("hasMore", false) && page.text("cursor").is_some()) } else { state.browse.as_ref().is_some_and(|page| page.bool_or("hasMore", false)) };
@@ -2964,12 +3237,14 @@ fn paint_store(ctrl: &mut Controller, ui: &App) {
     let content_width = ui.get_rendered_width() - if ui.get_narrow_sidebar() { 82.0 } else { 242.0 };
     let window_width = ui.get_rendered_width();
     let inset = if window_width <= 820.0 { 20.0 } else if window_width <= 1100.0 { 28.0 } else { 38.0 };
-    let columns = (content_width - 2.0 * inset + 13.0) / (175.0 + 13.0);
+    // Keep the gap in sync with StorePage.card-gap; Slint uses these same rows for artwork.
+    let columns = (content_width - 2.0 * inset + 24.0) / (214.0 + 24.0);
     ui.set_store_columns((columns.floor() as i32).clamp(1, 8));
 
-    let installed: Vec<String> = snapshot::games(&snapshot).into_iter()
-        .flat_map(|game| [game.store_id, game.offer_product_id]).flatten().map(|id| id.to_uppercase()).collect();
-    let queued: Vec<String> = snapshot::downloads(&snapshot)
+    ctrl.store_posters = products.iter().map(|p| p.text("posterUrl").filter(|url| !url.is_empty()).map(str::to_owned)).collect();
+    let installed: std::collections::HashSet<String> = ctrl.local_games().games.iter()
+        .flat_map(|game| [game.store_id.as_ref(), game.offer_product_id.as_ref()]).flatten().map(|id| id.to_uppercase()).collect();
+    let queued: std::collections::HashSet<String> = snapshot::active_downloads(&snapshot)
         .into_iter()
         .filter(|task| task.active())
         .map(|task| task.product_id.to_uppercase())
@@ -2982,13 +3257,7 @@ fn paint_store(ctrl: &mut Controller, ui: &App) {
             product.text("posterUrl").filter(|url|!url.is_empty()).and_then(|url|ctrl.images().request_shelf(&format!("nexus-thumb:{url}")))
         } else {None};
         let (price, usd) = public_store_price(product, &settings.market);
-        let mut price_line = if price.is_empty() { t.t("ui.price_unavailable_6a9e657") } else { price };
-        if usd {
-            price_line.push_str(&format!(" · {}", t.t("store.us_price_short")));
-        }
-        if let Some(included) = product.text("includedWith") {
-            price_line.push_str(&format!(" · {included}"));
-        }
+        let price_line = if !collection && price.is_empty() { t.t("ui.price_unavailable_6a9e657") } else { price };
         let installability = product.text("installability").unwrap_or("unknown");
         let base=ctrl.subscription_base(id);
         let is_installed = installed.contains(&id.to_uppercase()) || base.is_some_and(|base|installed.contains(&base.to_uppercase()));
@@ -3023,9 +3292,13 @@ fn paint_store(ctrl: &mut Controller, ui: &App) {
         };
         rows.push(crate::generated::CatalogCard {
             product_id: id.into(),
+            action_target: if store_page { id } else { base.unwrap_or(id) }.into(),
             title: product.text("title").unwrap_or("").into(),
             publisher: product.text("publisher").unwrap_or(id).into(),
             price: price_line.into(),
+            price_note: if usd { t.t("store.us_price_short").into() } else { Default::default() },
+            included_with: product.text("includedWith").unwrap_or_default().into(),
+            installed: !store_page && is_installed,
             support: if installability == "supported" { "PC".into() } else if installability == "unsupported" { t.t("ui.unsupported_5432465").to_uppercase().into() } else { Default::default() },
             support_tone: if installability == "supported" { "ok".into() } else { "warn".into() },
             art: image.clone().unwrap_or_default(),
@@ -3041,11 +3314,26 @@ fn paint_store(ctrl: &mut Controller, ui: &App) {
     }
     // Wrap into typed rows of `columns` cards: Slint GridLayout does not wrap.
     let columns = ui.get_store_columns().max(1) as usize;
+    // Never let Accept on a focused external link turn into an install
+    // preview (or vice versa). Keep focus on the same game instead.
+    if ctrl.focused >= 3400 {
+        let old = ui.get_store_rows().iter().find_map(|row|
+            row.cards.iter().find(|card| card.action_id == ctrl.focused));
+        if let Some(old) = old {
+            if rows.iter().find(|card| card.product_id == old.product_id)
+                .is_some_and(|card| card.install_action != old.install_action
+                    || card.action_target != old.action_target || card.action != old.action
+                    || (card.action_enabled && !card.busy) != (old.action_enabled && !old.busy)) {
+                // prepare_input_frame resolves the old card by product ID after reordering.
+                ctrl.focused = old.focus_id;
+            }
+        }
+    }
     let mut grouped: Vec<crate::generated::CatalogRow> = Vec::new();
     for (index, chunk) in rows.chunks(columns).enumerate() {
         let previous=ui.get_store_rows().row_data(index).map(|row|row.cards).unwrap_or_default();
         grouped.push(crate::generated::CatalogRow { index: index as i32, cards: sync_control_rows(previous,chunk.to_vec(),|a,b|
-            a.product_id == b.product_id && a.install_action == b.install_action && a.verify == b.verify
+            a.product_id == b.product_id && a.action_target == b.action_target && a.install_action == b.install_action && a.verify == b.verify
                 && a.focus_id == b.focus_id && a.action_id == b.action_id) });
     }
     ui.set_store_rows(sync_model(ui.get_store_rows(), grouped));
@@ -3054,13 +3342,10 @@ fn paint_store(ctrl: &mut Controller, ui: &App) {
     // Store page content counters (actual window models, not test scaffolding).
     eprintln!(
         "[nexus-store] featured={} grid={} art_ready={}/{}",
-        slint::Model::row_count(&ui.get_store_featured_ids()),
+        ui.get_store_featured().row_count(),
         slint::Model::row_count(&ui.get_store_rows()),
-        {
-            let art = ui.get_store_featured_art_loaded();
-            (0..slint::Model::row_count(&art)).filter(|index| slint::Model::row_data(&art, *index).unwrap_or(false)).count()
-        },
-        slint::Model::row_count(&ui.get_store_featured_art_loaded()),
+        ui.get_store_featured().iter().filter(|tile| tile.art.size().width > 0 || tile.cover.size().width > 0).count(),
+        ui.get_store_featured().row_count(),
     );
     let _ = page;
 }
@@ -3076,18 +3361,47 @@ fn controller_help(t: &crate::i18n::Lang, key: &str) -> String {
 /// Overlays: menu, dialog, select picker.
 fn paint_overlays(ctrl: &mut Controller, ui: &App) {
     let t = ctrl.lang().clone();
-    match &ctrl.menu {
+    let detail_menu = ctrl.manage_menu_open && ctrl.detail.open && ctrl.menu.is_none();
+    ui.set_detail_manage_open(detail_menu);
+    let game = match &ctrl.menu {
         Some(menu) => {
             let surface = if menu.social_owner.is_some() { "social" } else { "library" };
             let items = menu.items.iter().map(|item| item.row(surface,&menu.game_id)).collect();
             ui.set_menu_items(sync_control_rows(ui.get_menu_items(),items,|a,b| a.key == b.key));
             ui.set_menu_x(menu.x);
             ui.set_menu_y(menu.y);
-            ui.set_menu_open(true);
+            (surface == "library" && menu.items.iter().take(2).map(|item| item.action.as_str()).eq(["settings", "content"]))
+                .then(|| snapshot::game(ctrl.snapshot(), &menu.game_id)).flatten()
         }
-        None => ui.set_menu_open(false),
+        None if detail_menu => {
+            let items = ctrl.manage_menu_items();
+            ui.set_menu_items(sync_control_rows(ui.get_menu_items(),items,|a,b| a.key == b.key));
+            ui.set_menu_x(ctrl.manage_menu_anchor.0);
+            ui.set_menu_y(ctrl.manage_menu_anchor.1);
+            snapshot::game(ctrl.snapshot(), &ctrl.detail.id)
+        }
+        None => None,
+    };
+    ui.set_game_popup(game.is_some() || detail_menu);
+    if let Some(game) = game {
+        ui.set_popup_title(game.title.as_str().into());
+        ui.set_popup_status(if game.ready() { t.t("ui.installed_f8b32f4").into() } else { Default::default() });
+        ui.set_popup_cover(popup_cover(ctrl, &game).unwrap_or_default());
+    } else if detail_menu {
+        // Entitled catalog detail may offer only the Store page, without a local game.
+        ui.set_popup_title(ui.get_detail_title());
+        ui.set_popup_status(Default::default());
+        ui.set_popup_cover(Default::default());
     }
+    ui.set_menu_open(ctrl.menu.is_some() || detail_menu);
     ui.set_dialog_game_settings(ctrl.game_settings.is_some());
+    if ctrl.game_settings.is_some() {
+        let poster = ctrl.dialog.as_ref().filter(|d| d.kind == "game-settings")
+            .and_then(|d| snapshot::game(ctrl.snapshot(), &d.target))
+            .and_then(|game| ctrl.installed_cover(&game, true).map(str::to_owned)
+                .or_else(|| ctrl.recent_hero(&game, false)));
+        ui.set_game_settings_poster(ctrl.peek_hero(poster.as_deref()).unwrap_or_default());
+    }
     if let Some(draft) = &ctrl.game_settings {
         ui.set_game_settings_name(draft.title.clone().into());
         let cloud_disable_supported=ctrl.game_cloud_disable_supported(&draft.runtime);
@@ -3169,22 +3483,62 @@ fn paint_overlays(ctrl: &mut Controller, ui: &App) {
     let active_component = paint_component_checklist(ui, ctrl, &t);
     match &ctrl.dialog {
         Some(dialog) => {
-            ui.set_dialog_title(dialog.title.clone().into());
+            let runtime=ctrl.snapshot().child("runtimeImport").filter(|v|dialog.kind=="runtime-import-running" && v.text("requestId")==Some(dialog.target.as_str()));
+            let cleanup=runtime.is_some_and(|v|v.flag("cleanup")==Some(true));
+            ui.set_dialog_title(if cleanup {t.t("native.runtime_installed_4e5f5a2b75")} else {dialog.title.clone()}.into());
             let detail = if dialog.kind == "component-update-running" {
                 active_component.or_else(|| ctrl.component_update_phase(&dialog.target).map(|phase| t.text(&phase))).unwrap_or_else(|| dialog.detail.clone())
             } else if dialog.kind == "vc-running" {
                 ctrl.vc_phase(&dialog.target).unwrap_or_else(|| dialog.detail.clone())
             } else if dialog.kind=="runtime-import-running"{
-                ctrl.snapshot().child("runtimeImport").filter(|v|v.text("requestId")==Some(dialog.target.as_str())).and_then(|v|v.text("phase")).map(|p|t.text(p)).unwrap_or_else(||dialog.detail.clone())
+                runtime.and_then(|v|v.text("phase")).map(|p|t.text(p)).unwrap_or_else(||dialog.detail.clone())
             } else { dialog.detail.clone() };
-            ui.set_dialog_detail(detail.into());
+            // Present the captured title, never the currently selected game. Keep
+            // the entire message if a future confirmation uses different copy.
+            let vc = (dialog.kind == "vc-confirm").then(|| t.t("native.download_and_install_the_verified_microsof_997277e424"));
+            let subject = vc.as_ref().and_then(|body| detail.strip_suffix(body.as_str()))
+                .and_then(|prefix| prefix.strip_suffix("\n\n")).filter(|name| !name.is_empty());
+            ui.set_dialog_subject(subject.unwrap_or_default().into());
+            ui.set_dialog_detail(if subject.is_some() { vc.unwrap_or(detail) } else { detail }.into());
+            ui.set_dialog_symbol(match dialog.kind.as_str() {
+                "vc-confirm" => "vc",
+                "vc-running" | "battleye-install-confirm" => "package",
+                "cancel-download" | "quit-active-download" => "warning",
+                "saved-use-confirm" | "saved-forget-confirm" | "saved-player-use" | "saved-player-forget"
+                | "player-signout-confirm" | "signout-confirm" | "offline-confirm" => "account",
+                "component-update-preview" | "component-update-running" | "component-update-result" | "component-restart"
+                | "game-update-loading" | "game-update-info" | "game-update-confirm" => "update",
+                "diagnostic-report" | "backend-diagnostics" => "diagnostic",
+                "runtime-import-confirm" | "runtime-import-running" | "runtime-import-result"
+                | "runtime-update-confirm" | "runtime-rollback-confirm" | "parity-review" => "runtime",
+                "save-import-running" | "save-import-result" => "folder",
+                "cloud-compare-info" | "cloud-launch-review" => "cloud",
+                _ => "",
+            }.into());
             ui.set_dialog_scroll_detail(matches!(dialog.kind.as_str(), "package-preview" | "component-update-result" | "component-restart" | "backend-package-check" | "diagnostic-report" | "backend-diagnostics" | "runtime-import-confirm" | "runtime-import-result"));
             ui.set_dialog_log_style(matches!(dialog.kind.as_str(),"diagnostic-report"|"backend-diagnostics"));
-            ui.set_dialog_cancel(dialog.cancel.clone().into());
+            ui.set_dialog_cancel(if runtime.is_some_and(|v|v.flag("stopping")==Some(true)) {t.t("native.cancelling_20d55e8c33")}
+                else if cleanup {t.t("ui.stop_cae7d57")} else {dialog.cancel.clone()}.into());
             ui.set_dialog_confirm(dialog.confirm.clone().unwrap_or_else(|| t.t("ui.save_1509f56")).into());
             ui.set_dialog_danger(dialog.danger.clone().unwrap_or_default().into());
             ui.set_dialog_show_cancel(true);
             ui.set_dialog_show_confirm(dialog.confirm.is_some());
+            let removal = matches!(dialog.kind.as_str(), "remove" | "delete-files-confirm");
+            ui.set_dialog_game_removal(removal);
+            if removal {
+                ui.set_removal_title(ctrl.removal_entry.0.clone().into());
+                ui.set_removal_path(ctrl.removal_entry.1.clone().into());
+                ui.set_removal_folder_label(t.t("native.installation_folder_adb878c9b0").into());
+                ui.set_removal_safe_note(t.t("native.only_the_library_entry_will_be_removed_gam_cd41a1e6b7").into());
+                let warning = if dialog.kind == "delete-files-confirm" && !dialog.busy && dialog.confirm.is_none() {
+                    dialog.detail.clone()
+                } else if dialog.kind == "remove" && dialog.danger.is_none() {
+                    t.t("native.this_folder_could_not_be_verified_for_safe_0e2168afa1")
+                } else {
+                    t.t("native.the_installation_folder_and_its_verified_c_341a752634")
+                };
+                ui.set_removal_warning(warning.into());
+            }
             ui.set_dialog_confirm_danger(dialog.kind == "delete-files-confirm");
             let deletion_checkbox=dialog.kind=="cancel-download" && dialog.danger.is_some();
             ui.set_dialog_delete_check_label(if deletion_checkbox {t.t("native.permanently_delete_this_incomplete_install_aec7847ea0").into()}else{Default::default()});
@@ -3202,6 +3556,7 @@ fn paint_overlays(ctrl: &mut Controller, ui: &App) {
             ui.set_dialog_import_path(manual_import);
             ui.set_dialog_confirm_enabled(!dialog.busy && (dialog.kind!="diagnostic-report"||ctrl.diagnostic_report_content_valid()) && (!manual_import || ctrl.import_path_valid())
                 && ctrl.game_settings.as_ref().is_none_or(|draft| !draft.title.trim().is_empty() && ctrl.companion_note.is_empty()));
+            ui.set_dialog_steam(matches!(dialog.kind.as_str(), "steam-preparing" | "steam-running"));
             // A VC++ operation can be cancelled, not dismissed while its prefix is owned.
             ui.set_dialog_busy(if dialog.kind=="vc-running"{!ctrl.can_cancel_vc()}else if matches!(dialog.kind.as_str(),"steam-preparing"|"steam-running"){!ctrl.can_cancel_steam()}else if dialog.kind=="runtime-import-running"{!ctrl.can_cancel_runtime_import()}else if dialog.kind=="save-import-running"{!ctrl.can_cancel_save_import()}else{dialog.busy});
             ui.set_dialog_open(!content_open);
@@ -3210,7 +3565,22 @@ fn paint_overlays(ctrl: &mut Controller, ui: &App) {
     }
     ui.set_install_content_open(content_open);
     ui.set_install_location_step(location_step);
-    if !content_open || !location_step { ui.set_install_library_dropdown_open(false); }
+    if content_open {
+        ui.set_install_content_label(t.t("install.content").into());
+        ui.set_install_location_label(t.text("Game library").into());
+        if let Some((plan,content,_))=ctrl.install_content_selection() {
+            let id=plan.text("rootProductId").unwrap_or("");
+            let choice=plan.items("choices").iter().find(|r|r.text("contentId")==Some(content));
+            ui.set_install_game(choice.and_then(|r|r.text("title")).or_else(||plan.text("title")).unwrap_or("").into());
+            let art=if !id.is_empty() && ctrl.detail.open && ctrl.detail.product_id.eq_ignore_ascii_case(id) && ui.get_detail_hero_loaded() {
+                Some(ui.get_detail_hero())
+            } else {
+                ui.get_library_rows().iter().find_map(|r|r.cards.iter().find(|c|c.product && c.loaded && c.key.eq_ignore_ascii_case(id)).map(|c|c.art))
+                    .or_else(||ui.get_store_rows().iter().find_map(|r|r.cards.iter().find(|c|c.loaded && c.product_id.eq_ignore_ascii_case(id)).map(|c|c.art)))
+            };
+            ui.set_install_art(art.unwrap_or_default());
+        }
+    }
     if let Some((plan,content,selected))=ctrl.install_content_selection().filter(|_|content_open&&!location_step) {
         let mut rows=Vec::new();
         let package_sizes=|row:&Json| {
@@ -3232,6 +3602,7 @@ fn paint_overlays(ctrl: &mut Controller, ui: &App) {
                 }
             }
         }
+        ui.set_install_base_count(if choices.len()==1 {1} else {rows.len() as i32});
         if let Some(base)=choices.iter().find(|r|r.text("contentId")==Some(content)) {
             if choices.len()==1 {
                 let base_title=base.text("title").map(str::to_owned).unwrap_or_else(||t.t("ui.base_game"));
@@ -3279,7 +3650,6 @@ fn paint_overlays(ctrl: &mut Controller, ui: &App) {
             }
         }
         ui.set_install_content_items(sync_model(ui.get_install_content_items(),rows));
-        ui.set_install_location_label(t.text("Game library").into());
         ui.set_install_location_name(location_name.into());
         ui.set_install_location_detail(location_detail.into());
         if !ui.get_dialog_show_confirm() {ui.set_dialog_confirm(t.t("ui.install_569ca49").into());}
@@ -3298,15 +3668,16 @@ fn paint_overlays(ctrl: &mut Controller, ui: &App) {
                     label: label.clone().into(),
                     detail: Default::default(),
                     checked: *checked,
-                    enabled: !key.starts_with(':') || (picker.kind=="diagnostic-game" && key==":none"),
-                    focus_id: if key.starts_with(':') && picker.kind != "diagnostic-game" { 0 } else { 4100 + index as i32 },
+                    enabled: picker.enabled(key),
+                    focus_id: if picker.enabled(key) { 4100 + index as i32 } else { 0 },
                 })
                 .collect();
-            if !ui.get_picker_open() {
+            if !ui.get_picker_open() || ui.get_picker_options().row_count() == 0 {
                 let initial = options.iter().find(|option| option.enabled && option.checked)
                     .or_else(|| options.iter().find(|option| option.enabled));
                 ui.set_picker_focus_id(initial.map_or(4099, |option| option.focus_id));
             }
+            ui.set_picker_steam(picker.kind.starts_with("steam-target:"));
             ui.set_picker_title(picker.title.clone().into());
             ui.set_picker_options(sync_control_rows(ui.get_picker_options(),options,|a,b| a.scope == b.scope && a.key == b.key));
             ui.set_picker_cancel(t.t("ui.cancel_19766ed").into());
@@ -3316,13 +3687,195 @@ fn paint_overlays(ctrl: &mut Controller, ui: &App) {
     }
 }
 
+/// The software backend otherwise blends the same image, tint and three
+/// gradients on every scroll. Cache one opaque, already blurred backdrop.
+pub(crate) struct Ambient {
+    source: slint::Image,
+    flat: slint::Image,
+    size: (u32, u32),
+}
+impl Ambient {
+    fn tinted_pixel(p: slint::Rgba8Pixel, fade: f32) -> slint::Rgb8Pixel {
+        // Keep some of the artwork's colour without letting vivid covers overpower the ambient tint.
+        let luma = 0.2126 * p.r as f32 + 0.7152 * p.g as f32 + 0.0722 * p.b as f32;
+        let art = 0.09 * (p.a as f32 / 255.);
+        let channel = |base: f32, tint: f32, value: u8| {
+            let muted = luma + 0.32 * (value as f32 - luma);
+            (base + fade * (0.32 * (tint - base) + art * (muted - base))).round() as u8
+        };
+        slint::Rgb8Pixel::new(channel(16., 52., p.r), channel(18., 119., p.g), channel(21., 76., p.b))
+    }
+
+    fn compose(ctrl: &mut Controller, ui: &App, source: slint::Image) -> Option<slint::Image> {
+        let w = (ui.get_rendered_width() - if ui.get_narrow_sidebar() {82.} else {242.}).max(1.);
+        let h = ui.get_rendered_height().max(1.);
+        // The input blur is at most 640px. Match the window aspect, not the
+        // artwork aspect, so the fades stay anchored at 49% and 58%.
+        let scale = (800. / w.max(h)).min(1.);
+        let (width, height) = ((w*scale).round().max(1.) as u32, (h*scale).round().max(1.) as u32);
+        if let Some(cache) = &ctrl.ambient_cache {
+            if cache.size == (width,height) && (cache.source == source
+                || (cache.source.size().width == 0 && source.size().width == 0)) { return Some(cache.flat.clone()); }
+        }
+        // A profile may open before any artwork arrives. Cache a tint-only backdrop then.
+        let pixels = if source.size().width == 0 { slint::SharedPixelBuffer::new(1, 1) } else { source.to_rgba8()? };
+        let flat = slint::Image::from_rgb8(Self::render(pixels, width, height)?);
+        ctrl.ambient_cache = Some(Self { source, flat:flat.clone(), size:(width,height) });
+        Some(flat)
+    }
+
+    // The drawer is 440 logical pixels wide with a 1px border. Render only
+    // on a cache miss, from the existing blur or a tint-only fallback.
+    fn shelf(cache: &mut Option<Self>, source: slint::Image) -> slint::Image {
+        // Slint's empty Image compares unequal even to another empty Image.
+        if let Some(hit) = cache.as_ref().filter(|hit| hit.source == source
+            || (hit.source.size().width == 0 && source.size().width == 0)) {
+            return hit.flat.clone();
+        }
+        let width = 438;
+        let height = 800;
+        let rgb = source.to_rgba8().and_then(|src| Self::render(src, width, height))
+            .unwrap_or_else(|| Self::render(slint::SharedPixelBuffer::new(1, 1), width, height).unwrap());
+        // Software clipping alone does not round an image. Bake the top
+        // corners into a fixed-height cap; Slint stretches only the body.
+        let mut dst = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(width, rgb.height());
+        for (i, (out, p)) in dst.make_mut_slice().iter_mut().zip(rgb.as_slice()).enumerate() {
+            let x = i as u32 % width;
+            let y = i as u32 / width;
+            let dx = (22.5 - x.min(width - 1 - x) as f32).max(0.);
+            let dy = (22.5 - y as f32).max(0.);
+            let alpha = if dx > 0. && dy > 0. { (23.5 - dx.hypot(dy)).clamp(0., 1.) } else { 1. };
+            *out = slint::Rgba8Pixel::new(p.r, p.g, p.b, (255. * alpha).round() as u8);
+        }
+        let flat = slint::Image::from_rgba8(dst);
+        *cache = Some(Self { source, flat: flat.clone(), size: (width,height) });
+        flat
+    }
+
+    fn render(src: slint::SharedPixelBuffer<slint::Rgba8Pixel>, width: u32, height: u32)
+        -> Option<slint::SharedPixelBuffer<slint::Rgb8Pixel>> {
+        let (sw,sh) = (src.width() as f32, src.height() as f32);
+        if sw == 0. || sh == 0. {return None;}
+        let step = (sw / width as f32).min(sh / height as f32);
+        let sample = |i:u32, span:u32, pixels:f32| ((pixels + (2.*i as f32+1.-span as f32)*step)*0.5).clamp(0.,pixels-1.) as usize;
+        let columns: Vec<_> = (0..width).map(|x| {
+            let edge = (x.min(width-1-x) as f32+0.5)/(width as f32*0.49);
+            (sample(x,width,sw), 1. - (218./255.)*(1.-edge).max(0.))
+        }).collect();
+        let rows = (height as f32 * 0.58).ceil() as u32;
+        let mut dst = slint::SharedPixelBuffer::<slint::Rgb8Pixel>::new(width,rows);
+        for (y,line) in dst.make_mut_slice().chunks_exact_mut(width as usize).enumerate() {
+            let offset = sample(y as u32,height,sh) * src.width() as usize;
+            let fade = (239./255.)*(1.-(y as f32+0.5)/rows as f32);
+            for (pixel,&(x,side)) in line.iter_mut().zip(&columns) {
+                *pixel = Self::tinted_pixel(src.as_slice()[offset+x], side * fade);
+            }
+        }
+        Some(dst)
+    }
+}
+
+#[test]
+fn ambient_shelf_reuses_pixels_and_rounds_only_the_top() {
+    let mut cache = None;
+    let fallback = Ambient::shelf(&mut cache, Default::default());
+    assert!(fallback == Ambient::shelf(&mut cache, Default::default()));
+    let img = fallback.to_rgba8().unwrap();
+    let pixels = img.as_slice();
+    assert_eq!((pixels[0].a, pixels[437].a, pixels[219].a), (0,0,255));
+    assert!(pixels[219].g > pixels[219].r && pixels[219].g > pixels[23].g);
+    assert_eq!(*pixels.last().unwrap(), slint::Rgba8Pixel::new(16,18,21,255));
+    let art = slint::Image::from_rgb8(slint::SharedPixelBuffer::new(2, 2));
+    let next = Ambient::shelf(&mut cache, art.clone());
+    assert!(fallback != next);
+    assert!(next == Ambient::shelf(&mut cache, art));
+}
+
+#[test]
+fn ambient_mutes_saturated_covers_and_fades_to_canvas() {
+    use slint::{Rgb8Pixel as Rgb, Rgba8Pixel as Rgba};
+    let mix = Ambient::tinted_pixel;
+    assert_eq!(mix(Rgba::new(255, 0, 0, 255), 1.), Rgb::new(37, 52, 40));
+    assert_eq!(mix(Rgba::new(0, 0, 255, 255), 1.), Rgb::new(27, 50, 45));
+    assert_eq!(mix(Rgba::new(0, 255, 0, 0), 1.), Rgb::new(28, 50, 39));
+    assert_eq!(mix(Rgba::new(255, 255, 255, 255), 0.), Rgb::new(16, 18, 21));
+}
+
+pub(crate) struct LibrarySource {
+    slot: String,
+    cover: Option<String>,
+    alternate: Option<String>,
+    product: Option<String>,
+    // Keep the ID even after the metadata reply so the next batch cannot
+    // evict a visible texture's only source and request it again forever.
+    needs_metadata: bool,
+}
+impl LibrarySource {
+    pub(crate) fn metadata_product(&self) -> Option<&String> {
+        self.product.as_ref().filter(|_| self.needs_metadata)
+    }
+}
+
+/// A viewport move changes textures, never the order, targets or input
+/// generation. Release departing rows so scrolling can't bypass the LRU.
+pub(crate) fn move_library_window(ctrl:&mut Controller, ui:&App, old:(usize,usize), new:(usize,usize)) {
+    let rows = ui.get_library_rows();
+    let columns = ui.get_library_columns().max(1) as usize;
+    let mut sources = std::mem::take(&mut ctrl.library_sources);
+    let scope = std::mem::take(&mut ctrl.library_art_scope);
+    let visible = new.0..=new.1;
+    if old != new && !ctrl.notifications_open {
+        let urls = |(first, last): (usize,usize)| sources.iter().skip(first * columns)
+            .take((last + 1 - first) * columns).flat_map(|s| [s.cover.as_deref(), s.alternate.as_deref()].into_iter().flatten());
+        let mut departed: std::collections::HashSet<_> = urls(old).collect();
+        for url in urls(new) { departed.remove(url); }
+        ctrl.images().release_waiting_thumbs(&departed);
+    }
+    // Both endpoints are normally overscan. Give the middle (on-screen)
+    // rows first claim on the bounded queue after a large jump.
+    let order = (new.0+1..new.1).chain(std::iter::once(new.0)).chain((new.1 != new.0).then_some(new.1));
+    for i in (old.0..=old.1).filter(|i| !visible.contains(i)).chain(order) {
+        let Some(row) = rows.row_data(i) else { continue };
+        for (j, mut card) in row.cards.iter().enumerate() {
+            let Some(source) = sources.get_mut(i * columns + j) else {continue};
+            let image = if visible.contains(&i) {library_art(ctrl,&scope,source)} else {None};
+            let loaded = image.is_some();
+            let art = image.unwrap_or_default();
+            if card.loaded != loaded || card.art != art {
+                card.loaded = loaded;
+                card.art = art;
+                row.cards.set_row_data(j,card);
+            }
+        }
+    }
+    ctrl.library_sources = sources;
+    ctrl.library_art_scope = scope;
+}
+
 /// One Library card's artwork for the current account/market scope. A card
 /// keeps its own previously ready texture while a changed preferred source
-/// loads, and rows outside the viewport window only display artwork that is
-/// already decoded, so they never queue offscreen fetches.
-fn library_art(ctrl:&mut Controller,scope:&str,slot:&str,url:Option<&str>,visible:bool)->Option<slint::Image>{
-    let key=url.filter(|url|!url.is_empty()).map(|url|format!("nexus-thumb:{url}"));
-    if visible {ctrl.images().slot_art(slot,scope,key.as_deref(),true)} else {ctrl.images().slot_peek(slot,scope,key.as_deref())}
+/// loads. Offscreen rows must not hold or touch LRU entries.
+fn library_art(ctrl: &mut Controller, scope: &str, source: &mut LibrarySource) -> Option<slint::Image> {
+    let Some(url) = source.cover.as_deref() else {
+        return ctrl.images().slot_peek(&source.slot, scope, None);
+    };
+    let key = format!("nexus-thumb:{url}");
+    let image = ctrl.images().slot_art(&source.slot, scope, Some(&key), true);
+    let failed = ctrl.images().failed(&key);
+    if image.is_some() && !failed { return image; }
+    if source.alternate.is_none() {
+        if let Some(id) = source.product.as_deref() {
+            source.alternate = ctrl.library_alternate(id, url).map(str::to_owned);
+            if failed && source.alternate.is_none() { ctrl.lookup_failed_library_cover(id); }
+            source.needs_metadata |= failed || source.alternate.is_some();
+        }
+    }
+    let Some(other) = source.alternate.as_deref() else { return image; };
+    let other = format!("nexus-thumb:{other}");
+    // Reuse an already decoded sibling while pending. Do not double the
+    // request load: only start an alternate fetch after a terminal failure.
+    if failed { ctrl.images().slot_art(&source.slot, scope, Some(&other), true) }
+    else { ctrl.images().slot_peek(&source.slot, scope, Some(&other)) }
 }
 
 /// Library page (ui-inventory S-03). Views merge the installed snapshot games
@@ -3339,7 +3892,24 @@ fn paint_library(ctrl: &mut Controller, ui: &App, snapshot: &Json, games: &[Game
         auth.player.as_deref().or(auth.username.as_deref()).unwrap_or_default()
     );
 
+    ui.set_library_scope(if state.recent { 1 } else if state.play_state == "installed" { 0 } else { 2 });
+    ui.set_library_access(match state.kind.as_str() { "all" => 0, "owned" => 1, "gamepass" => 2, _ => 3 });
+    ui.set_library_tabs(sync_control_rows(ui.get_library_tabs(), vec![t.t("ui.installed_f8b32f4").into(), t.t("native.recently_played_452ec9f553").into(), t.t("library.my_games").into()], PartialEq::eq));
+    ui.set_library_chips(sync_control_rows(ui.get_library_chips(), vec![t.t("native.all_a52ace420f").into(), t.t("ui.owned_17b760c").into(), t.t("ui.game_pass_5c83b40").into()], PartialEq::eq));
+    ui.set_library_expanded(state.expanded);
+    ui.set_library_compact(state.compact);
+    let order = state.effective_title_order();
+    ui.set_library_alphabetical(order.is_some());
+    ui.set_library_filters_label(t.t("library.filters").into());
+    ui.set_library_large_label(t.t("library.large").into());
+    ui.set_library_compact_label(t.t("library.compact").into());
+    ui.set_library_order_label(t.t(match order {
+        Some(TitleOrder::Ascending) => "library.alphabetical",
+        Some(TitleOrder::Descending) => "library.reverse_alphabetical",
+        None => "ui.sort_bec6903",
+    }).into());
     ui.set_library_title(t.t("ui.my_library_d931dba").into());
+    ui.set_library_manage_label(t.t("ui.manage_game_549ca46").into());
     ui.set_library_check_updates(t.t("ui.check_game_updates_11270a1").into());
     ui.set_library_stop_updates(if ctrl.game_update_stopping() { t.text("Stopping check…") } else { t.t("library.stop_update_check") }.into());
     ui.set_library_import_game(t.t("ui.import_game_692bcb8").into());
@@ -3366,7 +3936,7 @@ fn paint_library(ctrl: &mut Controller, ui: &App, snapshot: &Json, games: &[Game
     ui.set_library_access_value(kind_label.into());
     ui.set_library_play_label(t.t("ui.play_state_6f423d1").into());
     ui.set_library_play_value(play_label.into());
-    ui.set_library_show_sort(state.kind == "gamepass");
+    ui.set_library_show_sort(!state.recent && state.kind == "gamepass" && state.expanded);
     ui.set_library_sort_label(t.t("ui.sort_bec6903").into());
     ui.set_library_sort_value(if state.sort.as_deref() == Some("recent-gamepass") { t.t("ui.recently_added_to_game_pass_0c69d8c") } else { t.t("ui.default_order_f44484d") }.into());
     ui.set_library_search_label(t.t("ui.search_49c266b").into());
@@ -3376,9 +3946,11 @@ fn paint_library(ctrl: &mut Controller, ui: &App, snapshot: &Json, games: &[Game
     let available = ctrl.library_available();
     let current = ctrl.library_page_current();
     let deferred = current && state.refresh_after_install;
-    ui.set_library_refresh_enabled(available && !state.loading && !deferred);
-    ui.set_library_refresh_busy(state.loading);
-    ui.set_library_busy(state.loading);
+    // A previous account's request must not mask local rows after sign-out.
+    let loading = current && state.loading;
+    ui.set_library_refresh_enabled(available && !loading && !deferred);
+    ui.set_library_refresh_busy(loading);
+    ui.set_library_busy(loading);
     ui.set_library_unavailable_note(
         if !available {
             if auth.running {
@@ -3412,33 +3984,47 @@ fn paint_library(ctrl: &mut Controller, ui: &App, snapshot: &Json, games: &[Game
     ui.set_library_load_more(t.t("ui.load_more_games_e0e4528").into());
     ui.set_library_loading_games(t.t("ui.loading_games_578df84").into());
     ui.set_library_searching_games(t.t("ui.searching_all_library_games_69f22cc").into());
-    ui.set_library_has_more(!deferred && state.play_state != "installed" && page.and_then(|page| page.text("cursor")).is_some());
+    ui.set_library_has_more(!state.recent && !deferred && state.play_state != "installed" && page.and_then(|page| page.text("cursor")).is_some());
     let matches_title = crate::domain::util::library_title_filter(&state.query);
     let searching = ctrl.library_searching();
     ui.set_library_searching(searching);
     let page_width = ui.get_rendered_width();
     let content_width = page_width - if ui.get_narrow_sidebar() { 82.0 } else { 242.0 };
     let (inset, minimum) = if ui.get_narrow_page() { (18.0, 150.0) } else if page_width <= 1280.0 { (24.0, 160.0) } else { (38.0, 175.0) };
-    let columns = ((content_width - 2.0 * inset + 13.0) / (minimum + 13.0)).floor().clamp(1.0, 8.0);
+    let fit = |tile: f32| ((content_width - 2.0 * inset + 24.0) / (tile + 24.0)).floor().max(1.) as usize;
+    let compact = fit(minimum).min(8);
+    // At wide sizes both densities used to saturate at eight columns. Keep
+    // the compact layout and reserve a real step even at rounding boundaries.
+    let large = fit(if ui.get_narrow_page() { 182.0 } else { 225.0 }).min(6).min(compact.saturating_sub(1).max(1));
+    let columns = if state.compact { compact } else { large };
     ui.set_library_columns(columns as i32);
-    let columns = columns as usize;
 
     // Rows: installed games filtered by access + title, then account products
     // filtered by play state; all filtered by the query (source AccountGames).
-    let access_of = |game: &GameVm| -> Option<String> {
-        let store = game.store_id.as_ref()?.to_uppercase();
-        page?.child("accessByProductId")?.text(&store).map(str::to_string)
+    // Membership affects this filter only, never the direct access map, an
+    // install decision or a different edition with the same title/offer.
+    let access = page.and_then(|p| p.child("accessByProductId"));
+    let members: std::collections::HashSet<_> = page.filter(|_| state.kind == "owned")
+        .into_iter().flat_map(|p| p.items("products")).filter(|row| {
+            row.text("access") == Some("bundle") && row.items("libraryBundleSources")
+                .iter().filter_map(Json::as_str).any(|root| access.and_then(|a| a.text(root)) == Some("owned"))
+        }).filter_map(|row| row.text("productId")).collect();
+    let history = state.recent.then(|| ctrl.played_history());
+    let local = ctrl.local_games();
+    let ordered: Box<dyn Iterator<Item=&GameVm> + '_> = match history.as_ref() {
+        Some(history) => Box::new(history.iter()),
+        None => Box::new(local.alphabetical.iter().map(|&i| &games[i])),
     };
-    let mut installed: Vec<GameVm> = games
-        .iter()
-        .filter(|game| state.play_state != "installable")
-        .filter(|game| state.kind == "all" || access_of(game).as_deref() == Some(state.kind.as_str()))
+    let installed: Vec<_> = ordered
+        .filter(|_| state.play_state != "installable")
+        .filter(|game| state.kind == "all" || game.store_id.as_ref().is_some_and(|id| {
+            let id = id.to_ascii_uppercase();
+            access.and_then(|a| a.text(&id)) == Some(state.kind.as_str()) || members.contains(id.as_str())
+        }))
         .filter(|game| matches_title(&game.title))
-        .cloned()
         .collect();
-    installed.sort_by(|left, right| left.title.to_lowercase().cmp(&right.title.to_lowercase()));
     let account_grid_product=library_grid_filter(games,&state.query,&state.play_state);
-    let products: Vec<&Json> = page
+    let products: Vec<&Json> = page.filter(|_| !state.recent)
         .map(|page| {
             page.items("products")
                 .iter()
@@ -3449,35 +4035,34 @@ fn paint_library(ctrl: &mut Controller, ui: &App, snapshot: &Json, games: &[Game
 
     // Each card keeps its own source so artwork is requested only after the
     // final order (including the recent-gamepass ranking) is known.
-    let mut cards: Vec<(GameCard, String, Option<String>)> = Vec::new();
+    let mut cards: Vec<(GameCard, LibrarySource)> = Vec::new();
+    // Paging can put hundreds of products beside local games. Give each
+    // index four separate slots, outside static controls such as Load more.
+    let slots = |index: usize| 100_000 + 4 * index as i32;
     for (index, game) in installed.iter().enumerate() {
-        let cover = ctrl.installed_cover(game, true).map(str::to_owned);
+        let history_only = snapshot::xbox_recent_key(&game.id);
+        // A history-only title can have a verified Store match without an
+        // Xbox image. Reuse that exact product's public art, not its actions.
+        let (cover, source) = ctrl.library_cover_source(game);
+        let needs_metadata = source.is_some();
+        let cover = cover.map(str::to_owned).or_else(|| history_only.then(|| ctrl.recent_hero(game,true)).flatten());
+        let alternate = game.cover_data_url.as_ref().filter(|data| Some(*data) != cover.as_ref()).cloned();
         let slot = format!("game:{}", game.id);
-        let license = match access_of(game).as_deref() {
-            Some("owned") => t.t("ui.owned_17b760c"),
-            Some("gamepass") => t.t("ui.game_pass_5c83b40"),
-            Some("other") => t.t("ui.other_access_542b2ae"),
-            _ => t.t("ui.local_installation_e5d8322"),
-        };
+        let update = snapshot.child("gameUpdates").and_then(|rows|rows.child(&game.id));
         let (status, tone) = match game.install_state.as_str() {
+            _ if history_only => (String::new(), ""),
             "staged" => (t.t("native.installed_launch_unavailable_924ef27e33"), "amber"),
             "incomplete" => (t.t("ui.incomplete_75f33cd"), "amber"),
-            "imported" => (t.t("ui.imported_321f179"), "grey"),
-            _ => {
-                let status = snapshot.child("gameUpdates").and_then(|updates| updates.child(&game.id));
-                match status {
-                    Some(update) if update.flag("checking") == Some(true) => (t.t("ui.checking_ec963ff"), "grey"),
-                    Some(update) if update.text("error").is_some() => (t.text("Update check failed"), "amber"),
-                    Some(update) if update.flag("available") == Some(true) => (t.t("ui.update_available_ff8b555"), "green"),
-                    Some(update) if update.flag("available") == Some(false) && update.text("latestVersion").is_some() => {
-                        (format!("{} {}", t.t("ui.up_to_date_0aa8a28"), update.string("latestVersion")), "green")
-                    }
-                    _ => (t.t("ui.installed_f8b32f4"), "green"),
-                }
-            }
+            _ if ctrl.update_pending(&game.id) => (t.t("ui.preparing_5d1fa38"), "progress"),
+            _ if update.is_some_and(|u|u.flag("error")==Some(true) || u.text("error").is_some_and(|e| !e.is_empty())) => (t.text("Update check failed"), "amber"),
+            _ if update.is_some_and(|u|u.flag("available")==Some(true)) => (t.t("ui.update_available_ff8b555"), "green"),
+            _ => (String::new(), ""),
         };
-        let publisher = game.publisher.clone().unwrap_or_else(|| t.t("ui.local_installation_e5d8322"));
-        cards.push((card_row(&game.id, &game.title, &publisher, &license, None, game.is_local_cover(), &status, tone, 2300 + index as i32, 2500 + index as i32), slot, cover));
+        let menu = if history_only { 0 } else { slots(index) + 1 };
+        cards.push((card_row(&game.id, &game.title, "", "", None, game.is_local_cover(), &status, tone, slots(index), menu),
+            // Legacy installations can carry lowercase IDs. Normalize only
+            // the public art key, never the game's identity or actions.
+            LibrarySource { slot, cover, alternate, product: game.store_id.as_deref().map(str::to_ascii_uppercase), needs_metadata }));
     }
     for (index, product) in products.iter().enumerate() {
         let id = product.text("productId").unwrap_or("");
@@ -3492,29 +4077,36 @@ fn paint_library(ctrl: &mut Controller, ui: &App, snapshot: &Json, games: &[Game
         };
         let installable = product.text("installability") == Some("supported");
         let queued = snapshot::product_install_queued(snapshot, id, product.text("installProductId"));
-        let preparing = ctrl.install_preview_pending(id);
         let unsupported = product.text("installability") == Some("unsupported");
         let label = if unsupported { t.t("ui.store_page_9c667df") }
             else if queued { t.t("ui.in_install_queue_7c818f2") }
-            else if preparing { t.t("ui.preparing_5d1fa38") }
-            else if ctrl.install_preview_retry(id) { t.t("ui.try_again_d8b839") }
-            else if !installable {t.t("native.check_support_8e1821f88e")}
-            else if product.text("access")==Some("bundle") {t.t("ui.verify_and_install_27d773b")}
-            else { t.t("ui.install_569ca49") };
-        let can_install = available && ctrl.library_can_preview_package(product);
-        let mut row = card_row(id, title, &publisher, &access, None, false, &label, "", 2700 + index as i32, 0);
+            else { String::new() };
+        let mut row = card_row(id, title, &publisher, &access, None, false, &label, "", slots(index) + 2, 0);
         row.product = true;
         row.badge = if installable { "PC".into() } else if unsupported { t.t("ui.unsupported_5432465").to_uppercase().into() } else { Default::default() };
         row.badge_tone = if installable { "ok".into() } else { "warn".into() };
-        row.action = label.into();
-        row.action_enabled = can_install || (unsupported && crate::core_entitlements::product_id(id));
-        row.busy = preparing && !queued;
-        row.action_id = 2900 + index as i32;
-        cards.push((row, slot, product.text("posterUrl").map(str::to_owned)));
+        // Installation lives on detail. Only unsupported titles retain a Store link.
+        if unsupported && crate::core_entitlements::product_id(id) {
+            row.action = label.into();
+            row.action_enabled = true;
+            row.action_id = slots(index) + 3;
+        }
+        let supplied = ["posterUrl", "squareUrl", "coverUrl", "heroUrl"].into_iter()
+            .find_map(|key| product.text(key).filter(|url| !url.is_empty()));
+        let cover = supplied.or_else(|| ctrl.cached_product_art(id, false)).or_else(|| ctrl.cached_product_art(id, true));
+        let alternate = ["squareUrl", "coverUrl", "heroUrl"].into_iter().filter_map(|k| product.text(k))
+            .find(|url| Some(*url) != cover && crate::images::is_store_art(url)).map(str::to_owned);
+        cards.push((row, LibrarySource { slot, cover: cover.map(str::to_owned), alternate,
+            product: Some(id.to_owned()), needs_metadata: supplied.is_none() }));
     }
     // Electron ranks the combined grid, not only the uninstalled products.
     // Stable sorting keeps its default relative order for unranked cards.
-    if state.kind == "gamepass" && state.sort.as_deref() == Some("recent-gamepass") {
+    if let Some(order) = state.title_order.filter(|_| !state.recent) {
+        match order {
+            TitleOrder::Ascending => cards.sort_by_cached_key(|entry| entry.0.title.to_lowercase()),
+            TitleOrder::Descending => cards.sort_by_cached_key(|entry| std::cmp::Reverse(entry.0.title.to_lowercase())),
+        }
+    } else if !state.recent && state.kind == "gamepass" && state.sort.as_deref() == Some("recent-gamepass") {
         if let Some(page) = page {
             let ranks: std::collections::HashMap<_, _> = page.items("recentProductIds").iter().enumerate()
                 .filter_map(|(index, id)| id.as_str().map(|id| (id.to_ascii_uppercase(), index)))
@@ -3531,13 +4123,24 @@ fn paint_library(ctrl: &mut Controller, ui: &App, snapshot: &Json, games: &[Game
     }
     // Artwork follows the final order, so the viewport window covers exactly the
     // rows on screen in every sort mode and offscreen rows queue nothing.
-    for (index, (row, slot, source)) in cards.iter_mut().enumerate() {
+    let tasks = snapshot::active_downloads(snapshot);
+    for (index, (row, source)) in cards.iter_mut().enumerate() {
+        if let Some(task) = tasks.iter().find(|task| task.active() && task.kind.as_deref() != Some("content") &&
+            (if row.product { task.product_id.eq_ignore_ascii_case(&row.key) } else { task.game_id.as_deref() == Some(row.key.as_str()) })) {
+            let progress = task.progress.filter(|v| v.is_finite() && task.running()).map(|v|v.clamp(0.,100.));
+            row.transfer_percent = progress.unwrap_or(-1.) as f32;
+            row.status = progress.map(|v|format!("{v:.0}%"))
+                .unwrap_or_else(||queue_status(&t,&task.status)).into();
+            row.status_tone = "progress".into();
+        }
         let visible = ctrl.library_art_visible(index / columns);
-        let image = library_art(ctrl, &art_scope, slot.as_str(), source.as_deref(), visible);
+        let image = if visible { library_art(ctrl, &art_scope, source) } else { None };
         row.loaded = image.is_some();
         row.art = image.unwrap_or_default();
     }
-    let rows: Vec<GameCard> = cards.into_iter().map(|(row, _, _)| row).collect();
+    let (rows, sources): (Vec<GameCard>, Vec<_>) = cards.into_iter().unzip();
+    ctrl.library_sources = sources;
+    ctrl.library_art_scope = art_scope;
     let mut grouped: Vec<crate::generated::LibraryRow> = Vec::new();
     for (index, chunk) in rows.chunks(columns).enumerate() {
         let previous=ui.get_library_rows().row_data(index).map(|row|row.cards).unwrap_or_default();
@@ -3545,9 +4148,11 @@ fn paint_library(ctrl: &mut Controller, ui: &App, snapshot: &Json, games: &[Game
     }
     ui.set_library_rows(sync_model(ui.get_library_rows(), grouped));
     let row_count = installed.len() + products.len();
+    ui.set_library_count(if ui.get_library_has_more() || searching || loading || deferred || (current && state.error.is_some()) { String::new() }
+        else { t.t_count("library.count", row_count as u64, &[]) }.into());
     ui.set_library_empty_note(
-        if row_count == 0 && available && !state.loading && !searching && state.error.is_none() {
-            if page.and_then(|page| page.text("cursor")).is_some() && state.play_state != "installed" {
+        if row_count == 0 && !loading && !searching && (!current || state.error.is_none()) {
+            if ui.get_library_has_more() {
                 t.t("ui.no_games_match_these_filters_in_the_loaded_resul_10d7834")
             } else {
                 t.t("ui.no_games_match_these_filters_e0e0d54")

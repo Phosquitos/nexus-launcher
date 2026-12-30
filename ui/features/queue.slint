@@ -6,7 +6,8 @@ import { PadScrollHook, PadScrollLayer } from "../primitives.slint";
 
 import { ScrollView } from "std-widgets.slint";
 import { Tokens } from "../tokens.slint";
-import { PrimaryButton, SecondaryButton, Ring, Kind, Focus, Spinner, ProgressBar } from "../primitives.slint";
+import { Capsule, Choice, TabMarker } from "library.slint";
+import { SecondaryButton, Ring, Kind, Focus, Spinner, ProgressBar } from "../primitives.slint";
 import { GameArt } from "../components.slint";
 import { DownloadRow, GameUpdateRow } from "../models.slint";
 import { Tooltip } from "overlays.slint";
@@ -15,7 +16,6 @@ struct QueueLogAnchor { id: string, x: length, y: length, width: length, height:
 
 component DownloadItem inherits Rectangle {
     in property <DownloadRow> task;
-    in property <bool> hovered: false;
     callback pause;
     callback cancel;
     callback retry;
@@ -24,104 +24,107 @@ component DownloadItem inherits Rectangle {
     callback remove;
     callback log-position(QueueLogAnchor);
 
-    private property <length> inset: 17px;
-    private property <length> copy-x: 69px;
-    private property <length> column-gap: 13px;
+    private property <bool> hero: task.featured && root.width >= 640px;
+    private property <bool> running: task.state == "running";
+    private property <bool> tracked: running || task.indeterminate || task.state == "paused" || task.state == "recovered";
+    private property <color> accent: task.state == "failed" ? #ffaba2
+        : task.state == "paused" || task.state == "recovered" ? #ffdc94
+        : running || task.state == "complete" ? #afe9ae : #bdc9c9;
+    private property <length> inset: hero ? 30px : root.width < 560px ? 17px : 6px;
+    private property <length> art-size: root.width < 560px ? 44px : 67px;
+    private property <length> copy-x: hero ? inset : art-size + 18px;
     private property <int> action-count: 1 + (task.show-pause ? 1 : 0) + (task.show-cancel ? 1 : 0)
         + (task.show-retry ? 1 : 0) + (task.show-folder ? 1 : 0) + (task.show-remove ? 1 : 0);
     private property <length> action-gap: 8px;
     private property <length> action-size: min(44px, max(0px, (root.width - 2 * inset - (action-count - 1) * action-gap) / action-count));
     private property <length> action-width: action-count * action-size + (action-count - 1) * action-gap;
-    private property <bool> stacked: root.width - copy-x - inset - column-gap - action-width < 180px;
-    private property <length> copy-width: max(0px, root.width - copy-x - inset - (stacked ? 0px : action-width + column-gap));
-    private property <length> status-bottom: status-copy.y + status-copy.height;
-    private property <length> body-bottom: max(status-bottom, actions.y + actions.height);
+    // Reserve all six possible actions uniformly. The actual capsule stays right aligned.
+    private property <length> action-column: 6 * 44px + 5 * action-gap + 24px;
+    private property <bool> stacked: hero || root.width - copy-x - inset - action-column < 300px;
+    private property <length> available: max(0px, root.width - copy-x - inset - (stacked ? 0px : action-column));
+    private property <length> state-column: min(180px, available * 0.44);
+    private property <bool> separate-state: stacked && root.width - 2 * inset < action-column + 180px;
+    private property <length> copy-width: hero ? min(520px, root.width * 0.6)
+        : stacked ? available : max(0px, available - state-column - 12px);
+    private property <length> copy-height: heading.height + detail.height + (tracked ? 12px : 2px) + status-copy.height;
+    private property <length> row-height: max(67px, copy-height);
+    private property <length> body-bottom: task.state == "admission" ? (hero ? 170px : 14px + row-height) : (stacked ? actions.y + actions.height : 14px + row-height) + (hero ? 24px : 14px);
     private property <length> log-top: body-bottom + 13px;
-    height: task.expanded ? log-top + 220px + inset : max(124px, body-bottom + inset);
+    height: task.expanded ? log-top + 234px : hero ? body-bottom + 14px : max(95px, body-bottom);
     horizontal-stretch: 1.0;
-    background: Tokens.surface;
-    border-width: 1px;
-    border-color: Tokens.line;
-    border-radius: 8px;
 
-    // 39px art or status icon with overlay badge.
-    art := Rectangle {
-        x: 17px;
-        y: 17px;
-        width: 39px;
-        height: 39px;
-        border-radius: 3px;
-        background: task.state == "failed" ? #f170701a : #30352c;
-        clip: true;
-        GameArt { visible: task.cover-loaded; width: parent.width; height: parent.height; source: task.cover; loaded: true; }
-        if !task.cover-loaded && task.state == "running": Spinner { spinner-size: 20px; x: 9px; y: 9px; }
-        if !task.cover-loaded && task.state != "running": Image {
-            source: task.state == "failed" ? @image-url("../../assets/icons/circle-alert.svg")
+    if root.hero: Rectangle {
+        width: parent.width; height: root.body-bottom; border-radius: 20px; clip: true;
+        background: @linear-gradient(90deg, #0d1416, #304741);
+        if task.cover-loaded: Image {
+            source: task.cover; image-fit: cover;
+            width: task.cover.width > task.cover.height ? parent.width : min(parent.width, parent.height * 1.6);
+            x: parent.width - self.width; height: parent.height;
+        }
+        Rectangle { background: @linear-gradient(90deg, #0d1416fd, #0d1416db 48%, #0d141600 84%); }
+    }
+    if !root.hero: Rectangle {
+        x: 0px; y: 14px + (root.row-height - root.art-size) / 2; width: root.art-size; height: root.art-size; border-radius: 6px;
+        background: #ffffff10; clip: true;
+        if task.cover-loaded: GameArt { width: parent.width; height: parent.height; source: task.cover; loaded: true; }
+        if !task.cover-loaded: Image { source: @image-url("../../assets/icons/gamepad-2.svg"); colorize: Tokens.muted; width: 26px; height: 26px; }
+    }
+    if !root.hero: Rectangle { y: parent.height - 1px; width: parent.width; height: 1px; background: Tokens.dark-border; }
+    badge := HorizontalLayout {
+        x: root.hero ? root.copy-x : root.stacked ? root.inset : root.copy-x + root.available - root.state-column;
+        y: root.hero ? 26px : root.separate-state ? 14px + root.row-height + 6px
+            : root.stacked ? actions.y + (actions.height - self.height) / 2 : 14px + (root.row-height - self.height) / 2;
+        width: min(self.preferred-width, root.hero ? root.copy-width : root.stacked ? min(180px, root.width - 2 * root.inset) : root.state-column);
+        height: 22px; spacing: 8px;
+        Image {
+            width: 15px; height: 15px; y: 3px; colorize: root.accent;
+            source: root.running || task.indeterminate ? @image-url("../../assets/icons/download.svg")
+                : task.state == "failed" ? @image-url("../../assets/icons/circle-alert.svg")
                 : task.state == "paused" ? @image-url("../../assets/icons/pause.svg")
                 : task.state == "queued" || task.state == "recovered" ? @image-url("../../assets/icons/clock-3.svg")
                 : task.state == "complete" ? @image-url("../../assets/icons/package-check.svg")
                 : @image-url("../../assets/icons/x.svg");
-            colorize: task.state == "failed" ? Tokens.danger : task.state == "recovered" ? Tokens.amber : Tokens.green;
-            x: 9px; y: 9px; width: 20px; height: 20px;
         }
-        if task.cover-loaded && (task.state == "running" || task.state == "failed"): Rectangle {
-            x: parent.width - 15px; y: parent.height - 15px;
-            width: 14px; height: 14px; border-radius: 3px; background: #0a0c0ec7;
-            if task.state == "running": Spinner { spinner-size: 10px; x: 2px; y: 2px; }
-            if task.state == "failed": Image {
-                source: @image-url("../../assets/icons/circle-alert.svg");
-                colorize: Tokens.danger;
-                x: 2px; y: 2px; width: 10px; height: 10px;
-            }
+        Text { text: task.state-label; color: root.accent; font-size: 13px; font-weight: 650; vertical-alignment: center; overflow: elide; }
+        if root.tracked && !task.indeterminate && task.percent != task.state-label: Text {
+            text: task.percent; color: root.accent; font-size: 13px; font-weight: 650; vertical-alignment: center; overflow: elide;
         }
     }
-    // Keep the percentage and the progress track aligned to the copy column,
-    // not to the edge of the action buttons.
-    heading := VerticalLayout {
-        x: root.copy-x;
-        width: max(0px, root.copy-width - percent.width - 8px);
-        y: root.inset;
-        height: self.preferred-height;
-        spacing: 4px;
-        Text { text: task.heading; color: Tokens.text; font-size: 14px; font-weight: 650; overflow: elide; }
-        Text { text: task.detail; color: Tokens.faint; font-family: "monospace"; font-size: 10px; overflow: elide; }
+    heading := Text {
+        x: root.copy-x; y: root.hero ? 59px : 14px + (root.row-height - root.copy-height) / 2;
+        width: root.copy-width;
+        height: root.hero ? 43px : 23px;
+        text: task.heading; color: Tokens.text; font-size: root.hero ? 30px : 16px; font-weight: 700;
+        vertical-alignment: center; overflow: elide;
     }
-    percent := Text {
-        x: root.copy-x + root.copy-width - self.width;
-        y: root.inset;
-        width: min(self.preferred-width, root.copy-width * 0.38);
-        height: 22px;
-        horizontal-alignment: right;
-        text: task.percent;
-        color: #d2d4d7;
-        font-size: 12px;
-        font-weight: 650;
-        overflow: elide;
+    detail := Text {
+        x: root.copy-x; y: heading.y + heading.height; width: root.copy-width; height: 16px;
+        text: task.detail; color: Tokens.muted; font-size: 11px; vertical-alignment: center; overflow: elide;
     }
     track := ProgressBar {
-        x: root.copy-x;
-        y: max(74px, heading.y + heading.height + 10px);
-        width: root.copy-width;
-        height: 6px;
-        value: task.progress;
-        indeterminate: task.indeterminate;
+        visible: root.tracked;
+        x: root.copy-x; y: detail.y + detail.height + (root.hero ? 7px : 3px);
+        width: root.stacked && !root.hero ? root.copy-width : min(root.copy-width, root.hero ? 444px : 525px);
+        height: 6px; value: task.progress; indeterminate: task.indeterminate;
     }
     status-copy := Text {
         x: root.copy-x;
-        y: track.y + track.height + 7px;
-        width: root.copy-width;
-        height: self.preferred-height;
-        text: task.status;
-        color: task.error != "" ? Tokens.danger : task.state == "recovered" ? Tokens.amber : Tokens.muted;
-        font-size: 12px;
-        wrap: word-wrap;
+        y: root.tracked ? track.y + track.height + (root.hero ? 9px : 3px) : detail.y + detail.height + 2px;
+        width: root.copy-width; height: self.preferred-height;
+        text: task.status; color: task.error != "" ? #ffaba2 : task.state == "recovered" ? Tokens.amber : #bdc9c9;
+        font-size: root.hero ? 14px : 13px; wrap: word-wrap;
+    }
+    Rectangle {
+        visible: task.state != "admission";
+        x: actions.x - 5px; y: actions.y - 2px; width: actions.width + 10px; height: actions.height + 4px;
+        border-radius: self.height / 2; background: #080e10dc; border-width: 1px; border-color: Tokens.dark-border;
     }
     actions := HorizontalLayout {
-        x: parent.width - root.inset - self.width;
-        y: root.stacked ? root.status-bottom + 12px : root.inset;
-        width: root.action-width;
-        height: root.action-size;
-        spacing: root.action-gap;
+        visible: task.state != "admission";
+        x: root.hero ? root.inset : parent.width - root.inset - self.width;
+        y: root.hero ? max(186px, status-copy.y + status-copy.height + 10px)
+            : root.stacked ? 14px + root.row-height + (root.separate-state ? 40px : 12px) : 14px + (root.row-height - self.height) / 2;
+        width: root.action-width; height: root.action-size; spacing: root.action-gap;
         if task.show-pause: Rectangle {
             width: root.action-size; height: root.action-size;
             accessible-role: button;
@@ -130,86 +133,74 @@ component DownloadItem inherits Rectangle {
             accessible-action-default => { if (task.pause-enabled) { root.pause(); } }
             Rectangle {
                 width: parent.width; height: parent.height;
-                border-radius: 6px;
-                border-width: 1px;
-                border-color: Tokens.line;
-                background: pause-hit.has-hover && task.pause-enabled ? #3a3f45 : Tokens.surface-hover;
+                border-radius: root.action-size / 2;
+                background: pause-hit.has-hover && task.pause-enabled ? Tokens.dark-hover : transparent;
                 opacity: task.pause-enabled || task.pause-busy ? 1.0 : 0.42;
                 Spinner { visible: task.pause-busy; spinner-size: 16px; x: (parent.width - 16px) / 2; y: (parent.height - 16px) / 2; }
                 Image { visible: !task.pause-busy; source: task.paused ? @image-url("../../assets/icons/play.svg") : @image-url("../../assets/icons/pause.svg"); x: (parent.width - 16px) / 2; y: (parent.height - 16px) / 2; width: 16px; height: 16px; }
             }
-            pring := Ring { id: task.pause-id; radius: 6px; enabled: task.pause-enabled; }
+            pring := Ring { id: task.pause-id; radius: root.action-size / 2; enabled: task.pause-enabled; }
             pause-hit := TouchArea {
                 clicked => { if (task.pause-enabled) { Focus.request(task.pause-id, Kind.Button); root.pause(); } }
             }
             // Keep the hover affordance even when no transfer is pausable.
             Tooltip {
                 text: pause-hit.has-hover ? task.pause-label : "";
-                x: parent.width - self.width;
+                x: max(-actions.x - parent.x, parent.width - self.width);
                 y: -self.height - 4px;
             }
         }
         if task.show-cancel: Rectangle {
             width: root.action-size; height: root.action-size;
-            border-radius: 6px;
-            border-width: 1px;
-            border-color: Tokens.line;
-            background: cancel-hit.has-hover && !task.cancel-busy ? #3a3f45 : Tokens.surface-hover;
+            border-radius: root.action-size / 2;
+            background: cancel-hit.has-hover && !task.cancel-busy ? Tokens.dark-hover : transparent;
             Spinner { visible: task.cancel-busy; spinner-size: 16px; x: (parent.width - 16px) / 2; y: (parent.height - 16px) / 2; }
             Image { visible: !task.cancel-busy; source: @image-url("../../assets/icons/x.svg"); x: (parent.width - 16px) / 2; y: (parent.height - 16px) / 2; width: 16px; height: 16px; }
-            cring := Ring { id: task.cancel-id; radius: 6px; }
+            cring := Ring { id: task.cancel-id; radius: root.action-size / 2; }
             cancel-hit := TouchArea { enabled: !task.cancel-busy; clicked => { Focus.request(task.cancel-id, Kind.Button); root.cancel(); } }
         }
         if task.show-retry: Rectangle {
             width: root.action-size; height: root.action-size;
-            border-radius: 6px;
-            border-width: 1px;
-            border-color: Tokens.line;
-            background: retry-hit.has-hover && task.retry-enabled ? #3a3f45 : Tokens.surface-hover;
+            border-radius: root.action-size / 2;
+            background: retry-hit.has-hover && task.retry-enabled ? Tokens.dark-hover : transparent;
             opacity: task.retry-enabled ? 1.0 : 0.42;
             Image { source: @image-url("../../assets/icons/refresh-cw.svg"); x: (parent.width - 16px) / 2; y: (parent.height - 16px) / 2; width: 16px; height: 16px; }
             accessible-role: button;
             accessible-label: task.retry-label;
             accessible-enabled: task.retry-enabled;
             accessible-action-default => { if (task.retry-enabled) { root.retry(); } }
-            rring := Ring { id: task.retry-id; radius: 6px; enabled: task.retry-enabled; }
+            rring := Ring { id: task.retry-id; radius: root.action-size / 2; enabled: task.retry-enabled; }
             retry-hit := TouchArea { enabled: task.retry-enabled; clicked => { Focus.request(task.retry-id, Kind.Button); root.retry(); } }
-            Tooltip { text: retry-hit.has-hover ? task.retry-label : ""; x: parent.width - self.width; y: -self.height - 4px; }
+            Tooltip { text: retry-hit.has-hover ? task.retry-label : ""; x: max(-actions.x - parent.x, parent.width - self.width); y: -self.height - 4px; }
         }
         Rectangle {
             width: root.action-size; height: root.action-size;
-            border-radius: 6px;
-            border-width: 1px;
-            border-color: Tokens.line;
-            background: log-hit.has-hover ? #3a3f45 : Tokens.surface-hover;
+            border-radius: root.action-size / 2;
+            background: log-hit.has-hover ? Tokens.dark-hover : transparent;
             accessible-role: button;
             accessible-label: task.log-label;
             accessible-action-default => { root.toggle-log(); }
             Image { source: @image-url("../../assets/icons/terminal.svg"); x: (parent.width - 16px) / 2; y: (parent.height - 16px) / 2; width: 16px; height: 16px; }
-            lring := Ring { id: task.log-id; radius: 6px; }
+            lring := Ring { id: task.log-id; radius: root.action-size / 2; }
             log-hit := TouchArea { clicked => { Focus.request(task.log-id, Kind.Button); root.toggle-log(); } }
-            Tooltip { text: log-hit.has-hover ? task.log-label : ""; x: parent.width - self.width; y: -self.height - 4px; }
+            Tooltip { text: log-hit.has-hover ? task.log-label : ""; x: max(-actions.x - parent.x, parent.width - self.width); y: -self.height - 4px; }
         }
         if task.show-folder: Rectangle {
             width: root.action-size; height: root.action-size;
-            border-radius: 6px;
-            border-width: 1px;
-            border-color: Tokens.line;
-            background: folder-hit.has-hover && task.folder-enabled ? #3a3f45 : Tokens.surface-hover;
+            border-radius: root.action-size / 2;
+            background: folder-hit.has-hover && task.folder-enabled ? Tokens.dark-hover : transparent;
             opacity: task.folder-enabled ? 1.0 : 0.42;
             Image { source: @image-url("../../assets/icons/folder-open.svg"); x: (parent.width - 16px) / 2; y: (parent.height - 16px) / 2; width: 16px; height: 16px; }
-            fring := Ring { id: task.folder-id; radius: 6px; enabled: task.folder-enabled; }
+            fring := Ring { id: task.folder-id; radius: root.action-size / 2; enabled: task.folder-enabled; }
             folder-hit := TouchArea { enabled: task.folder-enabled; clicked => { Focus.request(task.folder-id, Kind.Button); root.open-folder(); } }
         }
         if task.show-remove: Rectangle {
             width: root.action-size; height: root.action-size;
-            border-radius: 6px;
-            border-width: 1px;
-            border-color: Tokens.line;
-            background: remove-hit.has-hover && !task.busy ? #3a3f45 : Tokens.surface-hover;
+            border-radius: root.action-size / 2;
+            background: remove-hit.has-hover && !task.busy ? Tokens.dark-hover : transparent;
             opacity: task.busy ? 0.42 : 1.0;
             Image { source: @image-url("../../assets/icons/trash-2.svg"); x: (parent.width - 16px) / 2; y: (parent.height - 16px) / 2; width: 16px; height: 16px; }
-            xring := Ring { id: task.remove-id; radius: 6px; enabled: !task.busy; }
+            xring := Ring { id: task.remove-id; radius: root.action-size / 2; enabled: !task.busy; }
             remove-hit := TouchArea { enabled: !task.busy; clicked => { Focus.request(task.remove-id, Kind.Button); root.remove(); } }
         }
     }
@@ -238,29 +229,48 @@ component DownloadItem inherits Rectangle {
     changed anchor => { if root.anchor.id != "" { root.log-position(root.anchor); } }
 }
 
-component QueueTab inherits Rectangle {
-    in property <string> label;
-    in property <image> icon;
-    in property <bool> selected;
-    in property <int> focus-id;
-    callback activated;
-    width: max(124px, wording.preferred-width + 49px);
-    height: 44px;
-    border-radius: 6px;
-    background: hit.has-hover ? Tokens.secondary-hover : transparent;
+component QueueTab inherits Choice {
+    raised: true;
+    height: 48px;
     accessible-role: tab;
-    accessible-label: root.label;
     accessible-item-selectable: true;
     accessible-item-selected: root.selected;
-    accessible-action-default => { root.activated(); }
-    Image { x: 13px; y: 13px; width: 16px; height: 16px; source: root.icon; colorize: root.selected ? Tokens.green : Tokens.muted; }
-    wording := Text { x: 37px; width: parent.width - 44px; height: parent.height; vertical-alignment: center; text: root.label; color: root.selected ? Tokens.text : Tokens.muted; font-size: 13px; font-weight: 650; }
-    if root.selected: Rectangle { x: 9px; y: parent.height - 2px; width: parent.width - 18px; height: 2px; border-radius: 1px; background: Tokens.green; }
-    Ring { id: root.focus-id; radius: 6px; }
-    hit := TouchArea { clicked => { Focus.request(root.focus-id, Kind.Button); root.activated(); } }
+    accessible-action-default => { Focus.request(root.focus-id, Kind.Button); root.clicked(); }
+}
+
+component AvailableUpdate inherits Rectangle {
+    in property <GameUpdateRow> update;
+    callback install;
+    private property <length> art-size: root.width < 560px ? 44px : 67px;
+    private property <length> copy-x: art-size + 18px;
+    private property <bool> stacked: root.width - copy-x - button.width < 240px;
+    height: max(art-size + 28px, copy.height + 28px) + (stacked ? button.height + 10px : 0px);
+    horizontal-stretch: 1;
+    Rectangle {
+        x: 0px; y: 14px; width: root.art-size; height: root.art-size;
+        border-radius: 6px; clip: true; background: #ffffff10;
+        if update.cover-loaded: Image { source: update.cover; width: parent.width; height: parent.height; image-fit: cover; }
+        if !update.cover-loaded: Image { source: @image-url("../../assets/icons/gamepad-2.svg"); width: 26px; height: 26px; colorize: Tokens.muted; }
+    }
+    copy := VerticalLayout {
+        x: root.copy-x; y: root.stacked ? 14px : (parent.height - self.height) / 2;
+        width: max(0px, (root.stacked ? root.width : button.x - 20px) - self.x);
+        height: self.preferred-height; spacing: 5px;
+        Text { text: update.title; color: Tokens.text; font-size: 16px; font-weight: 700; overflow: elide; }
+        Text { text: update.version; color: Tokens.muted; font-size: 13px; wrap: word-wrap; }
+    }
+    button := SecondaryButton {
+        x: parent.width - self.width - 6px;
+        y: root.stacked ? parent.height - self.height - 14px : (parent.height - self.height) / 2;
+        dark: true; has-icon: true; icon: @image-url("../../assets/icons/download.svg");
+        label: update.label; enabled: update.enabled; focus-id: update.focus-id;
+        clicked => { root.install(); }
+    }
+    Rectangle { y: parent.height - 1px; width: parent.width; height: 1px; background: Tokens.dark-border; }
 }
 
 export component QueuePage inherits Rectangle {
+    in property <bool> reduce-motion;
     in property <string> title;
     in property <string> clear-finished;
     in property <bool> show-clear: false;
@@ -274,6 +284,7 @@ export component QueuePage inherits Rectangle {
     in property <string> downloads-label;
     in property <string> updates-label;
     callback tab(string);
+    callback art-change(string,string);
     callback update(string);
     in property <int> columns: 1;
     in property <bool> narrow: false;
@@ -296,54 +307,53 @@ export component QueuePage inherits Rectangle {
         height: parent.height;
         mouse-drag-pan-enabled: false;
         content := VerticalLayout {
-            width: min(parent.width, 1460px) - 2 * (root.narrow ? 20px : 38px);
+            width: parent.width - 2 * (root.narrow ? 20px : 38px);
             x: (parent.width - self.width) / 2;
-            y: root.narrow ? 20px : 28px;
+            y: root.narrow ? 20px : 14px;
             spacing: 0px;
-            Rectangle {
-                height: 64px;
-                Text {
-                    x: 0px; y: 0px;
-                    width: max(0px, parent.width - (root.show-clear ? clear-button.width + 12px : 0px));
-                    height: parent.height;
-                    text: root.title; color: Tokens.text; font-size: root.narrow ? 28px : 34px;
-                    vertical-alignment: center; overflow: elide;
+            Text {
+                height: 64px; text: root.title; color: Tokens.text;
+                font-size: root.narrow ? 28px : 32px; font-weight: 700;
+                vertical-alignment: center; horizontal-alignment: left; overflow: elide;
+            }
+            toolbar := Rectangle {
+                private property <bool> stacked: clear-button.visible && self.width < tabs.width + clear-button.width + 20px;
+                height: 76px + (self.stacked ? clear-button.height + 12px : 0px);
+                tabs := Rectangle {
+                    x: 0px; y: 14px; width: min(parent.width, 397px); height: 62px;
+                    Capsule { bleed: 16px; art: @image-url("../../assets/library-depth/art-100-track-62.png"); }
+                    TabMarker {
+                        index: root.updates-view ? 1 : 0; reduce-motion: root.reduce-motion;
+                        first: (tabs.width - 21px) / 2; height: 48px; gap: 7px; inset: 7px;
+                    }
+                    QueueTab { x: 7px; y: 7px; width: (tabs.width - 21px) / 2; label: root.downloads-label; selected: !root.updates-view; focus-id: 5097; clicked => { root.tab("downloads"); } }
+                    QueueTab { x: tabs.width / 2 + 3.5px; y: 7px; width: (tabs.width - 21px) / 2; label: root.updates-label; selected: root.updates-view; focus-id: 5098; clicked => { root.tab("updates"); } }
                 }
                 clear-button := SecondaryButton {
-                    x: parent.width - self.width;
-                    y: (parent.height - self.height) / 2;
-                    visible: root.show-clear; enabled: root.clear-enabled;
+                    x: toolbar.stacked ? 0px : tabs.width + 20px;
+                    y: toolbar.stacked ? 88px : tabs.y + (tabs.height - self.height) / 2;
+                    // Keep the action discoverable even when this tab has no eligible history.
+                    visible: root.show-clear;
+                    enabled: self.visible && root.clear-enabled;
+                    quiet: true; dark: true; label-size: 13px;
                     label: root.clear-finished; focus-id: 5099;
                     has-icon: true; icon: @image-url("../../assets/icons/trash-2.svg");
                     clicked => { root.clear-clicked(); }
                 }
             }
-            Rectangle {
-                height: 45px;
-                Rectangle { y: parent.height - 1px; width: parent.width; height: 1px; background: Tokens.line; }
-                HorizontalLayout {
-                    height: 44px; spacing: 6px; alignment: start;
-                    QueueTab { label: root.downloads-label; icon: @image-url("../../assets/icons/download.svg"); selected: !root.updates-view; focus-id: 5097; activated => { root.tab("downloads"); } }
-                    QueueTab { label: root.updates-label; icon: @image-url("../../assets/icons/refresh-cw.svg"); selected: root.updates-view; focus-id: 5098; activated => { root.tab("updates"); } }
-                }
-            }
-            Rectangle { height: 16px; }
+            Rectangle { height: 26px; }
             if root.progress-note != "": Rectangle {
                 horizontal-stretch: 1.0;
-                height: 40px;
+                height: max(40px, notice.preferred-height + 16px);
                 background: #e3bd6914;
                 border-width: 1px;
                 border-color: #e3bd692e;
                 border-radius: 4px;
-                Text { x: 12px; width: parent.width - 24px; y: (parent.height - self.preferred-height) / 2; text: root.progress-note; color: Tokens.amber; font-size: 12px; wrap: word-wrap; }
+                notice := Text { x: 12px; width: parent.width - 24px; height: self.preferred-height; y: (parent.height - self.height) / 2; text: root.progress-note; color: Tokens.amber; font-size: 12px; wrap: word-wrap; }
             }
             if root.rows.length == 0 && root.update-rows.length == 0: Rectangle {
                 horizontal-stretch: 1.0;
-                height: 390px;
-                background: transparent;
-                border-width: 1px;
-                border-color: #454a50;
-                border-radius: Tokens.card-radius;
+                height: min(390px, max(220px, root.height - 260px));
                 VerticalLayout {
                     alignment: center;
                     spacing: 7px;
@@ -357,29 +367,33 @@ export component QueuePage inherits Rectangle {
                     Text { text: root.empty-detail; color: Tokens.muted; font-size: 12px; horizontal-alignment: center; wrap: word-wrap; }
                 }
             }
-            VerticalLayout {
-                spacing: 9px;
-                for update in root.update-rows: Rectangle {
-                    height: 86px; border-radius: 8px; background: Tokens.surface;
-                    border-width: 1px; border-color: Tokens.line;
-                    Rectangle {
-                        x: 12px; y: 11px; width: 64px; height: 64px; border-radius: 6px; clip: true; background: Tokens.secondary-background;
-                        if update.cover-loaded: Image { source: update.cover; width: parent.width; height: parent.height; image-fit: cover; }
-                        if !update.cover-loaded: Image { source: @image-url("../../assets/icons/gamepad-2.svg"); width: 26px; height: 26px; colorize: Tokens.muted; }
+            // Active tasks precede available updates; keep history below both.
+            for history in [false, true]: VerticalLayout {
+                spacing: 0px;
+                if history: VerticalLayout {
+                  spacing: 0px;
+                  for item in root.update-rows: AvailableUpdate {
+                    property <string> sent: "";
+                    property <length> offset-y: self.absolute-position.y - pad-page-view.absolute-position.y;
+                    property <string> wanted: offset-y + self.height > -95px && offset-y < pad-page-view.height + 95px ? "u:" + item.id : "";
+                    Timer {
+                        interval: 16ms; running: parent.wanted != parent.sent;
+                        triggered => { root.art-change(parent.sent,parent.wanted); parent.sent = parent.wanted; }
                     }
-                    VerticalLayout {
-                        x: 90px; y: (parent.height - self.height) / 2; width: max(0px, button.x - 103px); height: self.preferred-height; spacing: 6px;
-                        Text { text: update.title; color: Tokens.text; font-size: 16px; font-weight: 650; overflow: elide; }
-                        Text { text: update.version; color: Tokens.muted; font-size: 12px; overflow: elide; }
-                    }
-                    button := PrimaryButton {
-                        x: parent.width - self.width - 14px; y: (parent.height - self.height) / 2;
-                        has-icon: true; icon: @image-url("../../assets/icons/download.svg");
-                        label: update.label; enabled: update.enabled; focus-id: update.focus-id;
-                        clicked => { root.update(update.id); }
-                    }
+                    update: item;
+                    install => { pad-page-view.viewport-y = 0px; root.update(item.id); }
+                  }
                 }
-                for row[i] in root.rows : DownloadItem {
+                for row in root.rows : VerticalLayout {
+                  spacing: 0px;
+                  if history == (row.state == "complete" || row.state == "cancelled" || row.state == "failed"): DownloadItem {
+                    property <string> sent: "";
+                    property <length> offset-y: self.absolute-position.y - pad-page-view.absolute-position.y;
+                    property <string> wanted: row.state != "admission" && offset-y + self.height > -95px && offset-y < pad-page-view.height + 95px ? "d:" + row.id : "";
+                    Timer {
+                        interval: 16ms; running: parent.wanted != parent.sent;
+                        triggered => { root.art-change(parent.sent,parent.wanted); parent.sent = parent.wanted; }
+                    }
                     task: row;
                     log-position(anchor) => { root.log-anchor = anchor; }
                     pause => { root.pause(row.id); }
@@ -388,6 +402,7 @@ export component QueuePage inherits Rectangle {
                     toggle-log => { root.toggle-log(row.id); }
                     open-folder => { root.open-folder(row.id); }
                     remove => { root.remove(row.id); }
+                  }
                 }
             }
             Rectangle { height: 40px; }

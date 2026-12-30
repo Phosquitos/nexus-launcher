@@ -415,6 +415,25 @@ impl Drop for GameService {
     }
 }
 #[cfg(test)]
+impl GameService {
+    // No bridge, network, account or saves. The ordinary finish path signals
+    // this inert process; the trace records the ordering relative to -w.
+    pub(crate) fn fixture_finish(root: &Path, trace: &Path) -> Self {
+        use std::os::unix::process::CommandExt;
+        let directory = tempfile::tempdir_in(root).unwrap();
+        let mut child = std::process::Command::new("/bin/sh").env_clear().process_group(0)
+            .current_dir(directory.path()).args(["-c",r#"trap 'echo sync >> "$1"; exit 0' INT
+                : > ready; while :; do /bin/sleep 0.02; done"#,"fake-service"]).arg(trace).spawn().unwrap();
+        let deadline = Instant::now()+Duration::from_secs(3);
+        while !directory.path().join("ready").exists() {
+            if Instant::now() >= deadline { let _=child.kill(); let _=child.wait(); panic!("inert service did not start"); }
+            thread::sleep(Duration::from_millis(5));
+        }
+        Self { child, bridge:None, socket_path:directory.path().join("unused"), _binary:File::open("/bin/sh").unwrap(),
+            _directory_fd:File::open(directory.path()).unwrap(), _directory:directory, stopping:None, check_only:false, finished:None }
+    }
+}
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::os::unix::net::UnixListener;

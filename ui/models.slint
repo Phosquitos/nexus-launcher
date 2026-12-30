@@ -67,6 +67,7 @@ export struct GameCard {
     badge-tone: string,
     status: string,
     status-tone: string,
+    transfer-percent: float,
     action: string,
     action-enabled: bool,
     busy: bool,
@@ -79,9 +80,13 @@ export struct GameCard {
 
 export struct CatalogCard {
     product-id: string,
+    action-target: string,
     title: string,
     publisher: string,
     price: string,
+    price-note: string,
+    included-with: string,
+    installed: bool,
     support: string,
     support-tone: string,
     art: image,
@@ -98,10 +103,11 @@ export struct CatalogCard {
 export struct FeaturedTile {
     product-id: string,
     title: string,
-    subtitle: string,
+    publisher: string,
+    support: string,
+    verified: bool,
+    cover: image,
     art: image,
-    loaded: bool,
-    focus-id: int,
 }
 
 export struct RuntimeFamilyRow {
@@ -116,6 +122,8 @@ export struct RuntimeFamilyRow {
 
 export struct QueuePreviewRow {
     title: string,
+    state: string,
+    percent: string,
     detail: string,
     marker: string,
     progress: float,
@@ -124,7 +132,17 @@ export struct QueuePreviewRow {
     cover-loaded: bool,
 }
 
+export struct UpdateMeter {
+    visible: bool,
+    amount: string,
+    percent: string,
+    progress: float,
+    indeterminate: bool,
+}
+
 export struct DownloadRow {
+    featured: bool,
+    state-label: string,
     id: string,
     heading: string,
     detail: string,
@@ -163,6 +181,7 @@ export struct DownloadRow {
 
 export struct MenuItem {
     key: string,
+    action: string,
     label: string,
     enabled: bool,
     danger: bool,
@@ -181,6 +200,8 @@ export struct MenuEntry {
 
 export struct Notice {
     kind: string,
+    picture: image,
+    loaded: bool,
     key: string,
     target: string,
     title: string,
@@ -269,6 +290,8 @@ export struct LibraryRow {
 export struct ContentItem {
     product-id: string,
     title: string,
+    access: string,
+    state: string,
     status: string,
     detail: string,
     action: string,

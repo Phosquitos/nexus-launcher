@@ -126,7 +126,7 @@ fn update_all_applies_reviewed_backend_and_runtimes_before_offering_restart() {
     let fallback=order.clone();let backend_order=order.clone();let launcher_order=order.clone();
     let mut batch=State::default();batch.reset(targets);
     batch.start_with_backend("verified",&plan,&[json!("reviewed-plan")],false,
-        move|target,_,_,_|{fallback.lock().unwrap().push(target.family().to_owned());let mut result=success();
+        move|target,_,_,_,_|{fallback.lock().unwrap().push(target.family().to_owned());let mut result=success();
             if target.family()=="nexus"{result.old_runtime_cleanup=Some("referenced");}result},
         move|target,_,_|{assert_eq!(target.version,"0.2.18");backend_order.lock().unwrap().push("backend".into());success()},move|target,_,_|{assert_eq!(target.version,"0.5.2");launcher_order.lock().unwrap().push("launcher".into());Ok(())}).unwrap();
     let report=finish(&mut batch);
@@ -262,7 +262,7 @@ fn component_batch_exposes_asset_transfer_only_until_verification() {
     let (go_tx,go_rx)=std::sync::mpsc::channel::<()>();
     let timeout=Duration::from_secs(5);
     let mut batch=State::default();batch.reset(targets);
-    batch.start_with_backend("run",&plan,&[json!("reviewed-plan")],false,move |target,_,_,meter|{
+    batch.start_with_backend("run",&plan,&[json!("reviewed-plan")],false,move |target,_,_,meter,phase|{
         if target.family()=="nexus" {
             let mut reader=Meter::reader(Some(meter),b"payload!".as_slice(),Some(8));
             let mut bytes=[0;4];
@@ -270,6 +270,7 @@ fn component_batch_exposes_asset_transfer_only_until_verification() {
             stage_tx.send(()).unwrap();go_rx.recv_timeout(timeout).unwrap();
             reader.read_exact(&mut bytes).unwrap();
             assert_eq!(reader.read(&mut bytes).unwrap(),0);
+            *phase.lock().unwrap()=InstallPhase{text:"Rechecking prefix dependencies before removal".into(),cleanup:true};
             stage_tx.send(()).unwrap();go_rx.recv_timeout(timeout).unwrap();
         }
         success()
@@ -279,10 +280,13 @@ fn component_batch_exposes_asset_transfer_only_until_verification() {
     assert_eq!(view["progress"]["transfer"]["componentId"],"runtime-nexus");
     assert_eq!(view["progress"]["transfer"]["receivedBytes"],4);
     assert_eq!(view["progress"]["transfer"]["totalBytes"],8);
+    assert!(view["progress"].get("cleanupPhase").is_none());
     go_tx.send(()).unwrap();stage_rx.recv_timeout(timeout).unwrap();
     let mut view=json!({});batch.project(&mut view);
     assert_eq!(view["progress"]["activeId"],"runtime-nexus");
     assert!(view["progress"].get("transfer").is_none());
+    assert_eq!(view["progress"]["cleanupPhase"],"Rechecking prefix dependencies before removal");
+    assert!(batch.running());
     go_tx.send(()).unwrap();
     assert_eq!(finish(&mut batch)["items"][1]["outcome"],"updated");
 }

@@ -6,6 +6,7 @@ use image::{
 };
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 const PORTRAIT: (u32, u32) = (600, 900);
 const WIDE: (u32, u32) = (1280, 720);
@@ -18,6 +19,13 @@ fn rgba((w, h, pixels): (u32, u32, Vec<u8>)) -> Option<RgbaImage> {
 }
 
 fn render(source: &RgbaImage, (width, height): (u32, u32), branded: bool) -> RgbaImage {
+    // Opaque art filling the canvas entirely hides the blurred background.
+    if !branded
+        && source.width() * height == source.height() * width
+        && source.pixels().all(|pixel| pixel[3] == 255)
+    {
+        return imageops::resize(source, width, height, FilterType::Triangle);
+    }
     let mut canvas = RgbaImage::from_fn(width, height, |x, y| {
         let distance = ((x as f32 / width as f32 - 0.5).powi(2)
             + (y as f32 / height as f32 - 0.3).powi(2))
@@ -83,12 +91,39 @@ fn icon(source: &RgbaImage) -> Option<Vec<u8>> {
     png(&square)
 }
 
+#[cfg(test)]
 pub(super) fn prepare(game: Option<&Value>, fallback: &[u8], cancelled: &AtomicBool) -> Artwork {
+    let deadline = Instant::now() + Duration::from_millis(1200);
+    prepare_with(game, fallback, cancelled, |url| {
+        images::shortcut_pixels(url, deadline)
+    })
+}
+
+pub(super) fn for_profile(
+    profile: &std::path::Path,
+    game: Option<&Value>,
+    cancelled: &AtomicBool,
+) -> Artwork {
+    // One network budget across every optional graphic, including redirects.
+    // Cached and embedded art remain available after the budget runs out.
+    let deadline = Instant::now() + Duration::from_millis(1200);
+    prepare_with(game, BUNDLED, cancelled, |url| {
+        images::cached_shortcut_pixels(profile, url)
+            .or_else(|| images::shortcut_pixels(url, deadline))
+    })
+}
+
+fn prepare_with(
+    game: Option<&Value>,
+    fallback: &[u8],
+    cancelled: &AtomicBool,
+    load: impl Fn(&str) -> Option<(u32, u32, Vec<u8>)> + Sync,
+) -> Artwork {
     let read = |url: &str| {
         if cancelled.load(Ordering::Acquire) {
             None
         } else {
-            images::shortcut_pixels(url).and_then(rgba)
+            load(url).and_then(rgba)
         }
     };
     let fallback_image = || {
@@ -104,25 +139,47 @@ pub(super) fn prepare(game: Option<&Value>, fallback: &[u8], cancelled: &AtomicB
                 .find_map(&read)
         })
     };
-    let poster = first(&["coverUrl", "coverDataUrl", "posterUrl"]);
-    let square = first(&["squareUrl"]);
-    let fallback = if poster.is_none() && square.is_none() { fallback_image() } else { None };
-    let cover = poster.as_ref().or(square.as_ref()).or(fallback.as_ref());
-    let branded = game.is_none();
-    // A missing hero still gets the proper wide canvas, never a stretched portrait.
-    let hero = first(&["heroUrl"]);
-    let icon = square.as_ref().or(cover).and_then(icon);
-    let portrait = cover
-        .and_then(|cover| png(&render(cover, PORTRAIT, branded)));
-    let wide = hero
-        .as_ref()
-        .or(cover)
-        .and_then(|source| png(&render(source, WIDE, branded)));
-    Artwork {
-        cover: portrait,
-        wide,
-        icon,
-    }
+    // Overlap an independent hero fetch/render with the portrait and icon.
+    // Keep ownership scoped to this request, including on cancellation.
+    std::thread::scope(|scope| {
+        let hero = std::thread::Builder::new().spawn_scoped(scope, || {
+            let hero = first(&["heroUrl"])?;
+            if cancelled.load(Ordering::Acquire) {
+                return None;
+            }
+            png(&render(&hero, WIDE, false))
+        });
+        let poster = first(&["coverUrl", "coverDataUrl", "posterUrl"]);
+        let square = first(&["squareUrl"]);
+        if cancelled.load(Ordering::Acquire) {
+            return Artwork::default();
+        }
+        let fallback = if poster.is_none() && square.is_none() {
+            fallback_image()
+        } else {
+            None
+        };
+        let cover = poster.as_ref().or(square.as_ref()).or(fallback.as_ref());
+        let branded = game.is_none();
+        // A missing hero still gets the proper wide canvas, never a stretched portrait.
+        let icon = square.as_ref().or(cover).and_then(icon);
+        let portrait = cover.and_then(|cover| png(&render(cover, PORTRAIT, branded)));
+        let wide = hero
+            .ok()
+            .and_then(|worker| worker.join().ok())
+            .flatten()
+            .or_else(|| {
+                if cancelled.load(Ordering::Acquire) {
+                    return None;
+                }
+                cover.and_then(|source| png(&render(source, WIDE, branded)))
+            });
+        Artwork {
+            cover: portrait,
+            wide,
+            icon,
+        }
+    })
 }
 
 #[cfg(test)]
@@ -137,6 +194,38 @@ mod tests {
     }
     fn decoded(bytes: Option<Vec<u8>>) -> RgbaImage {
         image::load_from_memory(&bytes.unwrap()).unwrap().to_rgba8()
+    }
+    #[test]
+    fn shortcut_art_only_reuses_exact_full_size_cached_sources() {
+        let (_root, profile) = crate::surface_cache::test_profile();
+        let url = "https://store-images.s-microsoft.com/image/poster";
+        let data = [1, 0, 0, 0, 1, 0, 0, 0, 90, 10, 20, 255];
+        crate::surface_cache::write(&profile, "shelf-art", url, 64, &data).unwrap();
+        assert!(images::cached_shortcut_pixels(&profile, url).is_none());
+        crate::surface_cache::write(&profile, "art", url, 24, &data).unwrap();
+        assert_eq!(
+            images::cached_shortcut_pixels(&profile, url),
+            Some((1, 1, vec![90, 10, 20, 255]))
+        );
+        assert!(images::cached_shortcut_pixels(&profile, &format!("{url}2")).is_none());
+    }
+    #[test]
+    fn cancelled_art_never_starts_fetches() {
+        let saved = json!({"coverUrl":"cover","heroUrl":"hero"});
+        let art = prepare_with(Some(&saved), BUNDLED, &AtomicBool::new(true), |_| {
+            panic!("cancelled")
+        });
+        assert!(art.cover.is_none() && art.wide.is_none() && art.icon.is_none());
+    }
+    #[test]
+    fn expired_budget_skips_remote_but_allows_embedded_art() {
+        let past = Instant::now() - Duration::from_secs(1);
+        assert!(
+            images::shortcut_pixels("https://store-images.s-microsoft.com/image/poster", past)
+                .is_none()
+        );
+        let local = solid(2, 1, [1, 2, 3, 255]);
+        assert_eq!(images::shortcut_pixels(&local, past).unwrap().0, 2);
     }
     #[test]
     fn steam_artwork_uses_saved_cover_and_separate_hero_without_stretching() {
@@ -182,7 +271,11 @@ mod tests {
     }
     #[test]
     fn steam_artwork_without_store_art_keeps_the_bundled_icon_shape() {
-        let art = prepare(Some(&json!({"title":"Local game"})), BUNDLED, &AtomicBool::new(false));
+        let art = prepare(
+            Some(&json!({"title":"Local game"})),
+            BUNDLED,
+            &AtomicBool::new(false),
+        );
         let icon = decoded(art.icon);
         assert_eq!(icon.dimensions(), (ICON, ICON));
     }

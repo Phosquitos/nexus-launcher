@@ -396,8 +396,7 @@ impl Controller {
     }
 
     pub(super) fn open_party_recipient_picker(&mut self, ui: &App) {
-        if !self.pad_mode
-            || !ui.window().is_visible()
+        if !ui.window().is_visible()
             || self.picker.is_some()
             || self.dialog.is_some()
         {
@@ -406,17 +405,15 @@ impl Controller {
         let Some(view) = self.party_recipient_view().filter(|v| v.can_choose) else {
             return;
         };
+        let mut options = vec![(String::new(), self.lang.t("social.choose_a_friend_35a26f"), view.selected.is_empty())];
+        options.extend(view.options.into_iter().map(|(token, name)| {
+            let selected = token == view.selected;
+            (token, name, selected)
+        }));
         self.picker = Some(PickerState {
             kind: PICKER.into(),
             title: self.lang.t("social.choose_a_friend_35a26f"),
-            options: view
-                .options
-                .into_iter()
-                .map(|(token, name)| {
-                    let selected = token == view.selected;
-                    (token, name, selected)
-                })
-                .collect(),
+            options,
         });
         self.paint(ui);
     }

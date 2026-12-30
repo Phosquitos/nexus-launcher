@@ -1,5 +1,5 @@
 // Design tokens. Controls use the approved Soft B design (2026-11-22).
-// Existing primary-action and Xbox accent greens are preserved.
+// Reserve the Xbox action accent for Play and the update-available notice.
 // Source of truth: upstream/src/renderer/styles.css (tokens block plus the
 // desktop storefront overrides), controls.css (control geometry, focus ring,
 // switch), game-details.css, xbox-social.css, xbox-desktop-social.css,
@@ -19,14 +19,20 @@ export global Tokens {
     out property <color> faint: #737980;
     out property <color> green: #65a945;
     out property <color> green-hover: #75b755;
-    out property <color> action-green: #2e7d32;
-    out property <color> action-green-hover: #358237;
-    out property <color> play-green: #2c7648;
-    out property <color> play-green-hover: #327f50;
+    out property <color> primary-fill: #53555a;
+    out property <color> primary-hover: #62656b;
+    out property <color> xbox-action: #107c10;
+    out property <color> xbox-action-hover: #138813;
     out property <color> danger: #f17070;
     out property <color> focus-ring: #a9d792;
     out property <color> pad-focus-ring: #a0bb98;
     out property <color> control-border: #303640;
+    out property <color> dark-control: #161a1c;
+    out property <color> dark-pressed: #303937;
+    out property <color> dark-hover: #414948;
+    out property <color> dark-border: #ffffff26;
+    out property <color> dark-selected: #def5db;
+    out property <color> dark-ink: #142118;
     out property <color> amber: #e3bd69;
     out property <color> scroll-track: #2a2d31;
 
@@ -62,7 +68,7 @@ export global Tokens {
 
     // Social surface palette (xbox-social.css --social-* and the Xbox accent).
     out property <color> social-app: #1a1b1e;
-    out property <color> social-surface: #24262a;
+    out property <color> social-surface: #101215;
     out property <color> social-button: #303640;
     out property <color> social-hover: #414d5d;
     out property <color> social-muted: #ffffffa6;

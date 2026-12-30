@@ -34,6 +34,22 @@ fn absolute(value: &Value) -> Option<&Path> {
 fn overlaps(left: &Path, right: &Path) -> bool {
     left.starts_with(right) || right.starts_with(left)
 }
+// Compare registered prefix locations, not folder names in the game payload.
+fn covers_prefix(view: &Value, path: &Path) -> bool {
+    use crate::core_prefix::Identity;
+    view["games"].as_array().into_iter().flatten().any(|row| {
+        let Some(id) = row["id"].as_str() else { return false; };
+        let data = absolute(&row["runtimePrefixDataRoot"])
+            .or_else(|| absolute(&row["importedRuntimeContext"]["dataRoot"]))
+            .or_else(|| absolute(&row["importedRuntimeContext"]["runtimeRoot"]).and_then(Path::parent))
+            .or_else(|| absolute(&view["settings"]["runtimeRoot"]).and_then(Path::parent));
+        let Some(data) = data else { return false; };
+        let identity = Identity::parse(&row["runtimePrefixIdentity"]).unwrap_or(Identity::Game);
+        identity.paths(data, id).is_ok_and(|paths| {
+            overlaps(path, &paths.compatibility) || overlaps(path, &paths.legacy_wine)
+        })
+    })
+}
 #[derive(Default, Debug, PartialEq, Eq)]
 struct Totals {
     entries: u64,
@@ -151,16 +167,13 @@ struct Target {
     parent: crate::core_game_libraries::Location,
     game: Value,
     path: PathBuf,
-    addons: usize,
 }
-fn target(profile: &Path, id: &str) -> io::Result<(Value, Option<Target>)> {
+fn target(profile: &Path, id: &str, view: &Value) -> io::Result<(Value, Option<Target>)> {
     if !crate::game_shortcuts::valid_id(id) {
         return Err(invalid("Choose a saved game"));
     }
     let owner = fs::metadata("/proc/self")?.uid();
     let dir = profile_directory(profile, owner)?;
-    // No account, backend or gameplay lock is acquired by this metadata read.
-    let view = crate::core::snapshot_including_hidden(profile)?;
     let games = view["games"]
         .as_array()
         .ok_or_else(|| invalid("The saved library is unavailable"))?;
@@ -179,6 +192,7 @@ fn target(profile: &Path, id: &str) -> io::Result<(Value, Option<Target>)> {
             "Finish the interrupted installation update before reviewing this folder",
         ));
     }
+    if covers_prefix(view, path) { return Err(invalid(PROTECTED_FOLDER)); }
     if games
         .iter()
         .filter(|row| row["id"] != id)
@@ -209,7 +223,8 @@ fn target(profile: &Path, id: &str) -> io::Result<(Value, Option<Target>)> {
             "Finish or cancel the pending installation or add-on before reviewing this folder",
         ));
     }
-    let (receipt, target) = crate::core_install_state::parent_game(&dir, owner, id)?;
+    if !game["removalIdentity"].is_string() { return Ok((result, None)); }
+    let (receipt, target) = crate::core_install_state::bound_parent(&dir, owner, id)?;
     if receipt["base"] != game["storeId"]
         || receipt["offer"] != game["offerProductId"]
         || receipt["library"] != game["library"]
@@ -224,7 +239,6 @@ fn target(profile: &Path, id: &str) -> io::Result<(Value, Option<Target>)> {
             "The installation folder is mounted separately from its library",
         ));
     }
-    let addons = crate::core_install_state::content_products(profile, &dir, owner, id)?.len();
     let target = Target {
         profile: dir,
         owner,
@@ -232,23 +246,23 @@ fn target(profile: &Path, id: &str) -> io::Result<(Value, Option<Target>)> {
         parent: owner_boundary,
         game: game.clone(),
         path: path.to_owned(),
-        addons,
     };
     Ok((result, Some(target)))
 }
 
 pub(crate) fn preview(profile: &Path, id: &str) -> io::Result<Value> {
-    if let Some(game)=imported_game(profile,id)? {
+    let view = crate::core::snapshot_including_hidden(profile)?;
+    if let Some(game)=imported_game(&view,id) {
         let mut result=json!({"id":id,"path":game["path"],"kind":"library-only"});
-        if let Ok(folder) = imported_folder(profile, &game) {
+        if let Ok(folder) = imported_folder(profile, game, &view) {
             result["kind"] = "installation-folder".into();
             result["deleteReview"] = folder.token.into();
         }
         return Ok(result);
     }
-    let (mut result, target) = target(profile, id)?;
+    let (mut result, target) = target(profile, id, &view)?;
     if let Some(target) = target {
-        if target.addons == 0 && target.lock().is_ok() {
+        if target.lock().is_ok() {
             result["kind"] = "installation-folder".into();
             result["deleteReview"] = target.review()?;
         }
@@ -261,11 +275,9 @@ impl Target {
         let id = self.game["id"]
             .as_str()
             .ok_or_else(|| invalid("The saved game identifier is unavailable"))?;
-        Ok(json!(crate::core_install_state::receipt_version(
-            &self.profile,
-            self.owner,
-            id
-        )?))
+        let current = crate::core_install_state::receipt_version(&self.profile, self.owner, id)?;
+        if self.game["removalIdentity"] != current { return Err(invalid("The installation record changed")); }
+        Ok(json!(current))
     }
     fn lock(&self) -> io::Result<File> {
         let lock = OpenOptions::new()
@@ -294,35 +306,47 @@ fn protected_name(name:&str)->bool {
     matches!(name.as_str(),"save"|"saves"|"saved games"|"savedgames"|"userdata"|"compatdata"|"pfx"|"mods"|".git"|".ssh"|".config")
         || [".sav",".save",".savegame",".kdbx"].iter().any(|suffix|name.ends_with(suffix))
 }
-fn imported_game(profile:&Path,id:&str)->io::Result<Option<Value>> {
-    Ok(crate::core::snapshot_including_hidden(profile)?["games"].as_array().into_iter().flatten()
-        .find(|row|row["id"]==id&&row["origin"]=="import").cloned())
+fn imported_game<'a>(view: &'a Value, id: &str) -> Option<&'a Value> {
+    view["games"].as_array()?.iter().find(|row| row["id"] == id && row["origin"] == "import")
 }
-struct FolderReview {path:PathBuf, parent:File, folder:File, leaf:String, token:String}
-fn reviewed_folder(path:PathBuf,folder:File,owner:u32)->io::Result<FolderReview> {
-    let parent_path=path.parent().ok_or_else(||invalid("Choose a game folder, not a storage root"))?;
-    let parent=descend(crate::core::directory(Path::new("/"))?,parent_path.strip_prefix("/").map_err(|_|invalid("Invalid game folder"))?,None)?;
-    let leaf=path.file_name().and_then(|p|p.to_str()).filter(|s|s.len()<=100&&!s.starts_with('.')&&!s.chars().any(char::is_control)).ok_or_else(||invalid("Unsafe installation folder name"))?.to_owned();
-    let meta=folder.metadata()?;
-    if meta.uid()!=owner || meta.mode()&0o022!=0 || mount_id(&folder)?!=mount_id(&parent)?
-        || fs::read_link(beneath(&folder))?!=path || fs::read_link(beneath(&parent))?!=parent_path {
-        return Err(invalid("The game folder is shared, mounted separately, or changed during review"));
-    }
+
+pub(crate) fn folder_identity(path: &Path, folder: &File, import: Option<&Value>) -> io::Result<String> {
     use std::hash::{Hash, Hasher};
     let mut location = std::collections::hash_map::DefaultHasher::new();
     path.hash(&mut location);
-    let token=format!("{}:{}:{}:{}",meta.dev(),meta.ino(),mount_id(&folder)?,location.finish());
+    if let Some(game) = import {
+        // Import IDs are path-derived. A different game can reuse this inode.
+        game["storeId"].as_str().hash(&mut location);
+        game["packageName"].as_str().hash(&mut location);
+    }
+    let meta = folder.metadata()?;
+    Ok(format!("{}:{}:{}:{}", meta.dev(), meta.ino(), mount_id(folder)?, location.finish()))
+}
+struct FolderReview {path:PathBuf, parent:File, folder:File, leaf:String, token:String}
+fn reviewed_folder(path:PathBuf,folder:File,owner:u32)->io::Result<FolderReview> {
+    checked_folder(path, folder, owner, None)
+}
+fn checked_folder(path:PathBuf,folder:File,owner:u32,import:Option<&Value>)->io::Result<FolderReview> {
+    let forbidden = if import.is_some() { crate::core::GAME_DATA_FORBIDDEN } else { 0o022 };
+    let parent_path=path.parent().ok_or_else(||invalid("Choose a game folder, not a storage root"))?;
+    let parent=descend(crate::core::directory(Path::new("/"))?,parent_path.strip_prefix("/").map_err(|_|invalid("Invalid game folder"))?,None)?;
+    let leaf=path.file_name().and_then(|p|p.to_str()).filter(|s|(import.is_some() || s.len()<=100)&&!s.starts_with('.')&&!s.chars().any(char::is_control)).ok_or_else(||invalid("Unsafe installation folder name"))?.to_owned();
+    let meta=folder.metadata()?;
+    if meta.uid()!=owner || meta.mode()&forbidden!=0 || mount_id(&folder)?!=mount_id(&parent)?
+        || fs::read_link(beneath(&folder))?!=path || fs::read_link(beneath(&parent))?!=parent_path {
+        return Err(invalid("The game folder is shared, mounted separately, or changed during review"));
+    }
+    let token = folder_identity(&path, &folder, import)?;
     Ok(FolderReview{path,parent,folder,leaf,token})
 }
-fn imported_folder(profile:&Path,game:&Value)->io::Result<FolderReview> {
+fn imported_folder(profile:&Path,game:&Value,state:&Value)->io::Result<FolderReview> {
     let path=absolute(&game["path"]).ok_or_else(||invalid("The imported installation has no folder"))?.to_owned();
-    let inspected=crate::core_import::inspect(&path)?;
-    if inspected["id"]!=game["id"] || !crate::core_import::same_import(game,&inspected) {
-        return Err(invalid("The imported game folder or manifest changed. Reimport it before deleting."));
-    }
-    let state=crate::core::snapshot_including_hidden(profile)?;
+    // The fresh all-games view already checked the manifest and import identity.
+    let expected = game["removalIdentity"].as_str().ok_or_else(||
+        invalid("The imported game folder or manifest changed. Reimport it before deleting."))?;
     let homes=[std::env::var_os("HOME").map(PathBuf::from),absolute(&state["settings"]["runtimeRoot"]).map(Path::to_owned),
         absolute(&state["settings"]["dataRoot"]).map(Path::to_owned)];
+    if covers_prefix(state, &path) { return Err(invalid(PROTECTED_FOLDER)); }
     if overlaps(&path,profile) || homes.iter().flatten().any(|p|p.starts_with(&path))
         || state["gameLibraries"]["locations"].as_array().into_iter().flatten().filter_map(|row|absolute(&row["path"])).any(|p|p.starts_with(&path))
         || state["games"].as_array().into_iter().flatten().any(|row|row["id"]!=game["id"]&&absolute(&row["path"]).is_some_and(|p|overlaps(p,&path)))
@@ -331,9 +355,10 @@ fn imported_folder(profile:&Path,game:&Value)->io::Result<FolderReview> {
     }
     let owner=fs::metadata("/proc/self")?.uid();
     let folder=descend(crate::core::directory(Path::new("/"))?,path.strip_prefix("/").map_err(|_|invalid("Invalid folder"))?,None)?;
-    let info=folder.metadata()?;
-    if inspected["importIdentity"]["device"]!=info.dev() || inspected["importIdentity"]["inode"]!=info.ino() {return Err(invalid("The imported game folder changed"));}
-    reviewed_folder(path,folder,owner)
+    // Completed game data may be group-writable. Download stages stay private.
+    let target = checked_folder(path, folder, owner, Some(game))?;
+    if target.token != expected { return Err(invalid("The imported game folder changed")); }
+    Ok(target)
 }
 impl FolderReview {
     fn delete(&self)->io::Result<()> {
@@ -514,15 +539,16 @@ pub(crate) fn delete_files(profile:&Path,id:&str,expected:&str)->io::Result<()> 
     let owner=fs::metadata("/proc/self")?.uid();
     let lease=profile_directory(profile,owner)?;
     lease.try_lock().map_err(|_|invalid("Finish the current operation before deleting the game"))?;
-    if let Some(game)=imported_game(profile,id)? {
-        let target=imported_folder(profile,&game)?;
+    let view = crate::core::snapshot_including_hidden(profile)?;
+    if let Some(game)=imported_game(&view,id) {
+        let target=imported_folder(profile, game, &view)?;
         if target.token!=expected {return Err(invalid("The folder changed. Reopen the installation review."));}
         target.delete()?;
-        return crate::core_game_visibility::hide_deleted_import(&lease,owner,&game,id);
+        return crate::core_game_visibility::hide_deleted_import(&lease,owner,game,id);
     }
-    let (_,target)=target(profile,id)?;
+    let (_,target)=target(profile,id,&view)?;
     let target=target.ok_or_else(||invalid("The game installation could not be verified"))?;
-    if target.addons!=0 || target.review()?!=expected {return Err(invalid("Reopen the installation review. Separate add-ons must be kept."));}
+    if target.review()?!=expected {return Err(invalid("Reopen the installation review. Separate add-ons must be kept."));}
     let lock=target.lock()?;
     let stamp=Stamp::of(&lock.metadata()?);
     let leaf = Path::new(&target.path).file_name().and_then(|name| name.to_str())
@@ -596,6 +622,31 @@ mod tests {
     }
 
     #[test]
+    fn managed_launch_checks_the_receipt_even_when_removal_is_not_projected() {
+        let (root, profile, _) = deletion_fixture("owned-test");
+        let settings = json!({"settings":{"runtimeRoot":root.path().join("runtime")}});
+        fs::write(profile.join("launcher-state.json"), settings.to_string()).unwrap();
+        let lease = crate::core::directory(&profile).unwrap();
+        let owner = lease.metadata().unwrap().uid();
+        let game = crate::core::snapshot(&profile).unwrap()["games"][0].clone();
+        let current = || crate::core::launch_view(&profile, "owned-test").unwrap()["games"][0].clone();
+        let matches = |row: &Value| crate::core_play::matches_launch_row(&lease, owner, &game, row);
+        let mut row = current();
+        assert!(game["removalIdentity"].is_string());
+        assert!(row.get("removalIdentity").is_none());
+        assert_ne!(row, game);
+        assert!(matches(&row));
+        row["executable"] = "Other.exe".into();
+        assert!(!matches(&row));
+
+        let receipt = profile.join("rust-install-owned-test.json");
+        let previous = profile.join("previous");
+        fs::rename(&receipt, &previous).unwrap();
+        fs::copy(previous, receipt).unwrap();
+        assert!(!matches(&current()));
+    }
+
+    #[test]
     fn game_removal_deletes_only_reviewed_clean_fixture_and_preserves_saves() {
         let (root,profile,path)=deletion_fixture("owned-test");
         let sav=root.path().join("separate-prefix.save");fs::write(&sav,b"untouched").unwrap();
@@ -603,6 +654,7 @@ mod tests {
         assert_eq!(review["kind"],"installation-folder");
         assert!(review.get("files").is_none());
         let token=review["deleteReview"].as_str().unwrap();
+        assert_eq!(crate::core::snapshot(&profile).unwrap()["games"][0]["removalIdentity"], token);
         assert!(delete_files(&profile,"owned-test","1:2:3").is_err());assert!(path.exists());
         let lock=File::open(path.join(LOCK)).unwrap();lock.try_lock().unwrap();
         assert!(delete_files(&profile,"owned-test",token).is_err());drop(lock);
@@ -668,6 +720,7 @@ mod tests {
         fs::create_dir(&profile).unwrap();fs::create_dir(&path).unwrap();
         fs::write(path.join("MicrosoftGame.config"),br#"<Game><StoreId>AAA000000001</StoreId><Identity Name="Fixture.Base"/><ExecutableList><Executable TargetDeviceFamily="PC" Name="Game.exe"/></ExecutableList></Game>"#).unwrap();
         fs::write(path.join("Game.exe"),b"MZ fixture").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o775)).unwrap();
         let game=crate::core_import::inspect(&path).unwrap();
         let id=game["id"].as_str().unwrap().to_owned();
         assert_eq!(game["installState"],"imported","A manifest-bearing import can be deleted even when it is not playable");
@@ -676,9 +729,128 @@ mod tests {
         fs::create_dir(path.join("mods")).unwrap();
         fs::write(path.join("mods/local.sav"),b"fixture").unwrap();
         let review=preview(&profile,&id).unwrap();assert_eq!(review["kind"],"installation-folder");
-        delete_files(&profile,&id,review["deleteReview"].as_str().unwrap()).unwrap();
+        let snapshot = crate::core::snapshot(&profile).unwrap();
+        let token = snapshot["games"][0]["removalIdentity"].as_str().unwrap();
+        assert_eq!(review["deleteReview"], token);
+        assert!(delete_files(&profile,&id,"1:2:3:4").is_err());
+        delete_files(&profile,&id,token).unwrap();
         assert!(!path.exists());assert_eq!(fs::read(save).unwrap(),b"unchanged");
         assert!(!crate::core::snapshot(&profile).unwrap()["games"].as_array().unwrap().iter().any(|row|row["id"]==id));
+    }
+
+    #[test]
+    fn game_removal_rejects_changed_receipt_or_separate_content() {
+        let (_root, profile, path) = deletion_fixture("owned-test");
+        let old = crate::core::snapshot(&profile).unwrap()["games"][0]["removalIdentity"].clone();
+        let receipt = profile.join("rust-install-owned-test.json");
+        let saved = fs::read(&receipt).unwrap();
+        fs::rename(&receipt, profile.join("previous")).unwrap();
+        fs::write(&receipt, &saved).unwrap();
+        let fresh = crate::core::snapshot(&profile).unwrap()["games"][0]["removalIdentity"].clone();
+        assert_ne!(old, fresh);
+        assert!(delete_files(&profile,"owned-test",old.as_str().unwrap()).is_err());
+        let mut addon: Value = serde_json::from_slice(&saved).unwrap();
+        addon["kind"] = "content".into();
+        addon["schema"] = 4.into();
+        addon["library"] = json!({"path":profile.join("Games")});
+        addon["parentInstall"] = "owned-test".into();
+        fs::write(profile.join("rust-install-addon.json"), addon.to_string()).unwrap();
+        assert!(crate::core::snapshot(&profile).unwrap()["games"][0]["removalIdentity"].is_null());
+        assert!(delete_files(&profile,"owned-test",fresh.as_str().unwrap()).is_err());
+        assert!(path.join("Game.exe").exists());
+    }
+
+    #[test]
+    fn game_removal_explicit_reimport_rebinds_only_the_verified_game() {
+        for hidden in [false, true] {
+            let root = tempfile::tempdir_in(crate::core::profiles_root()).unwrap();
+            let profile = root.path().join("service");
+            let path = root.path().join("a".repeat(101));
+            fs::create_dir(&profile).unwrap();
+            fs::create_dir(&path).unwrap();
+            let manifest = |package: &str| fs::write(path.join("MicrosoftGame.config"),
+                format!(r#"<Game><StoreId>AAA000000001</StoreId><Identity Name="{package}"/></Game>"#)).unwrap();
+            manifest("Fixture.Base");
+            let mut first = crate::core_import::inspect(&path).unwrap();
+            first["runtimePrefixIdentity"] = json!({"layout":"game"});
+            first["lastPlayedAt"] = json!(12345);
+            let id = first["id"].as_str().unwrap();
+            fs::write(profile.join("launcher-state.json"), json!({"games":[first]}).to_string()).unwrap();
+            let row = || crate::core::snapshot(&profile).unwrap()["games"][0].clone();
+            let old = row();
+            if hidden { assert!(crate::core_game_visibility::hide(&profile,&old,id).unwrap().is_empty()); }
+            let sibling = root.path().join("previous");
+            fs::rename(&path,&sibling).unwrap();
+            fs::create_dir(&path).unwrap();
+            manifest("Fixture.Base");
+            assert!(crate::core::snapshot_including_hidden(&profile).unwrap()["games"][0]["removalIdentity"].is_null());
+            assert!(delete_files(&profile,id,old["removalIdentity"].as_str().unwrap()).is_err());
+            crate::core_import::register(&profile,&path,None).unwrap();
+            let fresh = row();
+            for key in ["importIdentity", "runtimePrefixIdentity", "lastPlayedAt"] { assert_eq!(fresh[key],first[key]); }
+            assert_ne!(fresh["removalIdentity"],old["removalIdentity"]);
+            assert!(delete_files(&profile,id,old["removalIdentity"].as_str().unwrap()).is_err());
+            let token = fresh["removalIdentity"].as_str().unwrap();
+            if hidden {
+                delete_files(&profile,id,token).unwrap();
+            } else {
+                manifest("Fixture.Other");
+                crate::core_import::register(&profile,&path,None).unwrap();
+                let other = row();
+                assert_eq!(other["packageName"],"Fixture.Other");
+                assert!(delete_files(&profile,id,token).is_err());
+                assert!(path.exists());
+                delete_files(&profile,id,other["removalIdentity"].as_str().unwrap()).unwrap();
+            }
+            assert!(!path.exists() && sibling.join("MicrosoftGame.config").exists());
+        }
+    }
+
+    #[test]
+    fn game_removal_import_rejects_replacement_symlink_overlap_and_missing() {
+        let root = tempfile::tempdir_in(crate::core::profiles_root()).unwrap();
+        let profile = root.path().join("service");
+        let path = root.path().join("AoE III DE");
+        let sibling = root.path().join("sibling");
+        let config = br#"<Game><StoreId>AAA000000001</StoreId><Identity Name="Fixture.Base"/></Game>"#;
+        for dir in [&profile, &path, &sibling] { fs::create_dir(dir).unwrap(); }
+        for dir in [&path, &sibling] { fs::write(dir.join("MicrosoftGame.config"), config).unwrap(); }
+        let game = crate::core_import::inspect(&path).unwrap();
+        let id = game["id"].as_str().unwrap();
+        let save = |rows: Value| fs::write(profile.join("launcher-state.json"), json!({"games":rows}).to_string()).unwrap();
+        save(json!([game]));
+        let snapshot = crate::core::snapshot(&profile).unwrap();
+        let token = snapshot["games"][0]["removalIdentity"].as_str().unwrap();
+        let mut protected = game.clone();
+        protected["runtimePrefixDataRoot"] = json!(path.join("saved-data"));
+        save(json!([protected]));
+        assert!(delete_files(&profile,id,token).is_err());
+        let nested = path.join("second");
+        fs::create_dir(&nested).unwrap();
+        fs::write(nested.join("MicrosoftGame.config"), config).unwrap();
+        let child = crate::core_import::inspect(&nested).unwrap();
+        save(json!([game,child]));
+        assert!(delete_files(&profile,id,token).is_err());
+        let child_token = crate::core::snapshot(&profile).unwrap()["games"][1]["removalIdentity"].as_str().unwrap().to_owned();
+        assert!(delete_files(&profile,child["id"].as_str().unwrap(),&child_token).is_err());
+        save(json!([game]));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(delete_files(&profile,id,token).is_err());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o775)).unwrap();
+        let original = root.path().join("original");
+        fs::rename(&path,&original).unwrap();
+        let missing = crate::core::snapshot(&profile).unwrap();
+        assert!(missing["games"][0]["removalIdentity"].is_null());
+        assert!(delete_files(&profile,id,token).is_err());
+        symlink(&sibling,&path).unwrap();
+        assert!(delete_files(&profile,id,token).is_err());
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("MicrosoftGame.config"), config).unwrap();
+        assert!(delete_files(&profile,id,token).is_err());
+        assert!(crate::core::snapshot(&profile).unwrap()["games"][0]["removalIdentity"].is_null());
+        assert!(crate::core_game_visibility::hide(&profile,&missing["games"][0],id).unwrap().is_empty());
+        for dir in [&original,&sibling,&path] { assert_eq!(fs::read(dir.join("MicrosoftGame.config")).unwrap(),config); }
     }
 
     #[test]

@@ -1,5 +1,6 @@
 #[path="controller_surface_cache.rs"]mod surface_cache_controller;
 #[path="controller_warm_home.rs"]mod warm_home_controller;
+#[path="controller_picks.rs"]mod picks;
 #[path="controller_retained_log.rs"]mod retained_controller;
 #[path="controller_notifications.rs"]mod notification_controller;
 #[path="controller_overlay.rs"]mod overlay_controller;
@@ -73,6 +74,7 @@ struct HomeArtwork {
     details: Option<Json>,
     retry: bool,
     retried: bool,
+    missing_retry_at: Option<std::time::Instant>,
 }
 
 struct RecentArtwork {
@@ -180,8 +182,8 @@ mod install_flow_tests {
         assert!(!ctrl.can_install_detail(),"A marketing badge is not a licence");
         let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()as u64;
         let proof=|account:&str,expiry:u64|Json::from_value(&json!({"account":account,"configuredMarket":"CZ","expiresAtMs":expiry,"accessByProductId":{(id):"gamepass"}}));
-        ctrl.store_access=Some(proof("fixture",now+60000));assert!(ctrl.can_install_detail(),"Home must allow the same verified package preview as Library");
-        ctrl.store_access=Some(proof("other",now+60000));assert!(!ctrl.can_install_detail());ctrl.store_access=Some(proof("fixture",now-1));assert!(!ctrl.can_install_detail());
+        ctrl.store_access.insert(id.into(),proof("fixture",now+60000));assert!(ctrl.can_install_detail(),"Home must allow the same verified package preview as Library");
+        ctrl.store_access.insert(id.into(),proof("other",now+60000));assert!(!ctrl.can_install_detail());ctrl.store_access.insert(id.into(),proof("fixture",now-1));assert!(!ctrl.can_install_detail());
     }
     #[test]
     fn flight_sim_standard_detail_targets_only_the_verified_base() {
@@ -192,11 +194,11 @@ mod install_flow_tests {
         c.detail=DetailState{open:true,kind:"catalog".into(),product_id:offer.into(),back_to:"store".into(),..Default::default()};
         assert!(!c.can_install_detail());
         let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
-        let rights=|account:&str,market:&str,at:u64|Some(Json::from_value(&json!({"account":account,"configuredMarket":market,"expiresAtMs":at,"accessByProductId":{},"subscriptionBaseByOffer":{(offer):base}})));
+        let rights=|account:&str,market:&str,at:u64|Json::from_value(&json!({"account":account,"configuredMarket":market,"expiresAtMs":at,"accessByProductId":{},"subscriptionBaseByOffer":{(offer):base}}));
         for bad in [rights("other","DE",now+60_000),rights("fixture","CZ",now+60_000),rights("fixture","DE",now-1)] {
-            c.store_access=bad;assert!(!c.can_install_detail());
+            c.store_access.insert(offer.into(),bad);assert!(!c.can_install_detail());
         }
-        c.store_access=rights("fixture","DE",now+60_000);assert!(c.can_install_detail());
+        c.store_access.insert(offer.into(),rights("fixture","DE",now+60_000));assert!(c.can_install_detail());
         assert_eq!(c.detail_install_product(),base);assert_eq!(c.product_access(offer),None);
         c.snapshot.set("downloads",Some(Json::from_value(&json!([{"id":"fixture","productId":base,"status":"queued"}]))));
         assert!(c.detail_install_queued());assert!(!c.can_install_detail());
@@ -210,10 +212,10 @@ mod install_flow_tests {
         ctrl.detail=DetailState{open:true,kind:"catalog".into(),product_id:id.into(),back_to:"store".into(),..Default::default()};
         assert!(!ctrl.can_install_detail());
         let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
-        let proof=|account:&str,market:&str,expiry:u64|Some(Json::from_value(&json!({"account":account,"configuredMarket":market,"expiresAtMs":expiry,"accessByProductId":{},"bundleInstallByProductId":{(id):true}})));
-        ctrl.store_access=proof("fixture","PL",now+60_000);assert!(ctrl.can_install_detail());assert!(ctrl.detail_bundle_install());assert_eq!(ctrl.product_access(id),None);
+        let proof=|account:&str,market:&str,expiry:u64|Json::from_value(&json!({"account":account,"configuredMarket":market,"expiresAtMs":expiry,"accessByProductId":{},"bundleInstallByProductId":{(id):true}}));
+        ctrl.store_access.insert(id.into(),proof("fixture","PL",now+60_000));assert!(ctrl.can_install_detail());assert!(ctrl.detail_bundle_install());assert_eq!(ctrl.product_access(id),None);
         for bad in [proof("other","PL",now+60_000),proof("fixture","US",now+60_000),proof("fixture","PL",now-1)] {
-            ctrl.store_access=bad;assert!(!ctrl.can_install_detail());
+            ctrl.store_access.insert(id.into(),bad);assert!(!ctrl.can_install_detail());
         }
     }
     #[test]
@@ -255,11 +257,14 @@ mod install_flow_tests {
         let mut ctrl=Controller::new(Lang::new("en"));
         ctrl.snapshot=Json::from_value(&json!({"auth":{"stored":true,"running":false,"username":"fixture"},"credentialStore":{"provider":"portable"},"settings":{"market":"CZ"}}));
         let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+        ctrl.store_access_batch=vec!["AAA000000001".into()];
         ctrl.merge_store_access(&json!({"account":"fixture","configuredMarket":"CZ","expiresAtMs":now+60_000,"accessByProductId":{"AAA000000001":"gamepass"}}));
+        ctrl.store_access_batch=vec!["AAA000000002".into(),"AAA000000003".into()];
         ctrl.merge_store_access(&json!({"account":"fixture","configuredMarket":"CZ","expiresAtMs":now+120_000,"accessByProductId":{"AAA000000002":"owned"},"bundleInstallByProductId":{"AAA000000003":true}}));
         assert_eq!(ctrl.product_access("AAA000000001").as_deref(),Some("gamepass"));
         assert_eq!(ctrl.product_access("AAA000000002").as_deref(),Some("owned"));
         assert!(ctrl.bundle_install_available("AAA000000003"));
+        ctrl.store_access_batch=vec!["AAA000000004".into()];
         let other=json!({"account":"other","configuredMarket":"CZ","expiresAtMs":now+120_000,"accessByProductId":{"AAA000000004":"owned"}});
         ctrl.merge_store_access(&other);
         assert!(ctrl.product_access("AAA000000004").is_none());
@@ -292,6 +297,10 @@ pub struct Controller {
     lang: Lang,
     language_preference: String,
     snapshot: Json,
+    projected: std::cell::OnceCell<std::rc::Rc<LocalGames>>,
+    pub(crate) store_posters: Vec<Option<String>>,
+    pub(crate) queue_visible: std::collections::HashSet<String>,
+    queue_art_dirty: bool,
     has_snapshot: bool,
     requested_snapshot: bool,
     startup_account_until: Option<std::time::Instant>,
@@ -300,6 +309,7 @@ pub struct Controller {
     pub page: String,
     pub(crate) release_notes: crate::release_notes::History,
     pub(crate) queue_updates: bool,
+    pending_update_history: Option<(String, crate::core_queue_history::Selection)>,
     pub search: String,
     pub submitted_search: String,
     pub search_open: bool,
@@ -334,6 +344,8 @@ pub struct Controller {
     pub snapshot_pending: bool,
     pub initial_pending: bool,
     backend_bootstrap_pending: bool,
+    // Let the first usable frame render before issuing optional startup reads.
+    startup_frame_seen: Option<bool>,
     activity_cache: Vec<(ActivityKey,std::time::Instant,Json)>,
     home_feed_requests: [Option<(String,Option<String>)>;2],
     store_search_request: Option<String>,
@@ -349,7 +361,9 @@ pub struct Controller {
     pub recent_collection_open:bool,
     // Library page state (source keeps App mounted, so filters survive paging).
     pub library: LibraryState,
-    library_request: Option<String>,
+    // Core has one Library worker. Keep its ownership even after the
+    // requested account/filter changes, until the matching reply arrives.
+    library_request: Option<(String, u64)>,
     package_request: Option<(String, PackageOrigin)>,
     package_attached: bool,
     package_scope: Option<PackageScope>,
@@ -368,7 +382,7 @@ pub struct Controller {
     diagnostic_chooser: Option<(u64,String,String)>,
     update_confirmation: Option<(String, String, std::time::Instant)>,
     pub store: StoreState,
-    store_access: Option<Json>,
+    store_access: HashMap<String, Json>,
     store_access_attempts: HashMap<String, std::time::Instant>,
     store_access_request: Option<String>,
     pub gamepass: GamepassState,
@@ -383,19 +397,26 @@ pub struct Controller {
     pub(crate) cancel_delete_needs_confirmation: bool,
     pub(crate) cancel_download_deleting: bool,
     remove_game_request: Option<(String, String)>,
-    remove_preview_request: Option<(String, String, String)>,
+    pub(crate) removal_entry: (String, String),
     remove_delete_review: Option<(String, String, String)>,
     pub detail: DetailState,
     pub(crate) detail_cloud:crate::detail_cloud::History,
     home_runtime: Option<HomeRuntime>,
     home_art: Vec<HomeArtwork>,
     home_art_retry_at: Option<std::time::Instant>,
-    library_art_rows: (usize, usize),
+    pub(crate) library_art_rows: (usize, usize),
+    pub(crate) library_sources: Vec<crate::ui::paint::LibrarySource>,
+    pub(crate) library_art_scope: String,
+    pub(crate) ambient_cache: Option<crate::ui::paint::Ambient>,
+    pub(crate) shelf_ambient: Option<crate::ui::paint::Ambient>,
     recent_art: Vec<RecentArtwork>,
     /// Installed game id -> (path, version, MicrosoftGame.config TitleId).
     installed_title_ids: std::cell::RefCell<std::collections::HashMap<String, (String, Option<String>, Option<u32>)>>,
     home_history: Option<(String, Json)>,
     local_ui_profile: Option<std::path::PathBuf>,
+    cache_reader: Option<surface_cache_controller::Reader>,
+    feed_epoch: u64,
+    history_epoch: u64,
     home_history_request: Option<(String, String)>,
     home_history_next: Option<std::time::Instant>,
     pub manage_menu_open: bool,
@@ -435,6 +456,7 @@ pub struct Controller {
     focus_reveal_pending:bool,
     focus_missing:Option<(i32,std::time::Instant)>,
     last_viewport:(f32,f32),
+    last_sidebar_capacity: i32,
     pub focused: i32,
     pub scroll_y: f32,
     pub scroll_height: f32,
@@ -502,6 +524,7 @@ enum SavedPlayersRead {
 #[derive(Clone, Debug, Default)]
 pub struct StoreState {
     pub featured: Option<Json>,
+    pub chart_indices: Vec<usize>,
     pub featured_loading: bool,
     pub featured_error: Option<String>,
     pub browse: Option<Json>,
@@ -513,6 +536,70 @@ pub struct StoreState {
     pub search_query: String,
     pub generation: u64,
     pub selected: Option<String>,
+}
+
+impl StoreState {
+    pub(crate) fn chart_products(&self) -> Vec<Json> {
+        let Some(page) = &self.featured else { return Vec::new() };
+        let products = page.items("products");
+        self.chart_indices.iter().filter_map(|&i| products.get(i).cloned()).collect()
+    }
+}
+
+// Select once per accepted feed, not per repaint or scroll. Home keeps the original order.
+fn store_chart_indices(products: &[Json], now: chrono::DateTime<chrono::Utc>) -> Vec<usize> {
+    let mut releases = Vec::new();
+    for (index, product) in products.iter().enumerate() {
+        if product.text("installability") == Some("unsupported") || product.bool_or("skipChartPreview", false) { continue; }
+        let Some(date) = product.text("releaseDate").and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()) else { continue };
+        if date <= now { releases.push((index, date)); }
+    }
+    // The catalog already deduplicates products and edition groups. Use Home's
+    // opening three only to fill gaps when fewer than three alternatives exist.
+    releases.sort_by_key(|&(i, date)| (i < 3, std::cmp::Reverse(date)));
+    let alternatives = releases.iter().take_while(|(i, _)| *i >= 3).count();
+    let recent = releases.iter().take(alternatives).take_while(|(_, date)| *date >= now - chrono::Duration::days(365)).count();
+    releases.truncate(recent.clamp(3, 6));
+    if releases.len() > 1 {
+        let day = now.timestamp().div_euclid(86400) as usize;
+        // Keep the newest candidate, rotate the other two and vary the lead.
+        let others = releases.len() - 1;
+        releases[1..].rotate_left(day % others);
+        releases.truncate(3);
+        let count = releases.len();
+        releases.rotate_left(day % count);
+    }
+    releases.into_iter().map(|(i, _)| i).collect()
+}
+
+#[test]
+fn store_chart_daily_selection_keeps_home_order_and_grid_coverage() {
+    let now = "2026-12-29T12:00:00Z".parse::<chrono::DateTime<chrono::Utc>>().unwrap();
+    let mut c = Controller::new(crate::i18n::Lang::new("en"));
+    let dates = ["2026-12-28", "2025-01-01", "2023-02-01", "2021-01-01", "2026-06-01", "2026-10-01",
+                 "2026-11-01", "2026-08-01", "2026-12-31", "invalid", "2026-12-21", "2026-12-30"];
+    let products: Vec<_> = dates.iter().enumerate().map(|(i, d)| json!({
+        "productId":format!("AAA{i:09}"), "releaseDate":format!("{d}T00:00:00.0000000Z"),
+        "installability": if i == 10 { "unsupported" } else { "supported" }
+    })).collect();
+    let page = Json::from_value(&json!({"products":products}));
+    let rows = page.items("products");
+    let picks = store_chart_indices(rows, now);
+    assert_eq!(picks, store_chart_indices(rows, now));
+    assert_eq!(picks.len(), 3);
+    assert!(picks.contains(&6) && picks.iter().all(|i| (4..=7).contains(i)));
+    let tomorrow = store_chart_indices(&rows[..8], now + chrono::Duration::days(1));
+    assert!(tomorrow.iter().any(|i| !picks.contains(i)));
+    assert_eq!(store_chart_indices(&rows[..4], now).len(), 3);
+    assert!(store_chart_indices(&rows[..4], now).contains(&3));
+    assert!(store_chart_indices(&rows[8..], now).is_empty());
+    c.store.browse = Some(Json::from_value(&json!({"products":[products[picks[0]],products[0],{"productId":"XYZ000000000"}]})));
+    c.store.chart_indices = picks.clone();
+    c.store.featured = Some(page);
+    assert_eq!(c.store.featured.as_ref().unwrap().items("products")[0].text("productId"), Some("AAA000000000"));
+    let grid: Vec<_> = c.store_grid_products().iter().map(|row| row.text("productId").unwrap().to_string()).collect();
+    let expected: Vec<_> = (0..dates.len()).filter(|i| !picks.contains(i)).map(|i| format!("AAA{i:09}")).chain(["XYZ000000000".into()]).collect();
+    assert_eq!(grid, expected);
 }
 
 /// An open context/manage menu (source `GameContextMenu`).
@@ -541,6 +628,7 @@ impl MenuItemSpec {
 
     pub(crate) fn row(&self, surface: &str, target: &str) -> crate::generated::MenuItem {
         crate::generated::MenuItem {
+            action:self.action.as_str().into(),
             key:self.key(surface,target).into(), label:self.label.as_str().into(),
             enabled:self.enabled, danger:self.danger, focus_id:self.focus_id,
         }
@@ -678,6 +766,7 @@ impl SettingsDraft {
 pub struct ContentState {
     pub open: bool,
     request: Option<String>,
+    pub titles: Vec<(String, String)>,
     pub waiting_for_transfer: bool,
     pub game_id: String,
     // Queue history identifies which add-on to review, not what may be installed.
@@ -804,6 +893,7 @@ pub struct DetailState {
     pub achievements_filter: String,
     pub achievements_revealed: Vec<String>,
     pub error: Option<String>,
+    pub update_failure_id: Option<String>,
     pub about_expanded: bool,
     pub cloud_expanded:bool,
     pub back_to: String,
@@ -849,9 +939,24 @@ pub struct PickerState {
     pub options: Vec<(String, String, bool)>,
 }
 
+impl PickerState {
+    pub(crate) fn enabled(&self, key: &str) -> bool {
+        (!key.starts_with(':') || (self.kind == "diagnostic-game" && key == ":none"))
+            && !(self.kind == "party-input" && key.ends_with(":missing"))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TitleOrder { Ascending, Descending }
+
 /// Source `LibraryFilters` + `AccountGames` result state.
 #[derive(Clone, Debug)]
 pub struct LibraryState {
+    // Presentation choices, never part of the persisted entitlement request.
+    pub recent: bool,
+    pub compact: bool,
+    pub title_order: Option<TitleOrder>,
+    pub expanded: bool,
     pub kind: String,
     pub play_state: String,
     pub sort: Option<String>,
@@ -869,8 +974,17 @@ pub struct LibraryState {
 }
 
 impl LibraryState {
+    // Installed already defaults to A–Z. Only mixed lists and ranked Game Pass
+    // have a distinct source order to return to after Z–A.
+    pub fn effective_title_order(&self) -> Option<TitleOrder> {
+        if self.recent { return None; }
+        self.title_order.or_else(|| (self.play_state == "installed" && self.sort.is_none())
+            .then_some(TitleOrder::Ascending))
+    }
+
     fn new() -> LibraryState {
         LibraryState {
+            recent: false, compact: false, title_order: None, expanded: false,
             kind: "all".into(),
             play_state: "all".into(),
             sort: None,
@@ -894,6 +1008,10 @@ impl Controller {
             lang,
             language_preference: "system".to_string(),
             snapshot: snapshot::empty(),
+            projected: Default::default(),
+            store_posters: Vec::new(),
+            queue_visible: Default::default(),
+            queue_art_dirty: false,
             has_snapshot: false,
             requested_snapshot: false,
             startup_account_until: None,
@@ -901,6 +1019,7 @@ impl Controller {
             page: "home".to_string(),
             release_notes: Default::default(),
             queue_updates: false,
+            pending_update_history: None,
             search: String::new(),
             submitted_search: String::new(),
             search_open: false,
@@ -932,6 +1051,7 @@ impl Controller {
             snapshot_pending: false,
             initial_pending: false,
             backend_bootstrap_pending: false,
+            startup_frame_seen: None,
             activity_cache: Vec::new(),
             home_feed_requests: [None,None],
             store_search_request: None,
@@ -965,7 +1085,7 @@ impl Controller {
             diagnostic_chooser: None,
             update_confirmation: None,
             store: StoreState { featured_loading: false, ..StoreState::default() },
-            store_access: None,
+            store_access: HashMap::new(),
             store_access_attempts: HashMap::new(),
             store_access_request: None,
             gamepass: GamepassState::default(),
@@ -980,7 +1100,7 @@ impl Controller {
             cancel_delete_needs_confirmation: false,
             cancel_download_deleting: false,
             remove_game_request: None,
-            remove_preview_request: None,
+            removal_entry: Default::default(),
             remove_delete_review: None,
             detail: DetailState::default(),
             detail_cloud:Default::default(),
@@ -988,10 +1108,17 @@ impl Controller {
             home_art: Vec::new(),
             home_art_retry_at: None,
             library_art_rows: (0, 3),
+            library_sources: Vec::new(),
+            library_art_scope: String::new(),
+            ambient_cache: None,
+            shelf_ambient: None,
             recent_art: Vec::new(),
             installed_title_ids: Default::default(),
             home_history: None,
             local_ui_profile: None,
+            cache_reader: None,
+            feed_epoch: 0,
+            history_epoch: 0,
             home_history_request: None,
             home_history_next: None,
             manage_menu_open: false,
@@ -1027,6 +1154,7 @@ impl Controller {
              focus_reveal_pending:false,
              focus_missing:None,
             last_viewport:(0.0,0.0),
+            last_sidebar_capacity: 5,
             focused: 0,
             scroll_y: 0.0,
             scroll_height: 0.0,
@@ -1087,6 +1215,7 @@ impl Controller {
             crate::domain::connection::Connection::Closed => "The private companion is not running. Launcher operations are unavailable.".to_string(),
         };
         if !matches!(state, crate::domain::connection::Connection::Ready) {
+            self.retire_update_history();
             self.install_ack_lost();
             if self.package_request.take().is_some() && self.package_attached {
                 self.package_attached=false;
@@ -1096,6 +1225,8 @@ impl Controller {
             self.party_notices.sync(None);
             self.reset_party_start();
             self.startup_account_until = None;
+            self.startup_frame_seen = None;
+            self.home_runtime = None;
             ui.set_booting(matches!(state, crate::domain::connection::Connection::Connecting) && !self.has_snapshot);
             if let Some(dialog) = self.dialog.as_mut().filter(|d| d.kind == "import-path" && d.busy) {
                 dialog.busy = false;
@@ -1117,14 +1248,9 @@ impl Controller {
             if backend_ready && (self.page == "settings" || !SettingsVm::from_json(&self.snapshot).first_run_completed) {
                 self.check_local_provider(ui, wire);
             }
-            if self.implemented("component-updates-plan") && !self.component_update_check_pending() {
-                let _=self.send(ui,wire,"component-updates-plan",Vec::new(),"startup-components");
-            }
-            if backend_ready && self.implemented("backend-refresh") { let _ = self.send(ui, wire, "backend-refresh", Vec::new(), "backend-refresh"); }
-            if self.snapshot.child("runtime").and_then(|r| r.child("variants")).is_none() {
-                self.refresh_settings_runtimes(ui, wire);
-            }
+            if self.startup_frame_seen.is_none() { self.optional_startup_checks(ui, wire); }
         }
+        if self.startup_frame_seen.is_some() || ui.get_booting() { return; }
         self.refresh_detail_runtime(ui, wire);
         self.refresh_home_history(ui, wire);
         self.refresh_home_runtime(ui, wire);
@@ -1137,6 +1263,17 @@ impl Controller {
             self.ensure_store_catalog(ui, wire);
         }
         self.ensure_library(ui, wire);
+    }
+
+    fn optional_startup_checks(&mut self, ui: &App, wire: &Wire) {
+        if self.implemented("component-updates-plan") && !self.component_update_check_pending() {
+            let _=self.send(ui,wire,"component-updates-plan",Vec::new(),"startup-components");
+        }
+        let backend_ready = !self.snapshot.child("credentialStore").is_some_and(|v|v.text("reason")==Some("AUTH_BACKEND_UNAVAILABLE"));
+        if backend_ready && self.implemented("backend-refresh") { let _ = self.send(ui, wire, "backend-refresh", Vec::new(), "backend-refresh"); }
+        if self.snapshot.child("runtime").and_then(|r| r.child("variants")).is_none() {
+            self.refresh_settings_runtimes(ui, wire);
+        }
     }
 
     pub fn companion_ready(&mut self, ui: &App, ready: Ready) {
@@ -1211,6 +1348,8 @@ impl Controller {
     }
 
     pub fn frame(&mut self, ui: &App, wire: &Wire) {
+        self.expire_store_access(ui);
+        self.apply_cache_reads(ui);
         if self.detail.open && self.detail.metadata_retry_at.is_some_and(|at| std::time::Instant::now() >= at) {
             self.detail.metadata_retry_at = None;
             self.detail_load_metadata(ui, wire);
@@ -1227,8 +1366,20 @@ impl Controller {
             self.finish_startup_account(ui);
             self.paint(ui);
         }
+        if !ui.get_booting() && self.has_snapshot && self.companion_note.is_empty() {
+            match self.startup_frame_seen {
+                Some(false) => self.startup_frame_seen = Some(true),
+                Some(true) => {
+                    self.startup_frame_seen = None;
+                    self.optional_startup_checks(ui,wire);
+                    self.initial(ui,wire);
+                }
+                None => (),
+            }
+        }
         self.poll_retained_folder(ui);
-        if self.can_offer_save_import()
+        if (self.save_import_offer.is_some() || self.save_import_attempts < 2)
+            && self.can_offer_save_import()
             && self.dialog.is_none() && self.picker.is_none() && !self.detail.open && !ui.get_booting() {
             if let Some(offer)=self.save_import_offer.take() {
                 self.show_save_import(ui,&offer);
@@ -1242,14 +1393,19 @@ impl Controller {
             }
         }
         if self.page=="home" && !self.detail.open && !ui.get_booting() {
-            let columns=ui.get_home_shelf_columns().clamp(1,24) as usize;
-            let windows=[(ui.get_home_picks_first().max(0) as usize,columns),(ui.get_home_pass_first().max(0) as usize,columns)];
-            if self.shelf_windows!=windows {self.shelf_windows=windows;self.paint(ui);}
+            self.sync_home_shelves(ui);
         }
 
         // Reflow on the UI thread after resize, never inside a layout callback.
         let viewport=(ui.get_rendered_width(),ui.get_rendered_height());
-        if viewport!=self.last_viewport&&viewport.0>0.0&&viewport.1>0.0{self.last_viewport=viewport;self.paint(ui);}
+        let capacity = ui.get_sidebar_capacity();
+        if (viewport != self.last_viewport || capacity != self.last_sidebar_capacity) && viewport.0 > 0. && viewport.1 > 0. {
+            let grew = capacity > self.last_sidebar_capacity;
+            self.last_sidebar_capacity = capacity;
+            self.last_viewport = viewport;
+            self.paint(ui);
+            if grew { self.refresh_home_art(ui, wire); }
+        }
         if let Some(outcome)=self.browser_chooser.as_mut().and_then(|(chooser,_)|chooser.poll()) {
             let (_,args)=self.browser_chooser.take().unwrap();
             match outcome {
@@ -1267,7 +1423,7 @@ impl Controller {
             let _=self.send(ui,wire,crate::core_saved_accounts::READ,Vec::new(),"saved-account-list");
         }
         if matches!(self.saved_players_read, SavedPlayersRead::Idle)
-            && self.saved_player_management() && !self.account_busy() {
+            && self.can_read_saved_players() && !self.account_busy() {
             self.saved_players_read = match self.send(ui, wire, crate::core_saved_players::READ, Vec::new(), "saved-players-list") {
                 Ok(id) => SavedPlayersRead::Pending(id),
                 Err(reason) => {
@@ -1314,7 +1470,7 @@ impl Controller {
     }
 
     fn can_offer_save_import(&self) -> bool {
-        self.can_review_save_import() && self.snapshot.flag("saveImportOfferDismissed") != Some(true)
+        self.snapshot.flag("saveImportOfferDismissed") != Some(true) && self.can_review_save_import()
     }
     pub(crate) fn can_review_save_import(&self) -> bool {
         self.implemented(crate::core_save_import::PREVIEW) && self.companion_note.is_empty() && !self.account_busy()
@@ -1432,15 +1588,18 @@ impl Controller {
         self.saved_management_open() && !self.account_busy() && AuthVm::from_json(&self.snapshot).stored.is_some()
     }
     fn saved_player_management_confirmed(snapshot: &Json) -> bool {
-        snapshot.flag("savedPlayersSupported") == Some(true)
+        (snapshot.flag("savedPlayersSupported") == Some(true) || snapshot.flag("savedPlayersProbeOnRead") == Some(true))
             && snapshot.child("settings").is_some_and(|settings| settings.flag("firstRunCompleted") == Some(true)
                 && settings.flag(crate::core_saved_accounts::KEY) == Some(true))
             && snapshot.child("auth").is_some_and(|auth| auth.flag("savedAccountsEnabled") == Some(true)
                 && auth.flag("stored").is_some())
     }
-    pub(crate) fn saved_player_management(&self) -> bool {
+    fn can_read_saved_players(&self) -> bool {
         self.saved_management_open() && self.implemented(crate::core_saved_players::READ)
             && Self::saved_player_management_confirmed(&self.snapshot)
+    }
+    pub(crate) fn saved_player_management(&self) -> bool {
+        self.can_read_saved_players() && self.snapshot.flag("savedPlayersSupported") == Some(true)
     }
     pub(crate) fn saved_players(&self) -> Option<&Json> {
         if !self.saved_player_management() {return None;}
@@ -1665,6 +1824,23 @@ impl Controller {
         self.pending.values().any(|method| matches!(method.as_str(), "remove-download" | "clear-finished-downloads"))
     }
 
+    pub(crate) fn update_history(&self, target: Option<&str>) -> crate::core_queue_history::Selection {
+        let auth = AuthVm::from_json(&self.snapshot);
+        let Some(account) = auth.username.filter(|s| !s.is_empty() && auth.stored == Some(true) && !auth.running) else { return Default::default() };
+        crate::core_queue_history::updates(self.snapshot.items("downloads").iter(), &account, target)
+    }
+
+    pub(crate) fn hiding_update(&self, id: &str, stamp: &str) -> bool {
+        self.companion_note.is_empty() && self.pending_update_history.as_ref().is_some_and(|(_, rows)| rows.get(id).is_some_and(|s| s == stamp))
+    }
+
+    fn retire_update_history(&mut self) {
+        if let Some((id,_)) = self.pending_update_history.take() {
+            self.pending.remove(&id);
+            self.pending_labels.insert(id, "superseded-history".into());
+        }
+    }
+
     pub fn checkpoint_resume_pending(&self, target: &str) -> bool {
         self.pending_labels.values().any(|label| label.strip_prefix("queue-recovery:") == Some(target))
     }
@@ -1883,7 +2059,18 @@ impl Controller {
         self.implemented("cancel-steam-shortcut")&&self.dialog.as_ref().is_some_and(|d|d.busy&&matches!(d.kind.as_str(),"steam-preparing"|"steam-running")&&self.pending.get(&d.target).is_some_and(|m|matches!(m.as_str(),"prepare-steam-shortcut"|"add-to-steam")))&&!self.pending.values().any(|m|m=="cancel-steam-shortcut")
     }
     fn cancel_steam(&mut self,ui:&App,wire:&Wire){
-        if !self.can_cancel_steam(){return;}let request=self.dialog.as_ref().unwrap().target.clone();if let Err(reason)=self.send(ui,wire,"cancel-steam-shortcut",vec![json!(request)],"steam-cancel"){self.toast(ui,"error",&self.lang.text(&reason));}self.paint(ui);
+        if !self.can_cancel_steam(){return;}
+        let dialog = self.dialog.as_ref().unwrap();
+        let preparing = dialog.kind == "steam-preparing";
+        let request = dialog.target.clone();
+        match self.send(ui,wire,"cancel-steam-shortcut",vec![json!(request)],"steam-cancel") {
+            // A completed preparation may already be in transit. Disarm its
+            // automatic single-destination add even if Core got there first.
+            Ok(_) if preparing => self.dialog = None,
+            Ok(_) => (),
+            Err(reason) => self.toast(ui,"error",&self.lang.text(&reason)),
+        }
+        self.paint(ui);
     }
 
     pub fn backend_diagnostics_available(&self) -> bool {
@@ -1917,10 +2104,11 @@ impl Controller {
     }
 
     pub(crate) fn diagnostics_game_options(&self) -> Vec<(String, String, bool)> {
-        let mut games = snapshot::games(&self.snapshot);
+        let projected = self.local_games();
+        let mut games: Vec<_> = projected.games.iter().collect();
         games.sort_by_cached_key(|g| (g.title.to_lowercase(),g.id.clone()));
         let mut options = vec![(":none".to_owned(),self.lang.t("ui.no_game_logs_17cede8"),self.selected_diagnostics_game().is_none())];
-        options.extend(games.into_iter().map(|g| { let checked = self.diagnostics_game.as_deref()==Some(&g.id); (g.id,g.title,checked) }));
+        options.extend(games.into_iter().map(|g| { let checked = self.diagnostics_game.as_deref()==Some(&g.id); (g.id.clone(),g.title.clone(),checked) }));
         options
     }
 
@@ -1958,7 +2146,7 @@ impl Controller {
     pub fn response(&mut self, ui: &App, wire: &Wire, id: &str, ok: bool, result: &Value, error: Option<&Value>) {
         let method = self.pending.remove(id).unwrap_or_default();
         let label = self.pending_labels.remove(id).unwrap_or_default();
-        if label == "superseded-social-read" { return; }
+        if matches!(label.as_str(), "superseded-social-read" | "superseded-history") { return; }
         // Search and browse replies have a single owner, for both success and
         // failure. A superseded page may not clear the new owner's spinner.
         let owner = match (method.as_str(), label.as_str()) {
@@ -2016,7 +2204,11 @@ impl Controller {
                 self.remember_warm_art();
                 self.paint(ui);
                 self.refresh_home_runtime(ui, wire);
-                self.refresh_recent_art(ui, wire);
+                if self.page == "library" && self.library.recent {
+                    // A late Home title lookup can supply a product ID but no
+                    // image after the user has already opened Recently played.
+                    self.refresh_home_art(ui, wire);
+                } else { self.refresh_recent_art(ui, wire); }
             }
             return;
         }
@@ -2363,6 +2555,7 @@ impl Controller {
         if method == "game-content" {
             if !self.content.open || self.content.request.as_deref() != Some(id) { return; }
             self.content.request = None;
+            self.content.titles.clear();
             self.content.loading = false;
             if ok && result.get("gameId").and_then(Value::as_str) == Some(self.content.game_id.as_str()) {
                 self.content.plan = Some(Json::from_value(result));
@@ -2445,14 +2638,16 @@ impl Controller {
             return;
         }
         if method == "account-library" {
-            if self.library_request.as_deref() != Some(id) {
+            let Some((_, generation)) = self.library_request.as_ref().filter(|(request, _)| request == id) else {
                 self.pending_kind.remove(id);
                 return;
-            }
+            };
+            let superseded = *generation != self.library.generation;
             self.library_request = None;
             self.library.loading = false;
-            if !self.library_available() || self.library_identity() != self.library.loaded_identity {
+            if superseded || !self.library_available() || self.library_identity() != self.library.loaded_identity {
                 self.pending_kind.remove(id);
+                self.library.loaded_identity.clear();
                 self.ensure_library(ui, wire);
                 self.paint(ui);
                 return;
@@ -2524,7 +2719,7 @@ impl Controller {
                     self.paint(ui);
                     return;
                 }
-                self.saved_players_read = SavedPlayersRead::Checked(ok.then(|| Json::from_value(result)));
+                self.saved_players_read = SavedPlayersRead::Checked((ok && !result.is_null()).then(|| Json::from_value(result)));
             } else if method == crate::core_saved_players::FORGET && matches!(self.saved_players_read, SavedPlayersRead::Checked(_)) {
                 // Forget does not switch roles. Accept only the new readback,
                 // not the old row, while waiting for the matching snapshot.
@@ -2629,9 +2824,20 @@ impl Controller {
             self.paint(ui);
             return;
         }
-        if matches!(method.as_str(), "remove-download" | "clear-finished-downloads") && ok {
+        if matches!(method.as_str(), "remove-download" | "clear-finished-downloads") {
+            let selected = self.pending_update_history.take_if(|(request,_)| request == id);
+            // Core publishes the committed snapshot before the acknowledgement.
+            // Removing the temporary paint filter rolls back against the newest
+            // snapshot, never a saved copy of the queue.
+            let removed = result["removed"].as_u64().unwrap_or_default();
+            if !ok || result["keptFiles"] != true || removed == 0 || selected.as_ref().is_some_and(|(_,rows)| {
+                removed != rows.len() as u64 || self.update_history(None).iter().any(|(id,stamp)| rows.get(id)==Some(stamp))
+            }) {
+                self.toast(ui,"error",&self.lang.t("downloads.history_failed"));
+                return;
+            }
             let message = if method == "clear-finished-downloads" {
-                self.lang.t("ui.finished_queue_entries_cleared_game_files_were_k_230b4d1")
+                self.lang.t(if selected.is_some() {"downloads.updates_cleared"} else {"ui.finished_queue_entries_cleared_game_files_were_k_230b4d1"})
             } else {
                 self.lang.text("Entry removed from the install queue. Files were kept.")
             };
@@ -2712,6 +2918,10 @@ impl Controller {
                 if let Some(row) = rows.iter().find(|row| row["productId"].as_str() == Some(art.product_id.as_str())) {
                     art.details = Some(Json::from_value(row));
                     changed = true;
+                } else if ok && !art.retried {
+                    // A sidebar miss on Home can still be pinned when Library
+                    // opens. Remember eligibility here, retry once in Library.
+                    art.missing_retry_at = Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
                 }
                 if error.is_some_and(|value| value["code"] == "CATALOG_BUSY" || value["retryable"] == true) {
                     art.retry = !art.retried;
@@ -2740,9 +2950,13 @@ impl Controller {
             return;
         }
         if let Some(home) = self.home_runtime.as_mut() {
-            if method == "game-runtime-readiness" && home.readiness_request.as_deref() == Some(id) {
+            if matches!(method.as_str(),"game-runtime-readiness"|"home-game-runtime") && home.readiness_request.as_deref() == Some(id) {
                 home.readiness_request = None;
                 home.ready = ok.then(||result.as_bool().or_else(||result["ready"].as_bool())).flatten();
+                if method=="home-game-runtime" {
+                    home.vc_blocks_play=ok && result["vcBlocksPlay"]==true;
+                    home.cloud_components_verified=ok && result["cloudSync"]=="components-verified";
+                }
                 self.paint(ui);
                 return;
             }
@@ -2754,6 +2968,7 @@ impl Controller {
                 return;
             }
         }
+        if method=="home-game-runtime" {return;} // a superseded Home request
         if matches!(method.as_str(), "game-runtime-readiness" | "game-launch-options") {
             let expected = if method == "game-runtime-readiness" {
                 &mut self.detail.runtime_ready_request
@@ -2773,7 +2988,7 @@ impl Controller {
         }
         if method=="cancel-steam-shortcut"{self.paint(ui);return;}
         if matches!(method.as_str(),"prepare-steam-shortcut"|"add-to-steam"){
-            if !self.dialog.as_ref().is_some_and(|d|d.target==id&&matches!(d.kind.as_str(),"steam-preparing"|"steam-running")){return;}
+            if !self.dialog.as_ref().is_some_and(|d|d.target==id&&matches!(d.kind.as_str(),"steam-preparing"|"steam-running")){self.paint(ui);return;}
             self.dialog=None;
             if !ok{let reason=error.and_then(|e|e.get("message")).and_then(Value::as_str).unwrap_or("Steam did not confirm this shortcut.");self.toast(ui,"error",&self.lang.text(reason));}
             else if method=="prepare-steam-shortcut"{
@@ -2811,39 +3026,6 @@ impl Controller {
             self.paint(ui);
             return;
         }
-        if method == crate::core::GAME_REMOVAL_PREVIEW {
-            let Some((_,target,path))=self.remove_preview_request.take_if(|(request,_,_)|request==id) else {return;};
-            let current=self.snapshot.items("games").iter().any(|row|row.text("id")==Some(&target)&&row.text("path")==Some(&path));
-            let delete=self.implemented(crate::core::GAME_DELETE_FILES);
-            let Some(dialog)=self.dialog.as_mut().filter(|dialog|dialog.kind=="remove-checking"&&dialog.target==target) else {return;};
-            if !current {
-                self.dialog=None;
-                self.toast(ui,"info",&self.lang.t("native.the_game_folder_changed_nothing_was_remove_78d3bd0efb"));
-                self.paint(ui);
-                return;
-            }
-            dialog.kind="remove".into();
-            dialog.confirm=Some(self.lang.text("Remove from library"));
-            if delete && ok && result["id"]==target && result["path"]==path && result["kind"]=="installation-folder" {
-                if let Some(review)=result["deleteReview"].as_str().filter(|s|!s.is_empty()&&s.len()<=200&&s.bytes().all(|b|b.is_ascii_digit()||matches!(b,b':'|b'-'))) {
-                    self.remove_delete_review=Some((target.clone(),path.clone(),review.to_owned()));
-                    dialog.danger=Some(self.lang.t("native.delete_files_permanently_529076e407"));
-                }
-            }
-            let fallback=self.lang.t("native.the_installation_folder_could_not_be_revie_b178d35321");
-            let note=if ok && result["id"]==target && result["path"]==path {
-                match result["kind"].as_str() {
-                    Some("library-only")=>self.lang.t("native.this_folder_could_not_be_verified_for_safe_0e2168afa1"),
-                    Some("installation-folder")=>self.lang.t("native.the_installation_folder_and_its_verified_c_341a752634"),
-                    _=>fallback,
-                }
-            } else if !ok {
-                error.and_then(|error|error["message"].as_str()).map(|message|self.lang.text(message)).unwrap_or(fallback)
-            } else {fallback};
-            dialog.detail=format!("{}\n\n{path}\n{note}",Self::remove_library_note(&self.lang));
-            self.paint(ui);
-            return;
-        }
         if matches!(method.as_str(),"remove-game"|crate::core::GAME_DELETE_FILES) {
             let moved=method==crate::core::GAME_DELETE_FILES;
             let Some((request, target)) = self.remove_game_request.as_ref() else { return };
@@ -2862,7 +3044,8 @@ impl Controller {
             } else if let Some(dialog) = self.dialog.as_mut().filter(|dialog| matches!(dialog.kind.as_str(),"remove"|"delete-files-confirm") && dialog.target == target) {
                 dialog.busy = false;
                 let detail = error.and_then(|data| data.get("message")).and_then(Value::as_str).unwrap_or("Could not confirm removal from the library.");
-                dialog.detail = self.lang.text(detail);
+                if moved { dialog.detail = self.lang.text(detail); }
+                else { self.toast(ui,"error",&self.lang.text(detail)); }
             }
             self.paint(ui);
             return;
@@ -3243,15 +3426,7 @@ impl Controller {
                 }
                 // Source `storePageState`: the previous page's products stay and
                 // the next page appends without duplicates.
-                let mut products: Vec<Json> = self.store.search.as_ref().map(|page| page.items("products").to_vec()).unwrap_or_default();
-                let seen: Vec<String> = products.iter().filter_map(|product| product.text("productId").map(str::to_string)).collect();
-                for product in stored.items("products") {
-                    let id = product.text("productId").unwrap_or_default().to_string();
-                    if !seen.contains(&id) {
-                        products.push(product.clone());
-                    }
-                }
-                stored.set("products", Some(Json::List(products)));
+                append_products(&mut stored, self.store.search.take());
                 self.store.search = Some(stored);
                 self.store.searching = false;
                 self.store.search_error = None;
@@ -3271,7 +3446,7 @@ impl Controller {
                 if kind == "library-more" {
                     if let (Some(old), Some(new)) = (old_cursor, new_cursor) {
                         if old == new {
-                            self.library.error = Some("Library pagination did not advance. Refresh the library to try again.".into());
+                            self.library.error = Some(self.lang.t("ui.library_pagination_did_not_advance_refresh_the_l_7aca837"));
                             self.library.loading = false;
                             self.paint(ui);
                             return;
@@ -3279,20 +3454,23 @@ impl Controller {
                     }
                 }
                 let merged = if kind == "library-more" {
-                    let mut products: Vec<Json> = self
-                        .library
-                        .page
-                        .as_ref()
-                        .map(|page| page.items("products").to_vec())
-                        .unwrap_or_default();
-                    let mut seen: std::collections::HashSet<String> = products.iter().filter_map(|product| product.text("productId").map(str::to_owned)).collect();
-                    for product in result.items("products") {
-                        if product.text("productId").is_some_and(|id| seen.insert(id.to_owned())) {
-                            products.push(product.clone());
-                        }
-                    }
                     let mut page = result;
-                    page.set("products", Some(Json::List(products)));
+                    if let Some(cursor) = page.text("accessCursor") {
+                        let access = self.library.page.as_ref().filter(|old|
+                            old.text("cursor") == Some(cursor) && old.text("checkedAt").is_some()
+                            && old.text("checkedAt") == page.text("checkedAt") && old.text("kind") == page.text("kind"))
+                            .and_then(|old|old.child("accessByProductId")).cloned();
+                        let Some(access) = access else {
+                            self.library.page = None;
+                            self.library.loading = false;
+                            self.library.error = Some(self.lang.t("ui.library_pagination_did_not_advance_refresh_the_l_7aca837"));
+                            self.paint(ui);
+                            return;
+                        };
+                        page.set("accessByProductId",Some(access));
+                    }
+                    let previous = self.library.page.take().map(std::rc::Rc::unwrap_or_clone);
+                    append_products(&mut page, previous);
                     page
                 } else {
                     result
@@ -3331,6 +3509,15 @@ impl Controller {
     pub fn event(&mut self, ui: &App, name: &str, data: &Value, _seq: u64) {
         match name {
             "snapshot" => self.apply_snapshot(ui, data),
+            crate::core_game_content::PREVIEW => {
+                if !self.content.open || !self.content.loading || data["gameId"] != self.content.game_id
+                    || !self.content.request.as_ref().is_some_and(|id| data["request"] == *id) { return; }
+                // A preview cannot become an install plan, even if a frame contains extra fields.
+                self.content.titles = data["items"].as_array().into_iter().flatten().take(128).filter_map(|row| {
+                    Some((row["productId"].as_str()?.to_owned(), row["title"].as_str()?.to_owned()))
+                }).collect();
+                self.paint(ui);
+            }
             crate::core_steam::AUTO_EVENT=>{
                 let (Some(title),Some(confirmed))=(data["title"].as_str().filter(|s|!s.trim().is_empty()&&s.len()<=1024&&!s.chars().any(char::is_control)),data["confirmed"].as_bool())else{return;};
                 let detail=if confirmed{self.lang.t("native.shortcut_confirmed_in_steam_ee52c471af")}else{self.lang.t("native.steam_did_not_confirm_the_shortcut_you_can_2e12a15ab9")};
@@ -3346,6 +3533,12 @@ impl Controller {
     }
 
     pub fn apply_snapshot(&mut self, ui: &App, value: &Value) {
+        self.apply_snapshot_frame(ui, value, true);
+    }
+
+    // Reconcile every message in order, even when only the last snapshot in
+    // a contiguous run needs to publish models before the next host action.
+    pub(crate) fn apply_snapshot_frame(&mut self, ui: &App, value: &Value, present: bool) {
         self.snapshot_retry_at = None;
         self.snapshot_attempts = 0;
         let first_snapshot = !self.has_snapshot;
@@ -3355,9 +3548,12 @@ impl Controller {
         let next = Json::from_value(value);
         let before_auth=AuthVm::from_json(&self.snapshot);
         let next_auth=AuthVm::from_json(&next);
+        if before_auth.username != next_auth.username || before_auth.stored != next_auth.stored || before_auth.running != next_auth.running {
+            self.retire_update_history();
+        }
         if before_auth.username != next_auth.username || before_auth.stored != next_auth.stored
             || before_auth.running != next_auth.running || previous_settings.market != SettingsVm::from_json(&next).market {
-            self.store_access = None;
+            self.store_access.clear();
             self.store_access_attempts.clear();
             self.store_access_batch.clear();
             self.store_access_request = None;
@@ -3402,6 +3598,7 @@ impl Controller {
         }
         let history_owner_changed = Self::home_history_owner(&self.snapshot) != Self::home_history_owner(&next);
         if history_owner_changed {
+            self.history_epoch = self.history_epoch.wrapping_add(1);
             // The merged panel's list replies carry no account ID. Retire only
             // its reads, leaving notification, overlay and recipient requests
             // to their own handlers. A new owner need not wait for old replies.
@@ -3455,7 +3652,31 @@ impl Controller {
         if cloud_scope_changed||next_cloud.is_none(){self.detail.cloud_expanded=false;}
         if self.dialog.as_ref().is_some_and(|d|!d.busy&&d.kind=="cloud-compare-info")
             && (cloud_scope_changed||previous_cloud!=next_cloud) {self.dialog=None;}
+        if self.snapshot.items("games") != next.items("games") { self.projected.take(); }
+        // Only carry an observed failure forward, never revive unrelated old
+        // history when opening the detail or checking a newer update.
+        if self.detail.open {
+            let previous = self.snapshot.child("gameUpdates").and_then(|u|u.child(&self.detail.id));
+            let current = next.child("gameUpdates").and_then(|u|u.child(&self.detail.id));
+            let rechecked = current != previous && current.is_some_and(|status|
+                status.flag("checking") == Some(true) || status.flag("available").is_some() || status.child("checkedAt").is_some());
+            let observed = self.active_update(&self.detail.id).and_then(|task| task.text("id"))
+                .or(self.detail.update_failure_id.as_deref().filter(|_| !rechecked));
+            self.detail.update_failure_id = observed.filter(|id| next.items("downloads").iter().any(|row|
+                row.text("id") == Some(*id) && row.text("status") == Some("failed")
+                && row.text("gameId") == Some(&self.detail.id) && row.text("kind") == Some("update"))).map(str::to_owned);
+        }
         self.snapshot = next;
+        if (self.library.page.is_some() || self.library_request.is_some()) &&
+            (!self.library_available() || self.library.loaded_identity != self.library_identity()) {
+            self.library.page = None;
+            self.library.generation += 1;
+            self.library.loading = false;
+            self.library.loaded_identity.clear();
+            self.library.error = None;
+            self.library.cursor_recovered = false;
+            self.library.refresh_after_install = false;
+        }
         self.sync_party_notice_scope();
         if let Some(key) = self.party_voice().and_then(|v| v.text("retiredOffer"))
             .filter(|key| crate::core_party_service::valid_selection(key)).map(str::to_owned) {
@@ -3484,6 +3705,7 @@ impl Controller {
         // The host drains multiple Core frames before initial() runs. A
         // second snapshot must not cancel the pending startup account read.
         self.backend_bootstrap_pending |= first_snapshot || backend_activated;
+        if first_snapshot && self.requested_snapshot { self.startup_frame_seen=Some(false); }
         // Source `reconcileSettingsDraft`: refresh the draft only while the form
         // is untouched or the snapshot value changed since the last load.
         let settings = SettingsVm::from_json(&self.snapshot);
@@ -3509,6 +3731,7 @@ impl Controller {
                 if self.library.kind == "gamepass" && filters.text("sort") == Some("recent-gamepass") {
                     self.library.sort = Some("recent-gamepass".into());
                 }
+                self.library.expanded = self.library.kind == "other" || self.library.play_state == "installable" || self.library.sort.is_some();
             }
         }
         if !self.settings.initialized {
@@ -3532,7 +3755,7 @@ impl Controller {
                 self.settings.interface_scale = settings.interface_scale;
             }
         }
-        self.paint(ui);
+        if present { self.paint(ui); } else { self.sync_presentation_scope(ui); }
         self.snapshot_pending = true;
         self.initial_pending = true;
     }
@@ -3557,15 +3780,19 @@ impl Controller {
         }
         let mut seen=std::collections::HashSet::new();
         if self.page=="home"{
-            for (shelf,feed) in [self.store.featured.as_ref(),self.gamepass.shelf.as_ref()].into_iter().enumerate(){
-                let Some(feed)=feed else {continue};
+            use slint::Model;
+            for (shelf,cards) in [ui.get_home_secondary(),ui.get_gamepass_games()].into_iter().enumerate(){
                 let (first,cols)=self.shelf_windows[shelf];
-                for product in feed.items("products").iter().skip(first.saturating_sub(1)).take(cols+3) {
-                    if let Some(id)=product.text("productId"){if seen.insert(id.to_owned()){out.push(id.to_owned());}}
+                for index in Self::shelf_range((first,cols)) {
+                    let Some(card)=cards.row_data(index) else {break};
+                    let id=card.key.to_string();
+                    if !id.is_empty() && seen.insert(id.clone()) {out.push(id);}
                 }
             }
             return out;
         }
+        // Other pages can retain the Store model, but must not renew hidden cards.
+        if self.page != "store" { return out; }
         let rows = ui.get_store_rows();
         for index in self.store_art_rows.0..slint::Model::row_count(&rows).min(self.store_art_rows.1+1) {
             let Some(group) = slint::Model::row_data(&rows, index) else { continue };
@@ -3592,9 +3819,11 @@ impl Controller {
             return;
         }
         self.snapshot_pending = false;
-        self.refresh_home_runtime(ui, wire);
-        self.refresh_home_art(ui, wire);
-        self.refresh_detail_runtime(ui, wire);
+        if self.startup_frame_seen.is_none() && !ui.get_booting() {
+            self.refresh_home_runtime(ui, wire);
+            self.refresh_home_art(ui, wire);
+            self.refresh_detail_runtime(ui, wire);
+        }
         if std::mem::take(&mut self.detail.xbox_reload) && !AuthVm::from_json(&self.snapshot).running {
             if self.detail.activity.is_none() {
                 self.detail_load_activity(ui, wire, false);
@@ -3711,6 +3940,9 @@ impl Controller {
             "release-notes-select" if self.page == "release-notes" => {
                 self.release_notes.select(target);
                 self.paint(ui);
+                if self.pad_mode && self.notes_scope() && ui.get_notes_detail_visible() {
+                    self.focus_moved(ui, 6353);
+                }
             }
             "release-notes-refresh" if self.page == "release-notes" => {
                 self.release_notes.refresh(true);
@@ -3757,8 +3989,11 @@ impl Controller {
                 self.paint(ui);
             }
             "notifications-toggle" => {
-                self.notifications_open = !self.notifications_open;
-                self.paint(ui);
+                self.show_notifications(ui, wire, !self.notifications_open);
+            }
+            "notice-dismiss-all" if self.notifications_open => {
+                self.notifications.sync(&self.snapshot);
+                if self.notifications.dismiss_all(&self.snapshot) { self.paint(ui); }
             }
             "notice-dismiss" if self.notifications_open => {
                 self.notifications.sync(&self.snapshot);
@@ -3772,8 +4007,7 @@ impl Controller {
                 else{if self.social.identity!=self.notifications.account{self.social=SocialState{identity:self.notifications.account.clone(),tab:"chats".into(),..SocialState::default()};}self.social.friends=self.notifications.friends.clone();self.social.inbox=self.notifications.inbox.clone();self.social_open=true;self.intent(ui,wire,_profile,connection,"social-open-chat",&notice.target,"");}
             }
             "notifications-close" => {
-                self.notifications_open = false;
-                self.paint(ui);
+                self.show_notifications(ui, wire, false);
             }
             "toast-close" => {
                 self.toast = None;
@@ -3814,7 +4048,7 @@ impl Controller {
                 }
                 if snapshot::game(&self.snapshot,target).is_none(){return;}
                 self.search.clear();self.search_open=false;self.social_open=false;
-                self.library.kind="all".into();self.library.play_state="installed".into();self.library.query.clear();self.library.selected=Some(target.into());self.page="library".into();self.open_game_detail(ui,wire,target);
+                self.library.recent=false;self.library.kind="all".into();self.library.play_state="installed".into();self.library.query.clear();self.library.selected=Some(target.into());self.page="library".into();self.open_game_detail(ui,wire,target);
             }
             "home-primary" if self.home_spotlight_matches(ui,target) => self.home_primary(ui, wire),
             "home-featured-open" if self.home_spotlight_matches(ui,target) => {
@@ -3828,6 +4062,25 @@ impl Controller {
             "home-gamepass-all"=>{self.recent_collection_open=true;self.page="store".into();self.detail.close();self.search.clear();self.search_open=false;self.gamepass_load(ui,wire,false);self.paint(ui);},
             // Library filter bar and paging. Values arrive as "index|value" so
             // the Rust side owns the option list (no UI-side option tables).
+            "library-scope" => self.change_library_filter(ui, wire, action, value),
+            "library-density" | "library-order" | "library-filters" => {
+                match action {
+                    "library-density" if value == "compact" && !self.library.compact => self.library.compact = true,
+                    "library-density" if value == "large" && self.library.compact => self.library.compact = false,
+                    "library-order" if !self.library.recent => {
+                        self.library.title_order = match self.library.effective_title_order() {
+                            None => Some(TitleOrder::Ascending),
+                            Some(TitleOrder::Ascending) => Some(TitleOrder::Descending),
+                            Some(TitleOrder::Descending) => None,
+                        };
+                    }
+                    "library-filters" => self.library.expanded = !self.library.expanded,
+                    _ => return,
+                }
+                self.paint(ui);
+                // Density and order can replace the visible titles without a row-window change.
+                if self.visible_library_products(ui).next().is_some() { self.refresh_home_art(ui, wire); }
+            }
             "library-access-menu" => self.open_library_picker(ui, "library-access"),
             "library-play-menu" => self.open_library_picker(ui, "library-play"),
             "library-sort-menu" => self.open_library_picker(ui, "library-sort"),
@@ -3851,24 +4104,37 @@ impl Controller {
                 }
             }
             "library-refresh" => self.library_load(ui, wire, true),
-            "library-more" => self.library_load(ui, wire, false),
+            "library-more" if !self.library.recent => self.library_load(ui, wire, false),
+            "queue-art" if self.page == "downloads" && !self.detail.open => {
+                if !target.is_empty() { self.queue_visible.remove(target); }
+                if !value.is_empty() { self.queue_visible.insert(value.to_owned()); }
+                self.queue_art_dirty = true;
+            }
             "store-art-window" if self.page=="store" && !self.detail.open => {
                 if let (Ok(first),Ok(last))=(target.parse::<usize>(),value.parse::<usize>()) {
                     if last>=first && last<100_000 && last-first<64 && self.store_art_rows!=(first,last) {
-                        self.store_art_rows=(first,last);
-                        self.paint(ui);
+                        let previous = std::mem::replace(&mut self.store_art_rows,(first,last));
+                        self.store_access_due = None;
+                        if !self.expire_store_access(ui) {
+                            crate::ui::paint::move_store_window(self, ui, previous, (first,last));
+                        }
                     }
                 }
             },
             "library-art-window" if self.page == "library" && !self.detail.open => {
                 if let (Ok(first), Ok(last)) = (target.parse::<usize>(), value.parse::<usize>()) {
                     if last >= first && last < 100_000 && last - first < 32 && self.library_art_rows != (first,last) {
-                        self.library_art_rows = (first,last);
-                        self.paint(ui);
-                        self.refresh_home_art(ui, wire);
+                        let previous = std::mem::replace(&mut self.library_art_rows, (first,last));
+                        crate::ui::paint::move_library_window(self, ui, previous, (first,last));
+                        if self.visible_library_products(ui).next().is_some() { self.refresh_home_art(ui, wire); }
                     }
                 }
             },
+            "library-select" if self.library.recent && snapshot::xbox_recent_key(target) => {
+                if let Some(game) = self.played_history().into_iter().find(|g| g.id == target) {
+                    self.open_home_recent(ui, wire, &game);
+                }
+            }
             "library-select" => {
                 self.library.selected = Some(target.to_string());
                 self.open_game_detail(ui, wire, target);
@@ -3880,14 +4146,14 @@ impl Controller {
             "set-default-game-library" | "remove-game-library" if ready && self.page == "settings" && self.implemented(action) => {
                 if let Err(reason)=self.send(ui,wire,action,vec![json!(target)],action) {self.toast(ui,"error",&self.lang.text(&reason));}
             },
-            "library-install" if ready => {
+            "library-store-page" if ready => {
                 if self.library_product(target).is_some_and(|p|p.text("installability")==Some("unsupported")) {
                     self.open_public_store_page(ui, wire, target);
-                } else { self.preview_library_install(ui, wire, target); }
+                }
             }
             "library-card-menu" => self.open_library_menu(ui, target, value),
-            "library-menu-close" if self.menu.is_some() => {
-                self.menu = None;
+            "library-menu-close" if self.menu.is_some() || self.manage_menu_open => {
+                if self.menu.is_some() { self.menu = None; } else { self.manage_menu_open = false; }
                 self.paint(ui);
             }
             "library-import" if ready && self.page == "library" && self.can_import_game() && self.dialog.is_none() => {
@@ -3914,6 +4180,7 @@ impl Controller {
                 let game=self.detail.id.clone();self.open_game_update(ui,wire,&game);
             }
             "queue-tab" if self.page=="downloads" && !self.detail.open && matches!(target,"downloads"|"updates") => {
+                if self.queue_updates != (target == "updates") { self.queue_visible.clear(); }
                 self.queue_updates = target=="updates";
                 self.refresh_home_art(ui, wire);
                 self.paint(ui);
@@ -3998,14 +4265,7 @@ impl Controller {
                 self.gallery = None;
                 self.paint(ui);
             }
-            "detail-gallery-step" => {
-                if let Some(index) = self.gallery {
-                    let count = self.detail_gallery().len().max(1);
-                    let next = if target == "next" { (index + 1) % count } else { (index + count - 1) % count };
-                    self.gallery = Some(next);
-                    self.paint(ui);
-                }
-            }
+            "detail-gallery-step" => self.step_gallery(ui,target=="next"),
             "store-action" => self.store_action(ui, wire, target),
             // Overlay layers.
             "dialog-cancel" if self.dialog.as_ref().is_some_and(|d|matches!(d.kind.as_str(),"steam-preparing"|"steam-running"))=>self.cancel_steam(ui,wire),
@@ -4102,9 +4362,7 @@ impl Controller {
             }
             "install-library-select" if ready => {
                 if self.select_install_library(target) {
-                    ui.set_install_library_dropdown_open(false);
                     self.paint(ui);
-                    self.focus_moved(ui,8821);
                 }
             }
             "install-addon-toggle" if ready => {
@@ -4215,13 +4473,13 @@ impl Controller {
                     self.request_folder(ui, wire, target, true);
                 }
             }
-            "queue-remove" if ready => {
-                if snapshot::downloads(&self.snapshot).iter().any(|task| task.id == target && task.terminal()) {
-                    self.queue_cleanup(ui, wire, "remove-download", vec![json!(target)]);
+            "queue-remove" if ready && self.page=="downloads" && !self.detail.open => {
+                if snapshot::downloads(&self.snapshot).iter().any(|task| task.id == target && task.terminal() && (task.kind.as_deref()==Some("update"))==self.queue_updates) {
+                    self.queue_cleanup(ui, wire, Some(target));
                 }
             }
-            "queue-clear" if ready => {
-                self.queue_cleanup(ui, wire, "clear-finished-downloads", Vec::new());
+            "queue-clear" if ready && self.page=="downloads" && !self.detail.open && ui.get_queue_clear_enabled() => {
+                self.queue_cleanup(ui, wire, None);
             }
             // Settings: draft edits stay local until an explicit save control.
             "wizard-field" if self.wizard_can_edit() => {
@@ -4295,7 +4553,7 @@ impl Controller {
                 self.paint(ui);
             }
             "social-back"=>{self.social_step_back(ui);if ready{self.ensure_people_list(ui,wire);}},
-            "social-people-picker" if ready && self.pad_mode => self.open_people_picker(ui),
+            "social-people-picker" if ready => self.open_people_picker(ui),
             "social-people-select" if ready && !self.pad_mode => self.select_people_label(ui,wire,value),
             "social-people-retry" if ready => self.retry_people_list(ui, wire),
             "social-friend-requests" if ready && self.social_open && self.social.tab == "friends"
@@ -4969,10 +5227,21 @@ impl Controller {
         }
     }
 
-    fn queue_cleanup(&mut self, ui: &App, wire: &Wire, method: &str, args: Vec<Value>) {
+    fn queue_cleanup(&mut self, ui: &App, wire: &Wire, target: Option<&str>) {
+        let method = if target.is_some() { "remove-download" } else { "clear-finished-downloads" };
         if !self.implemented(method) || self.queue_cleanup_pending() { return; }
-        if let Err(reason) = self.send(ui, wire, method, args, method) {
-            self.toast(ui, "error", &self.lang.text(&reason));
+        let legacy = target.is_some_and(|id| self.snapshot.items("downloads").iter().any(|row| row.text("id")==Some(id) && row.flag("preTransferHistory")==Some(true)));
+        let mut args = target.into_iter().map(|id| json!(id)).collect::<Vec<_>>();
+        let selected = if self.queue_updates && !legacy {
+            let selected = self.update_history(target);
+            if selected.is_empty() { return; }
+            if target.is_none() { args.push(json!("updates")); }
+            args.push(json!(crate::core_queue_history::review(&selected)));
+            Some(selected)
+        } else { None };
+        match self.send(ui, wire, method, args, method) {
+            Ok(id) => self.pending_update_history = selected.map(|rows| (id, rows)),
+            Err(_) => self.toast(ui, "error", &self.lang.t("downloads.history_failed")),
         }
         self.paint(ui);
     }
@@ -5015,7 +5284,7 @@ impl Controller {
                 kind: "catalog".into(),
                 product_id: product_id.clone(),
                 metadata: Some(Json::from_value(&json!({"title":game.title}))),
-                back_to: "home".into(),
+                back_to: self.page.clone(),
                 xbox_auto_read: true,
                 ..DetailState::default()
             };
@@ -5072,9 +5341,17 @@ impl Controller {
             matches!(op.text("status"), Some("preparing" | "running" | "stopping" | "finalizing")))
     }
 
+    // Installed rows have no Load more button. A purchased wrapper on a later
+    // page can still supply an installed game's only Owned display match.
+    fn needs_installed_members(&self) -> bool {
+        self.library.play_state == "installed" && self.library.kind == "owned"
+            && self.local_games().games.iter().any(|g| g.store_id.is_some())
+    }
+
     pub fn library_searching(&self) -> bool {
-        self.library_page_current() && !self.library.refresh_after_install && self.library.play_state != "installed"
-            && !self.library.query.trim().is_empty() && self.library.error.is_none()
+        !self.library.recent && self.library_page_current() && !self.library.refresh_after_install
+            && (self.needs_installed_members() || (self.library.play_state != "installed"
+                && (self.library.title_order.is_some() || !self.library.query.trim().is_empty()))) && self.library.error.is_none()
             && (self.library.loading || self.library.page.as_ref().and_then(|page| page.text("cursor")).is_some())
     }
 
@@ -5082,7 +5359,7 @@ impl Controller {
     /// cursor after the same 300 ms idle time as Electron, one page in flight.
     pub fn advance_library_search(&mut self, ui: &App, wire: &Wire) {
         if self.page == "library" && self.library_searching() && !self.library.loading
-            && self.library.search_after.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+            && (self.needs_installed_members() || self.library.title_order.is_some() || self.library.search_after.is_some_and(|deadline| std::time::Instant::now() >= deadline)) {
             self.library_load(ui, wire, false);
         }
     }
@@ -5096,7 +5373,6 @@ impl Controller {
         let identity = self.library_identity();
         if identity != self.library.loaded_identity || !self.library_available() {
             self.library.cursor_recovered=false;
-            self.library_request = None;
             self.library.loading = false;
             self.library.refresh_after_install = false;
             self.library.page = None;
@@ -5110,6 +5386,13 @@ impl Controller {
             self.paint(ui);
             return;
         }
+        // A superseded worker still owns the slot. The latest filters are
+        // the queue; never replay an old cursor, access map or account.
+        if self.library_request.is_some() {
+            self.library.loading = true;
+            self.paint(ui);
+            return;
+        }
         let cursor = if refresh { Value::Null } else { self.library.page.as_ref().and_then(|page| page.text("cursor")).map(|text| json!(text)).unwrap_or(Value::Null) };
         let more = !cursor.is_null();
         let sort = self.library.sort.clone().map(|sort| json!(sort)).unwrap_or(Value::Null);
@@ -5117,7 +5400,7 @@ impl Controller {
         match self.send(ui, wire, "account-library", args, "library") {
             Ok(id) => {
                 self.library.loading = true;
-                self.library_request = Some(id.clone());
+                self.library_request = Some((id.clone(), self.library.generation));
                 self.pending_kind.insert(id, if more { "library-more".into() } else { "library-first".into() });
             }
             Err(reason) => self.library.error = Some(reason),
@@ -5135,18 +5418,30 @@ impl Controller {
 
     fn change_library_filter(&mut self, ui: &App, wire: &Wire, field: &str, value: &str) {
         let changes_request = match field {
+            "library-scope" if matches!(value, "installed" | "recent" | "all") => {
+                let reset = self.library.kind != "all" || self.library.sort.is_some();
+                self.library.kind = "all".into();
+                self.library.sort = None;
+                self.library.recent = value == "recent";
+                self.library.title_order = None;
+                self.library.play_state = if value == "installed" { "installed" } else { "all" }.into();
+                if self.library.recent { self.refresh_home_history(ui, wire); }
+                reset
+            }
             "library-access" if matches!(value, "all" | "owned" | "gamepass" | "other") && value != self.library.kind => {
                 self.library.kind = value.into();
                 if value != "gamepass" { self.library.sort = None; }
                 true
             }
-            "library-play" if matches!(value, "all" | "installed" | "installable") && value != self.library.play_state => {
+            "library-play" if matches!(value, "all" | "installed" | "installable") && (self.library.recent || value != self.library.play_state) => {
+                self.library.recent = false;
                 self.library.play_state = value.into();
                 false
             }
             "library-sort" if self.library.kind == "gamepass" && matches!(value, "default" | "recent-gamepass") => {
                 let sort = (value == "recent-gamepass").then(|| value.to_owned());
-                if sort == self.library.sort { return; }
+                if sort == self.library.sort && self.library.title_order.is_none() { return; }
+                self.library.title_order = None;
                 self.library.sort = sort;
                 true
             }
@@ -5168,6 +5463,9 @@ impl Controller {
             }
         }
         if changes_request { self.reset_library(ui, wire); } else { self.paint(ui); }
+        // Local scope switches can replace every card but keep the same
+        // viewport coordinates. Slint will not emit another window event.
+        if self.visible_library_products(ui).next().is_some() { self.refresh_home_art(ui, wire); }
     }
 
     fn reset_library(&mut self, ui: &App, wire: &Wire) {
@@ -5332,9 +5630,11 @@ impl Controller {
         if !self.implemented("store-access") || !self.library_available() || self.pending.values().any(|method| method == "store-access") { return; }
         let now = std::time::Instant::now();
         self.store_access_attempts.retain(|_, until| now < *until);
+        // Renew visible grants before their hard deadline, never extend them locally.
+        let renew_by = (chrono::Utc::now().timestamp_millis() + 15_000) as f64;
         let product_ids: Vec<String> = products.iter().filter(|id| id.len() == 12 && id.bytes().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()))
             .filter(|id| !self.store_access_attempts.contains_key(*id)
-                && self.product_access(id).is_none() && !self.bundle_install_available(id) && self.subscription_base(id).is_none())
+                && self.current_store_access(id).and_then(|p| p.number("expiresAtMs")).is_none_or(|at| at <= renew_by))
             .take(24).cloned().collect();
         if product_ids.is_empty() { return; }
         if let Ok(request) = self.send(ui, wire, "store-access", vec![json!(product_ids)], "store-access") {
@@ -5345,42 +5645,30 @@ impl Controller {
         }
     }
 
+    // A scroll normally only swaps textures. Expiration changes actions too.
+    fn expire_store_access(&mut self, ui: &App) -> bool {
+        let now = chrono::Utc::now().timestamp_millis() as f64;
+        let count = self.store_access.len();
+        self.store_access.retain(|_, proof| proof.number("expiresAtMs").is_some_and(|at| at > now));
+        if count == self.store_access.len() { return false; }
+        self.store_access_due = None;
+        self.paint(ui);
+        true
+    }
+
     fn merge_store_access(&mut self, result: &Value) {
         let next = Json::from_value(result);
         if !self.store_access_is_current(&next) { return; }
-        if self.current_store_access().is_none() {
-            self.store_access = Some(next);
-            return;
-        }
-        let Some(old) = self.store_access.as_mut() else { return; };
-        let (Json::Object(old_entries), Json::Object(next_entries)) = (old, &next) else { return; };
-        let old_expiry = old_entries.iter().find(|(key,_)| key == "expiresAtMs").and_then(|(_,value)| value.as_number());
-        let next_expiry = next_entries.iter().find(|(key,_)| key == "expiresAtMs").and_then(|(_,value)| value.as_number());
-        for key in ["accessByProductId", "bundleInstallByProductId", "subscriptionBaseByOffer"] {
-            let Some((_, Json::Object(rows))) = next_entries.iter().find(|(name,_)| name == key) else { continue; };
-            if !old_entries.iter().any(|(name,_)| name == key) {
-                old_entries.push((key.to_owned(), Json::Object(Vec::new())));
-            }
-            let Some((_, Json::Object(target))) = old_entries.iter_mut().find(|(name,_)| name == key) else { continue; };
-            for (id, row) in rows {
-                if let Some(slot) = target.iter_mut().find(|(name,_)| name == id) {
-                    slot.1 = row.clone();
-                } else {
-                    target.push((id.clone(), row.clone()));
-                }
-            }
-        }
-        let expiry = match (old_expiry, next_expiry) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        };
-        if let Some(expiry) = expiry {
-            if let Some((_, slot)) = old_entries.iter_mut().find(|(key,_)| key == "expiresAtMs") {
-                *slot = Json::Number(expiry);
+        // Each response is authoritative only for its requested IDs. Replace
+        // all routes together, including loss of a previously verified route.
+        let retry = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        for id in &self.store_access_batch {
+            self.store_access.insert(id.clone(), next.clone());
+            if self.product_access(id).is_some() || self.bundle_install_available(id) || self.subscription_base(id).is_some() {
+                // A short-lived proof must not inherit the 30s negative lookup cooldown.
+                self.store_access_attempts.insert(id.clone(), retry);
             } else {
-                old_entries.push(("expiresAtMs".to_owned(), Json::Number(expiry)));
+                self.store_access.remove(id);
             }
         }
     }
@@ -5393,22 +5681,22 @@ impl Controller {
             && access.number("expiresAtMs").is_some_and(|expires| expires > chrono::Utc::now().timestamp_millis() as f64)
     }
 
-    fn current_store_access(&self) -> Option<&Json> {
-        self.store_access.as_ref().filter(|access| self.store_access_is_current(access))
+    fn current_store_access(&self, id: &str) -> Option<&Json> {
+        self.store_access.get(id).filter(|access| self.store_access_is_current(access))
     }
 
     pub fn product_access(&self, product_id: &str) -> Option<String> {
-        self.current_store_access()?.child("accessByProductId")?.text(product_id).map(str::to_string)
+        self.current_store_access(product_id)?.child("accessByProductId")?.text(product_id).map(str::to_string)
     }
 
     pub fn bundle_install_available(&self, product_id: &str) -> bool {
-        self.current_store_access().and_then(|proof| proof.child("bundleInstallByProductId"))
+        self.current_store_access(product_id).and_then(|proof| proof.child("bundleInstallByProductId"))
             .and_then(|rows| rows.flag(product_id)) == Some(true)
     }
 
     /// Separate account-bound route. It never marks the visible edition owned.
     pub fn subscription_base(&self, offer:&str)->Option<&str> {
-        self.current_store_access()?.child("subscriptionBaseByOffer")?.text(offer)
+        self.current_store_access(offer)?.child("subscriptionBaseByOffer")?.text(offer)
             .filter(|base|*base!=offer && crate::core_entitlements::product_id(base))
     }
 
@@ -5426,6 +5714,29 @@ impl Controller {
         } else { self.bundle_install_available(&self.detail.product_id) }
     }
 
+    pub(crate) fn update_pending(&self, id: &str) -> bool {
+        self.pending_labels.values().any(|label| label.strip_prefix("update-admission:") == Some(id))
+    }
+
+    pub(crate) fn active_update(&self, id: &str) -> Option<&Json> {
+        self.snapshot.items("downloads").iter().find(|row| row.text("gameId") == Some(id)
+            && row.text("kind") == Some("update") && matches!(row.text("status"), Some("queued" | "running" | "paused")))
+    }
+
+    pub(crate) fn update_label(&self, task: &Json) -> String {
+        let key = match task.text("status") {
+            _ if task.flag("cancelling") == Some(true) => "native.cancelling_20d55e8c33",
+            _ if task.flag("controlPending") == Some(true) => "ui.working_5474eef",
+            _ if task.text("id").is_some_and(|id| self.checkpoint_resume_pending(id)) => "ui.preparing_5d1fa38",
+            Some("paused") if task.flag("recovered") == Some(true) && task.flag("canResumeRecovered") != Some(true) => "native.interrupted_132d124d6b",
+            Some("paused") => "downloads.resume_update",
+            Some("queued") if task.text("phase") != Some("initializing") => "ui.queued_661ff40",
+            _ if matches!(task.text("phase"), Some("initializing" | "metadata" | "Preparing installation…")) => "ui.preparing_5d1fa38",
+            _ => "updates.in_progress",
+        };
+        self.lang.t(key)
+    }
+
     pub(crate) fn game_update_button(&self, id: &str) -> Option<MenuItemSpec> {
         self.game_menu_items(id).into_iter().find(|item| matches!(item.action.as_str(),"apply-game-update"|"update-downloads"|"preview-update"))
     }
@@ -5435,7 +5746,7 @@ impl Controller {
         let Some(button)=self.game_update_button(id).filter(|item|item.enabled) else{return;};
         match button.action.as_str() {
             "apply-game-update" => {
-                if let Err(reason)=self.send(ui,wire,"update-installed-game",vec![json!(id)],"update-installed-game") {
+                if let Err(reason)=self.send(ui,wire,"update-installed-game",vec![json!(id)],&format!("update-admission:{id}")) {
                     self.toast(ui,"error",&self.lang.text(&reason));
                 }
                 self.paint(ui);
@@ -5465,17 +5776,16 @@ impl Controller {
             let focus_id = 7500 + items.len() as i32;
             items.push(MenuItemSpec { action: action.to_owned(), label, enabled, danger, focus_id });
         };
-        let retry_in_queue = self.implemented("update-installed-game") && snapshot::downloads(&self.snapshot).iter()
-            .any(|task| task.kind.as_deref() == Some("update") && task.game_id.as_deref() == Some(id) && task.active());
         let incomplete = self.snapshot.items("games").iter().any(|g| g.text("id") == Some(id) && g.flag("updateIncomplete") == Some(true));
-        if retry_in_queue {
-            push("update-downloads", self.lang.t("downloads.resume_update"), queueable, false);
+        if let Some(task) = self.active_update(id) {
+            push("update-downloads", self.update_label(task), queueable, false);
+        } else if self.update_pending(id) {
+            push("update-downloads", self.lang.t("ui.preparing_5d1fa38"), false, false);
         } else if self.implemented("update-installed-game") && (incomplete || self.update_ui_scope(id).is_some()) {
             let auth = AuthVm::from_json(&self.snapshot);
             let label=if self.game_delays_installs(){self.lang.t("native.add_update_to_queue_0a089ddb42")}
                 else{self.lang.t(if incomplete {"downloads.resume_update"} else {"ui.update_game_60a47ea"})};
-            push("apply-game-update", label, queueable && has_store && auth.stored == Some(true) && !auth.running
-                && !self.pending.values().any(|m| m == "update-installed-game"), false);
+            push("apply-game-update", label, queueable && has_store && auth.stored == Some(true) && !auth.running, false);
         } else {
             push("check-update", self.lang.t(if checking { "ui.checking_ec963ff" } else { "ui.check_for_updates_f26f327" }), self.can_check_game_update(id), false);
         }
@@ -5501,6 +5811,9 @@ impl Controller {
             push("diagnostic-report", self.lang.text("Review diagnostics"), game.is_some() && self.diagnostic_report_available(), false);
         }
         push("remove", self.lang.t("ui.remove_game_7d93c8f"), self.implemented("remove-game") && !busy, true);
+        // GamePopup renders these two actions side by side on both surfaces.
+        items.sort_by_key(|item| match item.action.as_str() { "settings" => 0, "content" => 1, _ => 2 });
+        for (index, item) in items.iter_mut().enumerate() { item.focus_id = 7500 + index as i32; }
         items
     }
 
@@ -5550,9 +5863,8 @@ impl Controller {
         let height=ui.get_rendered_height();
         let (x, y) = cursor.or_else(|| anchor.map(|rect| (rect.left, rect.bottom))).unwrap_or((width / 2.0, height / 3.0));
         self.library.selected = Some(id.to_owned());
-        self.menu = Some(MenuState { game_id: id.to_owned(), social_owner: None,
-            x: x.clamp(8.0, (width - 223.0).max(8.0)),
-            y: y.clamp(8.0, (height - 18.0 - items.len() as f32 * 38.0).max(8.0)), items });
+        // Slint clamps the anchor against the current viewport, including on resize.
+        self.menu = Some(MenuState { game_id: id.to_owned(), social_owner: None, x, y, items });
         self.paint(ui);
     }
 
@@ -5720,7 +6032,7 @@ impl Controller {
         let key = self.detail_achievements_key(&self.snapshot);
         // Confirm from the network on every open, but show the last confirmed
         // list immediately, visibly marked, instead of a four second gap.
-        if !refresh && self.detail.achievements.is_none() {
+        if self.cache_reader.is_none() && !refresh && self.detail.achievements.is_none() {
             if let Some(cached) = key.as_ref().and_then(|key| self.restore_achievements(key)) {
                 self.detail.achievements = Some(cached);
                 self.paint(ui);
@@ -5730,7 +6042,8 @@ impl Controller {
         let target = if self.detail.kind == "catalog" { json!({ "productId": self.detail.product_id }) } else { json!(self.detail.id) };
         // A disk hit is older than a fresh result, even if Core still has a
         // two-minute memory hit. Revalidate it rather than renew its disk TTL.
-        let revalidate = refresh || self.detail.achievements.as_ref().is_some_and(|v| v.bool_or("cached", false));
+        let disk = self.cache_reader.is_some() && self.local_ui_profile.is_some() && self.detail.achievements_key.is_some() && self.detail.achievements.is_none() && !refresh;
+        let revalidate = disk || refresh || self.detail.achievements.as_ref().is_some_and(|v| v.bool_or("cached", false));
         self.detail.achievements_request = match self.send(ui, wire, "game-achievements", vec![target, json!(revalidate)], "detail-achievements") {
             Ok(id) => Some(id),
             Err(reason) => {
@@ -5739,6 +6052,7 @@ impl Controller {
             }
         };
         self.detail.achievements_loading = self.detail.achievements_request.is_some();
+        if disk { self.read_cached_achievements(); }
     }
 
     fn achievements_retryable(error: Option<&Value>) -> bool {
@@ -5844,10 +6158,11 @@ impl Controller {
                 return;
             }
         }
-        if self.detail.activity.is_none() {self.detail.activity=key.as_ref().and_then(|key|self.restore_activity(key));}
+        if self.cache_reader.is_none() && self.detail.activity.is_none() {self.detail.activity=key.as_ref().and_then(|key|self.restore_activity(key));}
         self.detail.activity_key=key;
         self.detail.activity_request = self.send(ui, wire, "game-activity", vec![target, json!(refresh)], "detail-activity").ok();
         self.detail.activity_loading = self.detail.activity_request.is_some();
+        if self.detail.activity.is_none() { self.read_cached_activity(); }
         if !self.detail.activity_loading && self.detail.activity.is_none() {
             self.detail.activity = Some(Json::from_value(&json!({ "status": "error" })));
         }
@@ -5866,10 +6181,10 @@ impl Controller {
         let runtime = self.snapshot.child("runtime");
         let backend = self.snapshot.child("backend");
         let auth = self.snapshot.child("auth");
-        ["id", "path", "storeId", "installState", "importIdentity", "installedVersion", "packageName", "executable", "runtime", "runtimePrefixes", "runtimePrefixIdentity", "runtimeBuild", "runtimeSeparatePrefix", "importedRuntimeContext", "launchTools", "locale", "licenseAccount", "cloudSavesDisabled"]
+        ["id", "path", "storeId", "installState", "importIdentity", "installedVersion", "packageName", "executable", "runtime", "runtimePrefixes", "runtimePrefixIdentity", "runtimePrefixDataRoot", "runtimeBuild", "runtimeSeparatePrefix", "importedRuntimeContext", "launchTools", "locale", "licenseAccount", "cloudSavesDisabled"]
             .into_iter().map(|key| game.and_then(|v| v.child(key)).cloned())
-            .chain(["runtimeRoot", "winePath", "market"].into_iter().map(|key| settings.and_then(|v| v.child(key)).cloned()))
-            .chain(["stored", "username"].into_iter().map(|key| auth.and_then(|v| v.child(key)).cloned()))
+            .chain(["runtimeRoot", "defaultRuntimeRoot", "winePath", "market", crate::game_tools::DUAL_SENSE, crate::game_tools::DUAL_SHOCK_4].into_iter().map(|key| settings.and_then(|v| v.child(key)).cloned()))
+            .chain(["stored", "username", "player", "running"].into_iter().map(|key| auth.and_then(|v| v.child(key)).cloned()))
             .chain(["variants", "winePath"].into_iter().map(|key| runtime.and_then(|v| v.child(key)).cloned()))
             .chain(["binaryPath", "commit", "available"].into_iter().map(|key| backend.and_then(|v| v.child(key)).cloned()))
             .collect()
@@ -5877,6 +6192,15 @@ impl Controller {
 
     fn refresh_detail_runtime(&mut self, ui: &App, wire: &Wire) {
         if !self.detail.open || self.detail.id.is_empty() || !self.companion_note.is_empty() { return; }
+        // The Play probe rejects even a healthy in-place update marker. Don't
+        // issue it while Play is excluded; discard late replies and force a
+        // fresh probe after the task even if the installed version is unchanged.
+        if self.active_update(&self.detail.id).is_some() {
+            self.detail.runtime_key.clear();
+            self.detail.runtime_ready_request = None;
+            self.detail.launch_options_request = None;
+            return;
+        }
         let key = self.game_runtime_key(&self.detail.id);
         if key == self.detail.runtime_key { return; }
         self.detail.runtime_key = key;
@@ -5944,7 +6268,7 @@ impl Controller {
     }
 
     fn refresh_home_history(&mut self, ui: &App, wire: &Wire) {
-        if self.page != "home" || !self.companion_note.is_empty() || !self.implemented("xbox-social-people") || self.home_history_request.is_some() { return; }
+        if !(self.page == "home" || (self.page == "library" && self.library.recent)) || !self.companion_note.is_empty() || !self.implemented("xbox-social-people") || self.home_history_request.is_some() { return; }
         let Some(owner) = Self::home_history_owner(&self.snapshot) else { return; };
         let now = std::time::Instant::now();
         if self.home_history_next.is_some_and(|next|now<next) { return; }
@@ -5955,9 +6279,19 @@ impl Controller {
     }
 
     pub(crate) fn home_recent(&self) -> Vec<snapshot::GameVm> {
+        let local = self.local_games();
+        if self.home_history.is_none() {
+            return local.recent.iter().map(|&i| local.games[i].clone()).collect();
+        }
+        let mut games = self.played_history();
+        games.truncate(3);
+        games
+    }
+
+    pub(crate) fn played_history(&self) -> Vec<snapshot::GameVm> {
         let history = self.home_history.as_ref().filter(|(owner,_)|Self::home_history_owner(&self.snapshot).as_ref()==Some(owner)).map(|(_,history)|history);
         let market = SettingsVm::from_json(&self.snapshot).market;
-        snapshot::home_recent(&self.snapshot, history, |title_id| self.recent_art.iter()
+        snapshot::merge_history(&self.local_games().games, history, |title_id| self.recent_art.iter()
             .find(|art| art.title_id == title_id && art.market == market)
             .and_then(|art| art.product_id.as_deref()), |game| self.installed_title_id(game))
     }
@@ -5981,8 +6315,47 @@ impl Controller {
         (self.library_art_rows.0..=self.library_art_rows.1).contains(&row)
     }
 
+    fn visible_library_products(&self, ui: &App) -> impl Iterator<Item = &String> {
+        let columns = ui.get_library_columns().max(1) as usize;
+        let (first, last) = self.library_art_rows;
+        self.library_sources.iter().skip(first * columns).take((last + 1 - first) * columns)
+            .filter_map(|source| source.metadata_product())
+    }
+
+    pub(crate) fn lookup_failed_library_cover(&mut self, id: &str) {
+        // Texture polling has no Wire. Use the existing next-tick artwork
+        // dispatcher without overriding backoff or retrying a negative reply.
+        if crate::core_entitlements::product_id(id) && !self.home_art.iter().any(|a| a.product_id == id) {
+            self.home_art_retry_at.get_or_insert_with(std::time::Instant::now);
+        }
+    }
+
+    pub(crate) fn library_alternate(&self, id: &str, primary: &str) -> Option<&str> {
+        let market = SettingsVm::from_json(&self.snapshot).market;
+        let details = self.home_art.iter().find(|art| art.product_id == id && art.market == market)?.details.as_ref()?;
+        ["squareUrl", "posterUrl", "coverUrl", "heroUrl"].into_iter().filter_map(|k| details.text(k))
+            .find(|url| *url != primary && crate::images::is_store_art(url))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn artwork_metadata_count(&self) -> usize { self.home_art.len() }
+
     pub(crate) fn advance_installed_art_retry(&mut self, ui: &App, wire: &Wire) {
-        if self.home_art_retry_at.is_some_and(|at| std::time::Instant::now() >= at) {
+        self.advance_installed_art_retry_at(ui, wire, std::time::Instant::now());
+    }
+
+    pub(crate) fn advance_installed_art_retry_at(&mut self, ui: &App, wire: &Wire, now: std::time::Instant) {
+        let mut due = self.home_art_retry_at.is_some_and(|at| now >= at);
+        if self.page == "library" && !self.detail.open {
+            for art in &mut self.home_art {
+                if art.missing_retry_at.is_some_and(|at| now >= at) {
+                    art.missing_retry_at = None;
+                    art.retry = true;
+                    due = true;
+                }
+            }
+        }
+        if due {
             self.refresh_home_art(ui, wire);
         }
     }
@@ -5996,7 +6369,8 @@ impl Controller {
         let market = SettingsVm::from_json(&self.snapshot).market;
         self.home_art.retain(|art| art.market == market);
         if self.home_art.iter().any(|art| art.request.is_some()) { return; }
-        let mut installed = snapshot::games(&self.snapshot);
+        let local = self.local_games();
+        let installed = &local.games;
         let mut products: Vec<String> = match self.page.as_str() {
             "downloads" if self.queue_updates => {
                 let updates = self.snapshot.child("gameUpdates");
@@ -6015,25 +6389,36 @@ impl Controller {
             "home" => self.home_recent().into_iter().filter(|g| g.hero_url.is_none() && !snapshot::xbox_recent_key(&g.id)).filter_map(|g| g.store_id).collect(),
             _ => Vec::new(),
         };
-        installed.sort_by(|a,b| b.last_played.cmp(&a.last_played));
-        products.extend(installed.iter().take(5).filter(|g|g.art(false).is_none()).filter_map(|g|g.store_id.clone()));
-        if self.page == "library" && self.library.play_state != "installable" {
-            installed.sort_by_cached_key(|g|g.title.to_lowercase());
-            let matches_title = crate::domain::util::library_title_filter(&self.library.query);
-            let access = self.library.page.as_ref().filter(|_| self.library_page_current()).and_then(|page| page.child("accessByProductId"));
-            let cols = ui.get_library_columns().clamp(1,8) as usize;
-            let ranked = self.library.kind == "gamepass" && self.library.sort.as_deref() == Some("recent-gamepass") && self.library.page.is_some();
-            products.extend(installed.into_iter().filter(|g| {
-                let eligible = self.library.kind == "all" || g.store_id.as_deref().and_then(|id| access?.text(id)) == Some(self.library.kind.as_str());
-                eligible && matches_title(&g.title)
-            }).enumerate().filter(|(i,g)| (ranked || self.library_art_visible(i/cols))
-                && g.art(false).is_none() && self.library_catalog_poster(g).is_none())
-                .filter_map(|(_,g)| g.store_id).take(24));
+        if self.notifications_open {
+            use slint::Model;
+            products.extend(ui.get_notices().iter().filter(|n| n.kind == "update").filter_map(|n| {
+                let game = installed.iter().find(|g| g.id == n.target.as_str())?;
+                if game.art(false).is_some() { return None; }
+                game.store_id.clone()
+            }).take(crate::core_catalog::ARTWORK_BATCH));
+        }
+        products.extend(local.sidebar_games(ui).filter(|g|g.art(false).is_none()).filter_map(|g|g.store_id.clone()));
+        if self.page == "library" && !self.detail.open {
+            // Use the actual merged order, including A-Z and recent Game Pass.
+            products.extend(self.visible_library_products(ui).cloned());
         }
         let mut seen = std::collections::HashSet::new();
-        let selected: Vec<_> = products.into_iter().filter(|id| crate::core_entitlements::product_id(id)
-            && self.home_art.iter().find(|art| art.product_id == *id).is_none_or(|art| art.retry)
-            && seen.insert(id.clone())).take(if batch { crate::core_catalog::ARTWORK_BATCH } else { 1 }).collect();
+        // Never rotate an oversized combined working set through the same
+        // metadata slots forever. Evict non-visible entries first.
+        // The open bell can add one batch of URL records on top of the
+        // page. This is metadata only; texture and worker limits never grow.
+        let capacity = 64 + if self.notifications_open { crate::core_catalog::ARTWORK_BATCH } else { 0 };
+        products.retain(|id| seen.len() < capacity && crate::core_entitlements::product_id(id) && seen.insert(id.clone()));
+        // A missing result stays negative while visible, not across a new
+        // visit. Shrink the temporary allowance once the bell closes.
+        self.home_art.retain(|art| art.details.is_some() || seen.contains(&art.product_id));
+        while self.home_art.len() > capacity {
+            let Some(index) = self.home_art.iter().position(|art| !seen.contains(&art.product_id)) else { break };
+            self.home_art.remove(index);
+        }
+        let selected: Vec<_> = products.into_iter()
+            .filter(|id| self.home_art.iter().find(|art| art.product_id == *id).is_none_or(|art| art.retry))
+            .take(if batch { crate::core_catalog::ARTWORK_BATCH } else { 1 }).collect();
         let Some(first) = selected.first() else { return; };
         let (method, args) = if batch { (crate::core_catalog::ARTWORK, vec![json!(selected)]) }
             else { ("game-details", vec![json!({"productId":first,"scope":"public-store"})]) };
@@ -6045,8 +6430,11 @@ impl Controller {
                     art.retried = true;
                 } else {
                     // Do not recycle entries from the current view indefinitely.
-                    if self.home_art.len() >= 64 { self.home_art.remove(0); }
-                    self.home_art.push(HomeArtwork { product_id, market: market.clone(), request: Some(request.clone()), details: None, retry: false, retried: false });
+                    if self.home_art.len() >= capacity {
+                        let Some(index) = self.home_art.iter().position(|art| !seen.contains(&art.product_id)) else { continue };
+                        self.home_art.remove(index);
+                    }
+                    self.home_art.push(HomeArtwork { product_id, market: market.clone(), request: Some(request.clone()), details: None, retry: false, retried: false, missing_retry_at: None });
                 }
             }
         }
@@ -6109,7 +6497,7 @@ impl Controller {
     }
 
     pub(crate) fn cached_product_art(&self, product_id: &str, hero: bool) -> Option<&str> {
-        let details = self.home_art.iter().find(|art| art.product_id == product_id && art.market == SettingsVm::from_json(&self.snapshot).market)?.details.as_ref()?;
+        let details = self.home_art.iter().find(|art| art.product_id.eq_ignore_ascii_case(product_id) && art.market == SettingsVm::from_json(&self.snapshot).market)?.details.as_ref()?;
         if hero { details.text("heroUrl") } else { details.text("squareUrl").or_else(|| details.text("posterUrl")).or_else(|| details.text("coverUrl")) }
     }
 
@@ -6122,31 +6510,41 @@ impl Controller {
         if !self.library_page_current() { return None; }
         let products = self.library.page.as_ref()?.child("products")?;
         let Json::List(products) = products else { return None; };
-        products.iter().find(|p| p.text("productId") == Some(id))?.text("posterUrl")
-            .filter(|url| crate::images::is_store_art(url))
+        let product = products.iter().find(|p| p.text("productId").is_some_and(|key| key.eq_ignore_ascii_case(id)))?;
+        ["posterUrl", "squareUrl", "coverUrl"].into_iter().filter_map(|k| product.text(k)).find(|url| crate::images::is_store_art(url))
+    }
+
+    pub(crate) fn library_cover_source<'a>(&'a self, game: &'a snapshot::GameVm) -> (Option<&'a str>, Option<&'a str>) {
+        if let Some(url) = game.art(false).or_else(|| self.library_catalog_poster(game)) {
+            return (Some(url), None);
+        }
+        let Some(store) = game.store_id.as_deref() else { return (None, None) };
+        let market = SettingsVm::from_json(&self.snapshot).market;
+        let cover = self.home_art.iter().find(|art|art.product_id.eq_ignore_ascii_case(store) && art.market == market)
+            .and_then(|art| art.details.as_ref()).and_then(|details| ["posterUrl", "coverUrl", "squareUrl", "heroUrl"]
+                .into_iter().filter_map(|k| details.text(k)).find(|url| crate::images::is_store_art(url)));
+        (cover, Some(store))
     }
 
     pub(crate) fn installed_cover<'a>(&'a self, game: &'a snapshot::GameVm, portrait: bool) -> Option<&'a str> {
+        if portrait { return self.library_cover_source(game).0; }
         if let Some(saved) = game.art(false) { return Some(saved); }
-        if portrait {
-            if let Some(url) = self.library_catalog_poster(game) { return Some(url); }
-            let store = game.store_id.as_deref()?;
-            let details = self.home_art.iter().find(|art|art.product_id == store && art.market == SettingsVm::from_json(&self.snapshot).market)?.details.as_ref()?;
-            return ["posterUrl", "coverUrl", "squareUrl"].into_iter().filter_map(|k| details.text(k)).find(|url| crate::images::is_store_art(url));
-        }
         self.home_art(game,false).filter(|url| crate::images::is_store_art(url)).or_else(|| self.library_catalog_poster(game))
     }
 
     fn refresh_home_runtime(&mut self, ui: &App, wire: &Wire) {
-        if self.page != "home" || !self.implemented("game-runtime-readiness") || !self.companion_note.is_empty() { return; }
+        if self.page != "home" || !self.implemented("game-runtime-readiness") || !self.companion_note.is_empty()
+            || self.startup_frame_seen.is_some() || ui.get_booting() { return; }
         let Some(game) = self.home_recent().into_iter().next().filter(|game| game.ready()) else {
             self.home_runtime = None;
             return;
         };
         let key = self.game_runtime_key(&game.id);
         if self.home_runtime.as_ref().is_some_and(|home| home.key == key) { return; }
-        let readiness_request = self.send(ui, wire, "game-runtime-readiness", vec![json!(game.id)], "home-runtime").ok();
-        let options_request = if readiness_request.is_some() && self.implemented("game-launch-options") {
+        let combined=self.implemented("home-game-runtime");
+        let method=if combined {"home-game-runtime"} else {"game-runtime-readiness"};
+        let readiness_request = self.send(ui, wire, method, vec![json!(game.id)], "home-runtime").ok();
+        let options_request = if !combined && readiness_request.is_some() && self.implemented("game-launch-options") {
             self.send(ui, wire, "game-launch-options", vec![json!(game.id)], "home-options").ok()
         } else { None };
         self.home_runtime = Some(HomeRuntime { key, readiness_request, options_request, ready: None, vc_blocks_play: false, cloud_components_verified:false });
@@ -6209,7 +6607,7 @@ impl Controller {
     }
 
     fn can_launch_game(&self, id: &str, runtime_ready: bool) -> bool {
-        runtime_ready && self.launch_backend_ready() && snapshot::game(&self.snapshot, id).is_some_and(|game| game.ready())
+        runtime_ready && !self.update_pending(id) && self.launch_backend_ready() && snapshot::game(&self.snapshot, id).is_some_and(|game| game.ready())
             && !self.snapshot.items("downloads").iter().any(|task|task.text("gameId")==Some(id)
                 && matches!(task.text("status"),Some("queued"|"running"|"paused"))
                 && (task.text("kind")==Some("update") || (task.text("kind")==Some("content") && task.flag("waiting")==Some(true))))
@@ -6392,11 +6790,13 @@ impl Controller {
         }
         if let Some(search)=&self.store.search {return search.items("products").iter().collect();}
         if self.store_grid_search_mode(){return Vec::new();}
-        let mut products:Vec<_>=self.store.featured.as_ref().into_iter().flat_map(|page|page.items("products").iter().skip(3)).collect();
+        let all = self.store.featured.as_ref().map(|page|page.items("products")).unwrap_or_default();
+        let mut products:Vec<_>=all.iter().enumerate().filter_map(|(i, row)| (!self.store.chart_indices.contains(&i)).then_some(row)).collect();
         if let Some(browse)=&self.store.browse {
+            let mut seen: std::collections::HashSet<_> = all.iter().filter_map(|row| row.text("productId")).collect();
             for product in browse.items("products") {
                 let id=product.text("productId").unwrap_or("");
-                if !products.iter().any(|entry|entry.text("productId")==Some(id)){products.push(product);}
+                if seen.insert(id) { products.push(product); }
             }
         }
         products
@@ -6407,6 +6807,7 @@ impl Controller {
     fn seed_featured(&mut self,page:Json) {
         let cursor=page.text("cursor").map(str::to_owned);
         let has_more=page.bool_or("hasMore",false)&&cursor.is_some();
+        self.store.chart_indices = store_chart_indices(page.items("products"), chrono::Utc::now());
         self.store.featured=Some(page);
         self.store.featured_error=None;
         if self.store.browse.as_ref().is_none_or(|p|p.items("products").is_empty()) && !self.store.browse_loading {
@@ -6427,7 +6828,7 @@ impl Controller {
             (Some(next), _) => requested_cursor.as_deref() == Some(next.as_str()),
             (None, _) => false,
         };
-        let mut stored = page.clone();
+        let mut stored = page;
         if repeated {
             // The cursor we just used came back: this feed cannot advance.
             stored.set("cursor", None);
@@ -6437,15 +6838,7 @@ impl Controller {
             stored.set("hasMore", Some(Json::Bool(false)));
         }
         // Append + dedup by product id (store-pagination.ts appendStoreProducts).
-        let mut products: Vec<Json> = self.store.browse.as_ref().map(|page| page.items("products").to_vec()).unwrap_or_default();
-        let seen: Vec<String> = products.iter().filter_map(|product| product.text("productId").map(str::to_string)).collect();
-        for product in stored.items("products") {
-            let id = product.text("productId").unwrap_or_default().to_string();
-            if !seen.contains(&id) {
-                products.push(product.clone());
-            }
-        }
-        stored.set("products", Some(Json::List(products.clone())));
+        append_products(&mut stored, self.store.browse.take());
         self.store.browse_loading = false;
         self.store.browse_error = None;
         self.store.browse = Some(stored);
@@ -6453,6 +6846,10 @@ impl Controller {
 
     fn store_action(&mut self, ui: &App, wire: &Wire, product_id: &str) {
         if self.page!="store" || self.detail.open {return;}
+        // Do not redirect an expired Install click to the Store. Expiration of
+        // another card, however, must not consume this product's valid click.
+        let had_grant = self.store_access.contains_key(product_id);
+        if self.expire_store_access(ui) && had_grant && !self.store_access.contains_key(product_id) {return;}
         let Some(product)=self.store_grid_products().into_iter().find(|row|row.text("productId")==Some(product_id)) else {return;};
         let base=self.subscription_base(product_id);
         if product.text("installability") == Some("supported")
@@ -6513,6 +6910,7 @@ impl Controller {
         if !self.content.open || self.content.loading || self.content.waiting_for_transfer || self.content.game_id != game_id { return; }
         self.content.error = None;
         self.content.plan = None;
+        self.content.titles.clear();
         match self.send(ui, wire, "game-content", vec![json!(game_id)], "game-content") {
             Ok(id) => { self.content.request = Some(id); self.content.loading = true; }
             Err(reason) => self.content.error = Some(reason),
@@ -6663,6 +7061,13 @@ impl Controller {
             || self.dialog.is_some() || self.picker.is_some() || self.menu.is_some() || self.notifications_open
             || !ui.get_social_party_actions().iter().any(|row|row.key==key&&row.enabled) {return;}
         if key == "party-settings" {
+            if let Some(rect) = self.registry.rect(9467) {
+                let focus = ui.global::<crate::generated::Focus>();
+                focus.set_anchor_x(rect.left);
+                focus.set_anchor_y(rect.top);
+                focus.set_anchor_width(rect.right - rect.left);
+                focus.set_anchor_height(rect.bottom - rect.top);
+            }
             self.open_party_inputs(ui, session);
             return;
         }
@@ -6885,7 +7290,11 @@ impl Controller {
         self.paint(ui);
     }
 
+    #[cfg(test)]
     pub fn advance_social_search(&mut self,ui:&App,wire:&Wire){
+        self.advance_social_for_window(ui,wire,true);
+    }
+    pub fn advance_social_for_window(&mut self,ui:&App,wire:&Wire,visible:bool){
         self.advance_party_inputs(ui);
         if let Some(args) = self.take_initial_mic() {
             let _ = self.send(ui, wire, crate::core_party::MIC, args, crate::core_party::MIC);
@@ -6921,8 +7330,10 @@ impl Controller {
         self.ensure_people_list(ui, wire);
         self.ensure_relationship(ui, wire);
         if self.social.search_after.is_some_and(|at|std::time::Instant::now()>=at){self.social_search(ui,wire);}
-        if self.social.poll_after.is_some_and(|at|std::time::Instant::now()>=at)&&!self.social_loading()&&!self.social_sending(){
-            if let Some(peer)=self.social.selected.clone(){self.social_load_conversation(ui,wire,&peer);self.social.poll_after=Some(std::time::Instant::now()+std::time::Duration::from_secs(5));}
+        // Keep the overdue deadline for the first visible tick. Party, pop-out
+        // chats, notification inbox and game invites own independent lifetimes.
+        if visible && self.social.poll_after.is_some_and(|at|std::time::Instant::now()>=at)&&!self.social_loading()&&!self.social_sending(){
+            if let Some(peer)=self.social.selected.clone(){self.social_load_conversation(ui,wire,&peer);}
             else if matches!(self.social.tab.as_str(),"friends"|"chats"){self.social_refresh(ui,wire);}
         }
     }
@@ -7154,9 +7565,10 @@ impl Controller {
         let Some(owner)=self.social_menu_owner() else{return;};
         let Some((menu_id,online))=self.social_row_target(ui,target) else{return;};
         let width=ui.get_rendered_width();let height=ui.get_rendered_height();
-        let (x,y)=self.registry.rect(menu_id).map(|rect|(rect.right-215.,rect.bottom)).unwrap_or((width-235.,height/3.));
+        // The popup owns its size and clamps its right edge again after resize.
+        let (x,y)=self.registry.rect(menu_id).map(|rect|(rect.right,rect.bottom)).unwrap_or((width-20.,height/3.));
         let items=self.social_person_menu_items(target,online);
-        self.menu=Some(MenuState{game_id:target.into(),social_owner:Some(owner),x:x.clamp(8.,(width-223.).max(8.)),y:y.clamp(8.,(height-18.-items.len() as f32*38.).max(8.)),items});
+        self.menu=Some(MenuState{game_id:target.into(),social_owner:Some(owner),x,y,items});
         self.ensure_relationship(ui,wire);
         self.paint(ui);
     }
@@ -7167,7 +7579,6 @@ impl Controller {
         let Some((_,online))=self.social_row_target(ui,&menu.game_id) else{self.menu=None;return;};
         let items=self.social_person_menu_items(&menu.game_id,online);
         let menu=self.menu.as_mut().unwrap();
-        menu.y=menu.y.min((ui.get_rendered_height()-18.-items.len() as f32*38.).max(8.));
         menu.items=items;
     }
 
@@ -7242,34 +7653,33 @@ impl Controller {
                 });
             }
             "remove" => {
-                self.remove_preview_request=None;
-                self.remove_delete_review=None;
-                let path=self.snapshot.items("games").iter().find(|row|row.text("id")==Some(&game_id)).and_then(|row|row.text("path")).map(str::to_owned);
-                let detail=Self::remove_library_note(&self.lang);
+                // Opening and confirming the choice are local. Only the final action sends IPC.
+                let Some(row) = self.snapshot.items("games").iter().find(|row| row.text("id") == Some(&game_id)) else { return; };
+                let path = row.text("path").unwrap_or_default();
+                let title = row.text("title").unwrap_or_default();
+                let review = row.text("removalIdentity").filter(|stamp| {
+                    self.implemented(crate::core::GAME_DELETE_FILES) && path.starts_with('/') && path.len() <= 4096
+                        && !path.chars().any(char::is_control) && !stamp.is_empty() && stamp.len() <= 200
+                        && stamp.bytes().all(|b| b.is_ascii_digit() || matches!(b, b':' | b'-'))
+                });
+                let note = if review.is_some() {
+                    self.lang.t("native.the_installation_folder_and_its_verified_c_341a752634")
+                } else {
+                    self.lang.t("native.this_folder_could_not_be_verified_for_safe_0e2168afa1")
+                };
+                let detail = format!("{title}\n{path}\n\n{}\n\n{note}", Self::remove_library_note(&self.lang));
+                self.removal_entry = (title.to_owned(), path.to_owned());
+                self.remove_delete_review = review.map(|stamp| (game_id.clone(), path.to_owned(), stamp.to_owned()));
                 self.dialog = Some(DialogState {
                     kind: "remove".into(),
-                    target: game_id.clone(),
+                    target: game_id,
                     title: self.lang.t("ui.remove_game_7d93c8f"),
                     detail,
                     cancel: self.lang.t("ui.cancel_19766ed"),
-                    confirm: Some(self.lang.text("Remove from library")),
-                    danger: None,
+                    confirm: Some(self.lang.t("native.remove_from_library_8e7161a5b8")),
+                    danger: self.remove_delete_review.as_ref().map(|_| self.lang.t("native.delete_files_permanently_529076e407")),
                     busy: false,
                 });
-                if let Some(path)=path.filter(|path|path.starts_with('/')&&path.len()<=4096&&!path.chars().any(char::is_control)) {
-                    if self.implemented(crate::core::GAME_REMOVAL_PREVIEW) {
-                        let method=crate::core::GAME_REMOVAL_PREVIEW;
-                        if let Ok(id)=self.send(ui,wire,method,vec![json!(game_id)],method) {
-                            self.remove_preview_request=Some((id,game_id,path.clone()));
-                            let dialog=self.dialog.as_mut().unwrap();
-                            dialog.kind="remove-checking".into();
-                            dialog.detail=self.lang.t("native.checking_the_installation_folder_087dbee55f");
-                            dialog.confirm=None;
-                        }
-                    }
-                    let dialog=self.dialog.as_mut().unwrap();
-                    dialog.detail.push_str("\n\n");dialog.detail.push_str(&path);
-                }
             }
             _ => {}
         }
@@ -7300,12 +7710,6 @@ impl Controller {
             package_locales: Vec::new(), locale_request, save_request: None,
         });
         self.ensure_settings_runtimes(ui, wire);
-    }
-
-    fn preview_library_install(&mut self, ui: &App, wire: &Wire, product_id: &str) {
-        if self.library_product(product_id).is_some_and(|product| self.library_can_preview_package(product)) {
-            self.request_package_preview(ui, wire, product_id);
-        }
     }
 
     pub fn queue_update_game(&self, id: &str) -> Option<String> {
@@ -7383,10 +7787,6 @@ impl Controller {
                 _ => false,
             },
         }
-    }
-
-    fn request_package_preview(&mut self, ui: &App, wire: &Wire, product_id: &str) {
-        self.request_package_preview_from(ui, wire, product_id, product_id, None);
     }
 
     fn package_view(&self) -> (String, Option<(String, String)>) {
@@ -7576,6 +7976,7 @@ impl Controller {
         if self.back_to_install_content(){self.paint(ui);return;}
         if !self.dialog.as_ref().is_some_and(|dialog| dialog.busy) {
             self.dialog = None;
+            self.remove_delete_review = None;
             self.cancel_download_scope = None;
             self.cancel_options_request = None;
             self.cancel_delete_review = None;
@@ -7890,7 +8291,7 @@ impl Controller {
                     self.toast(ui, "error", &self.lang.text("Open a fresh game update preview before confirming."));
                     return;
                 }
-                match self.send(ui, wire, "update-installed-game", vec![json!(dialog.target), json!(token)], "update-installed-game") {
+                match self.send(ui, wire, "update-installed-game", vec![json!(dialog.target), json!(token)], &format!("update-admission:{}",dialog.target)) {
                     Ok(_) => self.navigate_live(ui, wire, "downloads"),
                     Err(reason) => self.toast(ui, "error", &self.lang.text(&reason)),
                 }
@@ -7962,7 +8363,7 @@ impl Controller {
             }
             "delete-files-confirm" if self.remove_game_request.is_none() && self.implemented(crate::core::GAME_DELETE_FILES) => {
                 let Some((_,path,review))=self.remove_delete_review.as_ref().filter(|(id,_,_)|id==&dialog.target) else {return;};
-                if !self.snapshot.items("games").iter().any(|row|row.text("id")==Some(&dialog.target)&&row.text("path")==Some(path)) {
+                if !self.snapshot.items("games").iter().any(|row|row.text("id")==Some(&dialog.target)&&row.text("path")==Some(path)&&row.text("removalIdentity")==Some(review)) {
                     self.dialog=None;
                     self.toast(ui,"info",&self.lang.t("native.the_game_folder_changed_nothing_was_remove_78d3bd0efb"));
                     self.paint(ui);
@@ -8003,22 +8404,23 @@ impl Controller {
                 self.paint(ui);
             } else if let Some((key, _, _)) = focused.checked_sub(FIRST_OPTION)
                 .and_then(|index| usize::try_from(index).ok()).and_then(|index| picker.options.get(index)) {
-                if !key.starts_with(':') {
+                if picker.enabled(key) {
                     let key = key.clone();
                     self.picker_pick(ui, wire, &key);
                 }
             }
             return;
         }
-        let ids: Vec<_> = picker.options.iter().enumerate().filter(|(_, (key, _, _))| !key.starts_with(':'))
-            .map(|(i, _)| FIRST_OPTION + i as i32).chain(std::iter::once(CANCEL)).collect();
+        let ids: Vec<_> = picker.options.iter().enumerate().filter(|(_, (key, _, _))| picker.enabled(key))
+            .map(|(i, _)| FIRST_OPTION + i as i32).chain(ui.get_picker_steam().then_some(CANCEL)).collect();
+        if ids.is_empty() { return; }
         let current = ids.iter().position(|id| *id == focused).unwrap_or(0);
         let last = ids.len() - 1;
         let next = match command {
             "previous" => current.saturating_sub(1),
             "next" => (current + 1).min(last),
             "first" => 0,
-            "last" => last.saturating_sub(1),
+            "last" => last.saturating_sub(usize::from(ui.get_picker_steam())),
             _ => return,
         };
         ui.set_picker_focus_id(ids[next]);
@@ -8026,6 +8428,7 @@ impl Controller {
 
     fn picker_pick(&mut self, ui: &App, wire: &Wire, key: &str) {
         let Some(picker) = self.picker.clone() else { return };
+        if !picker.enabled(key) || !picker.options.iter().any(|(id, _, _)| id == key) { return; }
         self.picker = None;
         match picker.kind.as_str() {
             "diagnostic-game" if self.page == "settings" && picker.options.iter().any(|(id,_,_)| id == key) => {
@@ -8035,8 +8438,12 @@ impl Controller {
             "party-recipient" if picker.options.iter().any(|(token,_,_)|token==key) => self.choose_party_recipient(ui,key),
             "party-input" if picker.options.iter().any(|(token,_,_)|token==key) => self.pick_party_input(ui,key),
             kind if kind.starts_with(runtime_invite_controller::PICKER_PREFIX) => {
-                if picker.options.iter().any(|(choice,_,_)|choice==key) {
-                    self.stage_runtime_recipient(ui,kind.strip_prefix(runtime_invite_controller::PICKER_PREFIX).unwrap(),key,false);
+                let id = kind.strip_prefix(runtime_invite_controller::PICKER_PREFIX).unwrap();
+                if key.is_empty() {
+                    // The desktop placeholder clears a draft, never resolves a person.
+                    self.stage_runtime_recipient(ui, id, &self.lang.t("friends.friend"), true);
+                } else {
+                    self.stage_runtime_recipient(ui, id, key, false);
                 }
             }
             kind if kind.starts_with("steam-target:")=>{
@@ -8421,6 +8828,14 @@ impl Controller {
         self.scroll_height = scroll_height;
     }
 
+    fn step_gallery(&mut self,ui:&App,forward:bool) {
+        if let Some(index)=self.gallery {
+            let count=self.detail_gallery().len().max(1);
+            self.gallery=Some(if forward {(index+1)%count} else {(index+count-1)%count});
+            self.paint(ui);
+        }
+    }
+
     /// Applies one decoded pad action to the real UI target (not just a ring).
     /// A/B map onto the same semantic intents a pointer uses, so activation is
     /// identical for both input methods.
@@ -8432,7 +8847,19 @@ impl Controller {
             self.detail.pad_primary_pending = false;
         }
         if self.focus_scope.starts_with("unported:")&&!matches!(action,PadAction::Back|PadAction::Social){let text=self.lang.text("Controller navigation in this panel is not available yet. Use pointer or keyboard, or press Back.");self.toast(ui,"info",&text);return None;}
-        // A modal picker owns pad navigation. Its ordered rows include offscreen
+        if self.pad_mode && self.notes_scope() {
+            match action {
+                PadAction::Direction(direction) => return self.notes_direction(ui, direction),
+                PadAction::Accept if self.focused == 6353 => return None,
+                PadAction::Back if matches!(self.focused, 6352 | 6353) => {
+                    self.leave_notes_reader(ui);
+                    return None;
+                }
+                PadAction::Options | PadAction::NextPage | PadAction::PreviousPage => return None,
+                _ => {}
+            }
+        }
+        // A dropdown owns pad navigation. Its ordered rows include offscreen
         // entries, unlike spatial navigation over the page's visible controls.
         if self.picker.is_some() {
             match action {
@@ -8445,12 +8872,37 @@ impl Controller {
             return None;
         }
         match action {
+            PadAction::Direction(direction @ (Direction::Left|Direction::Right))
+                if self.pad_mode && self.focus_scope=="gallery" => {
+                let forward=direction==Direction::Right;
+                self.focused=if forward {7102} else {7101};
+                self.step_gallery(ui,forward);
+            }
             PadAction::Direction(direction) => {
                  if self.return_to_social_tab(ui,direction) {return None;}
                 let old=self.focused;
                 let before=self.registry.rect(old);
                 if let Some(id) = self.navigate_focus(direction) {
+                    // Only a deliberate horizontal step between live Social tabs
+                    // switches pages. Restore, hover and vertical entry never do.
+                    if self.pad_mode && self.focus_scope.starts_with("social:") && old != id
+                        && matches!(direction, Direction::Left | Direction::Right) {
+                        use slint::Model;
+                        let tabs = ui.get_social_tabs();
+                        if tabs.iter().any(|tab| tab.focus_id == old) {
+                            if let Some(tab) = tabs.iter().find(|tab| tab.focus_id == id && !tab.selected) {
+                                if tab.key != "party" || self.party_reads_available() {
+                                    self.focused = old;
+                                    self.switch_social_tab(ui, wire, &tab.key);
+                                    self.focus_moved(ui, id);
+                                    return None;
+                                }
+                            }
+                        }
+                    }
                     if let Some(page)=self.pad_sidebar_page(ui,old,id,direction){
+                        // Save the departure target, not the next page's tab, on the return stack.
+                        self.focused=old;
                         self.navigate_live(ui,wire,&page);
                         self.focused=id;
                         self.focus_reveal_pending=false;
@@ -8458,6 +8910,33 @@ impl Controller {
                         return None;
                     }
                     { use slint::ComponentHandle as _; ui.global::<crate::generated::Focus>() }.set_focused(id);
+                    // Reuse the live Slint action (including geometry/generation checks) only
+                    // for deliberate travel within a selector. Entry, restore and ordinary
+                    // buttons such as Clear finished must never trigger an action.
+                    if self.pad_mode && old != id && !self.detail.open && self.focus_scope.starts_with("page:") {
+                        let select = match (self.page.as_str(), direction, old, id) {
+                            ("library", Direction::Left | Direction::Right, 2216..=2218, 2216..=2218)
+                                => id - 2216 != ui.get_library_scope(),
+                            ("library", Direction::Left | Direction::Right, 2219..=2221, 2219..=2221)
+                                => id - 2219 != ui.get_library_access(),
+                            ("downloads", Direction::Left | Direction::Right, 5097..=5098, 5097..=5098)
+                                => (id == 5098) != ui.get_queue_updates(),
+                            ("settings", Direction::Up | Direction::Down, 6200..=6210, 6200..=6210) => true,
+                            _ => false,
+                        };
+                        if select && before.is_some() && self.activation_rect(id, self.paint_generation, ui).is_some() {
+                            return Some(UiInput::Activate(id, self.paint_generation));
+                        }
+                    }
+                    if self.install_focus_scope() { return None; } // The list reveals the row within its own viewport.
+                    if self.pad_mode && self.focus_scope=="game-settings" && !matches!(id,5303|5304) {
+                        // GameSettingsDialog: the scroll view excludes its header and fixed footer.
+                        let height=ui.get_rendered_height();
+                        let inset=(height-1000.).max(0.)/2.;
+                        let to=self.registry.rect(id)?;
+                        let dy=crate::input::reveal_delta(to.top,to.bottom,inset+84.,height-inset-94.);
+                        return (dy!=0.).then_some(UiInput::Scroll(dy));
+                    }
                     if let(Some(from),Some(to))=(before,self.registry.rect(id)){return Some(UiInput::Reveal(from,to));}
                 } else if direction==Direction::Down && self.pad_mode && self.can_scroll_for_more(){return Some(UiInput::Scroll(150.));}
             }
@@ -8495,17 +8974,12 @@ impl Controller {
     fn back(&mut self,ui:&App,_wire:&Wire){
         use slint::ComponentHandle;
         if self.picker.is_some(){self.picker=None;}
-        else if ui.get_install_content_open() && ui.get_install_location_step() && ui.get_install_library_dropdown_open(){
-            ui.set_install_library_dropdown_open(false);
-            self.focus_moved(ui,8821);
-            return;
-        }
         else if self.dialog.is_some(){self.cancel_dialog(ui);return;}
         else if self.menu.is_some()||self.manage_menu_open{self.menu=None;self.manage_menu_open=false;}
         else if self.gallery.is_some(){self.gallery=None;}
         else if self.detail.achievements_open{self.detail.achievements_open=false;self.detail.achievements_revealed.clear();}
         else if self.content.open{if self.content.pending.is_some(){return;}self.content=ContentState::default();}
-        else if self.notifications_open{self.notifications_open=false;}
+        else if self.notifications_open{self.show_notifications(ui,_wire,false);return;}
         else if self.social_open{if ui.get_social_in_detail()||self.party_start_picker_open(){self.social_step_back(ui);return;}self.expanded_profile=false;self.social_open=false;}
         else if self.search_open||!self.search.is_empty()||ui.get_editing_search(){
             self.search.clear();self.search_open=false;self.global_suggestions=None;
@@ -8517,6 +8991,7 @@ impl Controller {
         else if self.package_attached{self.package_attached=false;}
         else if self.detail.open{self.detail.close();}
         else if self.page == "release-notes" { self.back_from_release_notes(ui); return; }
+        else if self.back_to_sidebar(ui) {return;}
         else if self.page!="home"{self.page="home".into();}
         self.paint(ui);
     }
@@ -8534,6 +9009,10 @@ impl Controller {
 
     pub fn has_snapshot(&self) -> bool {
         self.has_snapshot
+    }
+
+    pub(crate) fn local_games(&self) -> std::rc::Rc<LocalGames> {
+        self.projected.get_or_init(|| std::rc::Rc::new(LocalGames::new(&self.snapshot))).clone()
     }
 
     pub fn snapshot(&self) -> &Json {
@@ -8571,7 +9050,7 @@ impl Controller {
 
     /// Drains finished artwork textures. Called once per UI frame.
     pub fn poll_artwork(&mut self, ui: &App) {
-        let changed = self.images.poll();
+        let changed = self.images.poll() | std::mem::take(&mut self.queue_art_dirty);
         let before_count = self.images.ready_count();
         if before_count != self.artwork_ready && self.paint_count < 4 {
             self.paint_count += 1;
@@ -8597,11 +9076,58 @@ impl Controller {
     pub(crate) fn peek_avatar(&mut self,url:Option<&str>)->Option<slint::Image>{
         let url=url.filter(|value|!value.is_empty())?;self.peek_art(Some(&format!("nexus-avatar:{url}")))
     }
-    pub(crate) fn shelf_art(&mut self,shelf:usize,index:usize,url:Option<&str>)->Option<slint::Image> {
-        let (first,cols)=self.shelf_windows[shelf];
-        if !(first.saturating_sub(1)..first.saturating_add(cols+2)).contains(&index){return None;}
+    fn shelf_range((first, cols): (usize, usize)) -> std::ops::Range<usize> {
+        first.saturating_sub(1)..first.saturating_add(cols + 2)
+    }
+
+    // Scrolling only changes which textures are needed. Do not rebuild the
+    // scene or invalidate the focus registry as each card crosses the edge.
+    pub(crate) fn sync_home_shelves(&mut self, ui: &App) {
+        use slint::Model;
+        let cols = ui.get_home_shelf_columns().clamp(1, 24) as usize;
+        for (shelf, first) in [ui.get_home_picks_first(), ui.get_home_pass_first()].into_iter().enumerate() {
+            let next = (first.max(0) as usize, cols);
+            let old = std::mem::replace(&mut self.shelf_windows[shelf], next);
+            if old == next { continue; }
+            let (feed, cards) = if shelf == 0 {
+                (self.store.featured.as_ref(), ui.get_home_secondary())
+            } else {
+                (self.gamepass.shelf.as_ref(), ui.get_gamepass_games())
+            };
+            let Some(products) = feed.map(|f| f.items("products")) else { continue };
+            let before = Self::shelf_range(old);
+            let after = Self::shelf_range(next);
+            for index in before.clone().chain(after.clone()) {
+                if before.contains(&index) == after.contains(&index) { continue; }
+                let Some(mut card) = cards.row_data(index) else { continue };
+                let matches = |p: &Json| p.text("productId") == Some(card.key.as_str());
+                let Some(product) = products.get(index).filter(|p| matches(p))
+                    .or_else(|| products.iter().find(|p| matches(p)))
+                    .or_else(|| {
+                        if shelf != 0 {return None;}
+                        let (more,pass) = self.pick_sources(self.ui_catalog_market().as_deref());
+                        more.iter().chain(pass).find(|p|matches(p))
+                    }).cloned() else { continue };
+                let image = after.contains(&index).then(|| Self::request_shelf_art(&mut self.images, shelf, &product)).flatten();
+                if card.loaded || image.is_some() {
+                    card.loaded = image.is_some();
+                    card.art = image.unwrap_or_default();
+                    cards.set_row_data(index, card);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn shelf_art(&mut self, shelf: usize, index: usize, product: &Json) -> Option<slint::Image> {
+        if !Self::shelf_range(self.shelf_windows[shelf]).contains(&index) { return None; }
+        Self::request_shelf_art(&mut self.images, shelf, product)
+    }
+
+    fn request_shelf_art(images: &mut crate::images::Artwork, shelf: usize, product: &Json) -> Option<slint::Image> {
+        let url = product.text("squareUrl").or_else(|| product.text("posterUrl"))
+            .or_else(|| if shelf == 0 { product.text("imageUrl") } else { None });
         let url=url.filter(|s|!s.is_empty())?;
-        self.images.request_shelf(&format!("nexus-thumb:{url}"))
+        images.request_shelf(&format!("nexus-thumb:{url}"))
     }
     pub fn peek_art(&mut self,url:Option<&str>)->Option<slint::Image>{
         let url=url.filter(|value|!value.is_empty())?;self.images.request(&format!("nexus-thumb:{url}"))
@@ -8631,12 +9157,13 @@ impl Controller {
         // unchanged targets every frame while background textures stream in.
         let install_dialog = self.dialog.as_ref().is_some_and(|d|
             matches!(d.kind.as_str(), "package-content" | "package-location"));
-        let refresh_focus = !(install_dialog && self.focus_scope.starts_with("dialog:package-")
-            && self.current_input_scope(ui)==self.focus_scope);
+        let stable = matches!(self.focus_scope.as_str(), "page:library:" | "page:store:" | "page:downloads:") && !self.detail.open
+            || install_dialog && self.focus_scope.starts_with("dialog:package-");
+        let refresh_focus = !(stable && self.current_input_scope(ui)==self.focus_scope);
         self.paint_with_focus(ui, refresh_focus);
     }
 
-    fn paint_with_focus(&mut self, ui: &App, refresh_focus: bool) {
+    fn sync_presentation_scope(&mut self, ui: &App) {
         let clear=self.package_surface_clear();
         if self.package_attached && (!clear || self.package_request.as_ref().is_none_or(|(_,origin)|!self.package_intent_current(origin))) { self.package_attached=false; }
         if self.package_error.as_ref().is_some_and(|origin|!clear||!self.package_intent_current(origin)) { self.package_error=None; }
@@ -8652,8 +9179,11 @@ impl Controller {
         self.sync_relationship_scope();
         self.sync_pop_chats();
         self.notifications.sync(&self.snapshot);
+    }
+    fn paint_with_focus(&mut self, ui: &App, refresh_focus: bool) {
+        self.sync_presentation_scope(ui);
         use slint::ComponentHandle;
-        crate::ui::paint::paint(self, ui);
+        crate::ui::paint::paint(self, ui, !refresh_focus);
         if refresh_focus {
             self.prepare_input_frame(ui);
             self.finish_input_frame(ui);
@@ -8841,5 +9371,80 @@ mod native_followup_scale_tests {
         );
 
         assert_ne!(label, "System default");
+    }
+}
+
+// Page metadata always comes from the newest proof. Move the owned previous
+// product vector into it; retained views share the underlying product objects.
+fn append_products(page: &mut Json, previous: Option<Json>) {
+    let Some(mut old) = previous else { return; };
+    let mut products = old.take_list("products");
+    let owned_only = page.text("kind") == Some("owned");
+    // Full Library maps can revoke individual grants between page reads.
+    // A derived member is not a direct license; keep the two-way relationship
+    // only while at least one of its purchased source bundles is still valid.
+    if let Some(Json::Object(access)) = page.child("accessByProductId").filter(|_| page.text("accessCursor").is_none()) {
+        products.retain_mut(|row| {
+            let Some(id) = row.text("productId") else {return false;};
+            if let Some(grant) = access.get(id).filter(|v|v.as_str().is_some() && (!owned_only || v.as_str()==Some("owned"))) {
+                if row.get("access") != Some(grant) { row.set("access",Some(grant.clone())); }
+                return true;
+            }
+            row.text("access")==Some("bundle") && row.items("libraryBundleSources").iter().filter_map(Json::as_str)
+                .any(|parent|access.get(parent).and_then(Json::as_str)==Some("owned"))
+        });
+    }
+    let mut seen: HashMap<_,_> = products.iter().enumerate().filter_map(|(i,row)| row.text("productId").map(|id|(id.to_owned(),i))).collect();
+    for row in page.take_list("products") {
+        let Some(id) = row.text("productId") else {continue;};
+        if let Some(&i) = seen.get(id) {
+            // Separate pages may verify different purchased roots for one member.
+            if row.text("access")==Some("bundle") && products[i].text("access")==Some("bundle") {
+                let mut roots=products[i].take_list("libraryBundleSources");
+                for root in row.items("libraryBundleSources") {
+                    if !roots.contains(root) {roots.push(root.clone());}
+                }
+                products[i].set("libraryBundleSources",Some(Json::List(roots)));
+            }
+        } else {
+            seen.insert(id.to_owned(),products.len());
+            products.push(row);
+        }
+    }
+    page.set("products", Some(Json::List(products)));
+}
+
+pub(crate) struct LocalGames {
+    pub games: Vec<snapshot::GameVm>,
+    pub alphabetical: Vec<usize>,
+    sidebar: Vec<usize>,
+    pub recent: Vec<usize>,
+    pub search: Vec<String>,
+}
+impl LocalGames {
+    pub(crate) fn sidebar_games(&self, ui: &App) -> impl Iterator<Item = &snapshot::GameVm> {
+        self.sidebar.iter().take(ui.get_sidebar_capacity() as usize).map(|&i| &self.games[i])
+    }
+
+    fn new(snapshot: &Json) -> Self {
+        let games = snapshot::games(snapshot);
+        let mut alphabetical: Vec<_> = (0..games.len()).collect();
+        alphabetical.sort_by_cached_key(|&i| games[i].title.to_lowercase());
+        let mut stamps: Vec<_> = games.iter().enumerate().filter_map(|(i,g)| {
+            let at = chrono::DateTime::parse_from_rfc3339(g.last_played.as_deref()?).ok()?;
+            Some((std::cmp::Reverse(at),i))
+        }).collect();
+        stamps.sort_unstable();
+        // Share Home's chronological order. Keep the existing five installed
+        // shortcuts for short histories, but only expand with played games.
+        let mut seen = std::collections::HashSet::new();
+        let mut unique = |&i: &usize| !games[i].id.is_empty() && seen.insert(games[i].id.as_str());
+        let mut sidebar: Vec<_> = stamps.iter().map(|&(_,i)| i).filter(&mut unique)
+            .take(1200 - 1110).collect(); // 1200 starts the Home focus range.
+        let remaining = 5usize.saturating_sub(sidebar.len());
+        sidebar.extend((0..games.len()).filter(unique).take(remaining));
+        let recent = stamps.into_iter().take(3).map(|(_,i)| i).collect();
+        let search = games.iter().map(|g| format!("{} {}", g.title, g.store_id.as_deref().unwrap_or_default()).to_lowercase()).collect();
+        Self { games, alphabetical, sidebar, recent, search }
     }
 }

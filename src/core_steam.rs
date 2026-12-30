@@ -1,10 +1,10 @@
 //! Native Steam shortcut preparation, explicit choice and owned async import.
-//! Preparing touches only Nexus-owned launcher assets. Steam owns live writes;
+//! Preparation only discovers destinations. Steam owns live writes;
 //! offline edits retain the exact existing VDF and never stop a Steam process.
 use crate::{
     core::invalid,
-    game_shortcuts::{Launch, Shortcuts},
-    steam_install::{self, Artwork, Profile},
+    game_shortcuts::Shortcuts,
+    steam_install::{self, Profile},
 };
 use serde_json::{json, Value};
 use std::{
@@ -42,9 +42,8 @@ struct Prepared {
     profile: PathBuf,
     game: Option<Value>,
     profiles: Vec<Profile>,
-    launch: Launch,
-    desktop: PathBuf,
-    art: Artwork,
+    shortcuts: Shortcuts,
+    market: Option<String>,
     choices: Vec<Choice>,
 }
 fn cancelled(cancel: &AtomicBool) -> io::Result<()> {
@@ -73,7 +72,7 @@ fn saved_game(profile: &Path, id: Option<&str>) -> io::Result<Option<Value>> {
     let Some(id) = id else {
         return Ok(None);
     };
-    let data = crate::core::snapshot(profile)?;
+    let data = crate::core::launch_view(profile, id)?;
     let mut rows = data["games"]
         .as_array()
         .ok_or_else(|| invalid("Saved library is unavailable"))?
@@ -145,7 +144,7 @@ fn prepare(
     cancel: &AtomicBool,
 ) -> io::Result<Prepared> {
     cancelled(cancel)?;
-    let mut game = saved_game(profile, id)?;
+    let game = saved_game(profile, id)?;
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
@@ -155,20 +154,9 @@ fn prepare(
     if profiles.is_empty() && !live {
         return Err(invalid("No Steam shortcut destination is available"));
     }
-    if let (Some(game), Some(market)) = (game.as_mut(), market) {
-        enrich_art(game, market, |id, market| {
-            crate::core_library::catalog_metadata(&[id], market).ok()?.into_iter().next()
-        });
-    }
     cancelled(cancel)?;
-    let art = crate::steam_artwork::prepare(
-        game.as_ref(),
-        include_bytes!("../assets/icon.png"),
-        cancel,
-    );
-    cancelled(cancel)?;
-    let (launch, desktop) = Shortcuts::installed(profile)?
-        .steam_desktop(game.as_ref(), art.icon.as_deref())?;
+    let shortcuts = Shortcuts::installed(profile)?;
+    let launch = shortcuts.steam_launch(game.as_ref())?;
     let mut existing = Vec::new();
     for profile in &profiles {
         cancelled(cancel)?;
@@ -185,17 +173,23 @@ fn prepare(
         profile: profile.to_owned(),
         game,
         profiles,
-        launch,
-        desktop,
-        art,
+        shortcuts,
+        market: market.map(str::to_owned),
         choices,
     })
 }
 fn view(prepared: &Prepared) -> Value {
     json!({"ticket":prepared.token,"choices":prepared.choices.iter().map(|c|json!({"key":c.key,"label":c.label})).collect::<Vec<_>>()})
 }
-fn import(prepared: Prepared, mode: Mode, cancel: &AtomicBool) -> io::Result<String> {
+fn import(mut prepared: Prepared, mode: Mode, cancel: &AtomicBool) -> io::Result<String> {
     cancelled(cancel)?;
+    if let (Some(game), Some(market)) = (prepared.game.as_mut(), prepared.market.as_deref()) {
+        enrich_art(game, market, crate::core_library::shortcut_metadata);
+    }
+    cancelled(cancel)?;
+    let art = crate::steam_artwork::for_profile(&prepared.profile, prepared.game.as_ref(), cancel);
+    cancelled(cancel)?;
+    // Revalidate after optional, potentially slow artwork reads, just before publication.
     if let Some(old) = &prepared.game {
         let fresh = saved_game(&prepared.profile, old["id"].as_str())?
             .ok_or_else(|| invalid("The selected game disappeared"))?;
@@ -216,19 +210,21 @@ fn import(prepared: Prepared, mode: Mode, cancel: &AtomicBool) -> io::Result<Str
             ));
         }
     }
+    cancelled(cancel)?;
+    let (launch, desktop) = prepared.shortcuts.steam_desktop(prepared.game.as_ref(), art.icon.as_deref())?;
     // The offered transport is captured. Never turn an offline choice into an
     // external live Steam command merely because process state changed.
     match mode {
         Mode::Offline(index) => steam_install::offline(
             &prepared.profiles[index],
-            &prepared.launch,
-            &prepared.art,
+            &launch,
+            &art,
             cancel,
         ),
         Mode::Reuse(index) => steam_install::reuse(
             &prepared.profiles[index],
-            &prepared.launch,
-            &prepared.art,
+            &launch,
+            &art,
             cancel,
         ),
         Mode::Live => {
@@ -239,9 +235,9 @@ fn import(prepared: Prepared, mode: Mode, cancel: &AtomicBool) -> io::Result<Str
             }
             steam_install::live(
                 &prepared.profiles,
-                &prepared.launch,
-                &prepared.desktop,
-                &prepared.art,
+                &launch,
+                &desktop,
+                &art,
                 cancel,
             )
         }

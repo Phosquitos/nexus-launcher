@@ -135,7 +135,11 @@ fn signature(game: &Value) -> Value {
 }
 fn read_target(profile:&Path,id:&str)->io::Result<(Value,Dir,Dir)> {
     let game = selected_game(profile, id)?;
-    let (_, path) = crate::core_play::game_path(profile, &game)?;
+    let (base,root) = target_dirs(profile, &game)?;
+    Ok((game,base,root))
+}
+fn target_dirs(profile: &Path, game: &Value) -> io::Result<(Dir,Dir)> {
+    let (_, path) = crate::core_play::game_path(profile, game)?;
     let base = Dir::base(&path)?;
     let root = game["importedRuntimeContext"]["dataRoot"]
         .as_str()
@@ -151,7 +155,13 @@ fn read_target(profile:&Path,id:&str)->io::Result<(Value,Dir,Dir)> {
     if destination.starts_with(&base.path) || base.path.starts_with(&destination) {
         return Err(invalid("Content storage overlaps the base game"));
     }
-    Ok((game,base,root))
+    Ok((base,root))
+}
+
+/// Browse only: use the fresh, selected game instead of projecting the whole library again.
+pub(super) fn browse_target(profile: &Path, game: &Value) -> io::Result<String> {
+    let (base, root) = target_dirs(profile, game)?;
+    target_key(game, &base, &root)
 }
 
 fn target_key(game:&Value,base:&Dir,root:&Dir)->io::Result<String> {
@@ -347,7 +357,7 @@ impl Reservation {
             .as_str()
             .ok_or_else(|| invalid("Missing imported identity"))?;
         if signature(&selected_game(&self.profile, id)?) != signature(&self.game)
-            || snapshot(&self.profile)?["settings"]["market"] != self.configured
+            || crate::core_market::current(&self.profile)? != self.configured
         {
             return Err(invalid("The imported parent or Store market changed"));
         }
@@ -365,6 +375,13 @@ impl Reservation {
             check_play_paths(play, &self.lease, &self.game, &self.base, &self.root, task, &self.product)?;
         }
         Ok(())
+    }
+    fn content_proof(&self, binary: &File) -> Result<LibraryProof, rights::VerifyError> {
+        // A feed can omit subscription products. As for managed content, ask
+        // the backend about the exact pair, including at publication time.
+        let base = self.game["storeId"].as_str().filter(|s| rights::product_id(s))
+            .ok_or(rights::VerifyError::Unavailable)?;
+        rights::store_install_library_locked(&self.profile, &self.market, binary, &[base, &self.product])
     }
     pub(crate) fn admit(mut self, expected: Option<(&str,Option<&str>)>) -> io::Result<Prepared> {
         self.current()?;
@@ -395,7 +412,7 @@ impl Reservation {
             &first,
             Arc::new(AtomicBool::new(false)),
         )?;
-        let proof = rights::library_proof_locked(&self.profile, &self.market, &binary)
+        let proof = self.content_proof(&binary)
             .map_err(|_| invalid("The add-on license could not be refreshed"))?;
         let metadata = discovery.selected_package(&proof, &self.product)?;
         if expected.and_then(|(_,content)|content).is_some_and(|content|metadata["contentId"]!=content) {
@@ -428,7 +445,7 @@ impl Prepared {
     fn fresh(&self) -> io::Result<()> {
         self.binding.current()?;
         let proof =
-            rights::library_proof_locked(&self.binding.profile, &self.binding.market, &self.binary)
+            self.binding.content_proof(&self.binary)
                 .map_err(|_| invalid("Current base/add-on licenses could not be confirmed"))?;
         if proof.account != self.account
             || !current_access(&proof, &self.binding.product)

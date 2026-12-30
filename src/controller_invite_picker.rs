@@ -223,6 +223,11 @@ impl Controller {
         }
         self.paint(ui);
     }
+    #[cfg(test)]
+    pub(crate) fn replace_fixture_recipients(&mut self, ui: &App, rows: &Value) {
+        self.runtime_invites.friends = Some(Json::from_value(rows));
+        self.paint(ui);
+    }
     pub(super) fn recipient_options(&self) -> Vec<(String, String)> {
         let mut unique = HashMap::new();
         for row in self
@@ -261,8 +266,7 @@ impl Controller {
         for (_, name) in &options {
             *counts.entry(*name).or_insert(0) += 1;
         }
-        // ComboBox reports a label, not a peer. Duplicate gamertags are kept
-        // distinct so a selection can never silently resolve to a different ID.
+        // Distinguish duplicate gamertags visually as well as by option ID.
         let mut used = std::collections::HashSet::from([self.lang.t("friends.friend")]);
         options
             .into_iter()
@@ -373,7 +377,7 @@ impl Controller {
                 .any(|r| r.id == id && r.choosing())
     }
     pub(super) fn open_runtime_recipients(&mut self, ui: &App, id: &str) {
-        if !self.pad_mode || !self.runtime_picker_can_act(ui, id) {
+        if !self.runtime_picker_can_act(ui, id) {
             return;
         }
         let selected = self
@@ -393,6 +397,8 @@ impl Controller {
         if options.is_empty() {
             return;
         }
+        let options = std::iter::once((String::new(), self.lang.t("friends.friend"), selected.is_none()))
+            .chain(options).collect();
         self.picker = Some(PickerState {
             kind: format!("{PICKER_PREFIX}{id}"),
             title: self.lang.t("ui.friends_list_e79cc91"),

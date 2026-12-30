@@ -297,14 +297,68 @@ fn state_reader_reopens_an_unlinked_atomic_predecessor_but_refuses_hardlinks() {
     assert!(read_state_current(owner,||File::open(&file)).is_err());
 }
 
-pub(crate) fn snapshot(profile: &Path) -> io::Result<Value> { snapshot_view(profile, false) }
-pub(crate) fn snapshot_including_hidden(profile: &Path) -> io::Result<Value> { snapshot_view(profile, true) }
-fn snapshot_view(profile: &Path, include_hidden: bool) -> io::Result<Value> {
+pub(crate) fn snapshot(profile: &Path) -> io::Result<Value> { snapshot_view(profile, View::Library) }
+pub(crate) fn snapshot_including_hidden(profile: &Path) -> io::Result<Value> { snapshot_view(profile, View::All) }
+// For passive component checks and preparation only. Approval, publication and
+// removal still take complete, fresh snapshots under their existing guards.
+pub(crate) fn runtime_root_view(profile: &Path) -> io::Result<Value> { snapshot_view(profile, View::RuntimeRoot) }
+pub(crate) fn launch_view(profile: &Path, id: &str) -> io::Result<Value> { snapshot_view(profile, View::Game(id)) }
+enum View<'a> { Library, All, RuntimeRoot, Game(&'a str), Preferences }
+
+fn apply_interface_preferences(target: &mut Value, directory: Option<&File>, owner: u32, settings: &Value) {
+    let ui = crate::core_settings::ui::view(directory, owner);
+    target["interfaceLanguage"] = ui.get("interfaceLanguage").or_else(|| settings.get("interfaceLanguage")).and_then(Value::as_str)
+        .filter(|value| value.len() <= 32 && value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')).unwrap_or("system").into();
+    target["closeToTray"] = ui.get("closeToTray").or_else(|| settings.get("closeToTray")).and_then(Value::as_bool).unwrap_or(false).into();
+    target[crate::core_settings::ui::SCALE] = ui.get(crate::core_settings::ui::SCALE).and_then(Value::as_i64)
+        .and_then(crate::core_settings::ui::scale).unwrap_or_default().into();
+}
+
+fn saved_preferences(profile: &Path, patch: &Value, current: &Value) -> io::Result<Value> {
+    if crate::core_settings::ui::isolated(patch) {
+        // These records are independent even during play and installation.
+        // Read back both generations and legacy defaults, not the request.
+        let owner = std::fs::metadata("/proc/self")?.uid();
+        let dir = profile_directory(profile, owner)?;
+        let state = read_state(&dir, owner)?;
+        let mut settings = current.clone();
+        apply_interface_preferences(&mut settings, Some(&dir), owner, &state["settings"]);
+        return Ok(settings);
+    }
+    Ok(snapshot_view(profile, View::Preferences)?["settings"].take())
+}
+fn snapshot_view(profile: &Path, view: View<'_>) -> io::Result<Value> {
     let owner = std::fs::metadata("/proc/self")?.uid();
     let (state, directory) = match profile_directory(profile, owner) {
         Ok(dir) => (read_state(&dir, owner)?, Some(dir)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => (json!({}), None),
         Err(e) => return Err(e),
+    };
+    let include_hidden=matches!(view, View::All);
+    let settings=&state["settings"];
+    let explicit=crate::core_runtime::runtime_path(&settings["runtimeRoot"]);
+    if matches!(view, View::Preferences) {
+        let default = settings["runtimeRoot"].is_null().then(||crate::app_paths::existing_default_runtime(owner)).flatten();
+        if !settings["runtimeRoot"].is_null() || default.is_some() {
+            let (preferences, _, _) = project_preferences(profile, directory.as_ref(), owner, settings, default)?;
+            return Ok(json!({"settings":preferences}));
+        }
+        // The implicit root may depend on hidden games. Fall through rather
+        // than inferring it from a previously published visible library.
+    }
+    if matches!(view, View::RuntimeRoot) {
+        let known=explicit.clone().or_else(||settings["runtimeRoot"].is_null().then(||crate::app_paths::existing_default_runtime(owner)).flatten());
+        if let Some(root)=known {return Ok(json!({"settings":{"runtimeRoot":root}}));}
+    }
+    // Implicit root discovery may depend on other visible imports. Only narrow
+    // the library if the root is already unambiguous without looking at them.
+    let (selected,existing)=match view {
+        View::Game(id) if explicit.is_some() => (Some(id),None),
+        View::Game(id) if settings["runtimeRoot"].is_null() => {
+            let existing=crate::app_paths::existing_default_runtime(owner);
+            (existing.is_some().then_some(id),existing)
+        }
+        _ => (None,None),
     };
     let mut games = Vec::new();
     let mut ids = HashSet::new();
@@ -313,6 +367,7 @@ fn snapshot_view(profile: &Path, include_hidden: bool) -> io::Result<Value> {
         for row in rows {
             let Some(id) = row.get("id").and_then(Value::as_str).filter(|id| !id.is_empty() && id.len() <= 128
                 && !id.starts_with('-') && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')) else { continue };
+            if selected.is_some_and(|wanted|wanted!=id) {continue;}
             if !ids.insert(id.to_owned()) { return Err(invalid("Duplicate saved game ID")); }
             let Some(title) = row.get("title").and_then(Value::as_str).filter(|title| !title.trim().is_empty()
                 && title.len() <= 512 && !title.chars().any(char::is_control)) else { continue };
@@ -331,66 +386,119 @@ fn snapshot_view(profile: &Path, include_hidden: bool) -> io::Result<Value> {
     }
     let mut downloads = Vec::new();
     if let Some(dir) = &directory {
-        let (installed, recorded) = crate::core_install_state::projection(profile, dir, owner)?;
+        let (installed, recorded) = crate::core_install_state::project_selected(profile, dir, owner, selected)?;
         for game in installed {
             if !ids.insert(game["id"].as_str().unwrap_or_default().to_owned()) { return Err(invalid("Duplicate saved game ID")); }
             games.push(game);
         }
-        downloads = recorded;
-        downloads.extend(crate::core_install_queue::installed_update::projection(dir, owner)?);
-        for row in crate::core_import_content::projection(profile,dir,&games)?{if downloads.iter().any(|old|old["id"]==row["id"]){return Err(invalid("Duplicate content task identity"));}downloads.push(row);}
+        if selected.is_none() {
+            downloads = recorded;
+            downloads.extend(crate::core_install_queue::installed_update::projection(dir, owner)?);
+            for row in crate::core_import_content::projection(profile,dir,&games)?{if downloads.iter().any(|old|old["id"]==row["id"]){return Err(invalid("Duplicate content task identity"));}downloads.push(row);}
+        }
     }
-    crate::core_queue_history::filter(directory.as_ref(),owner,&mut downloads,include_hidden);
+    if selected.is_none() {crate::core_queue_history::filter(directory.as_ref(),owner,&mut downloads,include_hidden);}
     for game in &mut games{crate::core_game_settings::project(game,&state);}
     let needs_managed_default=games.is_empty() || games.iter().any(crate::core_runtime::requires_managed_import);
     if !include_hidden { crate::core_game_visibility::filter(directory.as_ref(), owner, &mut games); }
-    let settings = state.get("settings").unwrap_or(&Value::Null);
-    let configured_runtime=settings["runtimeRoot"].as_str().filter(|p|p.len()<=4096&&Path::new(p).is_absolute()&&!p.chars().any(char::is_control));
+    if selected.is_some() {
+        return Ok(json!({"games":games,"settings":{
+            "runtimeRoot":explicit.as_ref().or(existing.as_ref()),"defaultRuntimeRoot":existing,
+            "verboseLogs":settings["verboseLogs"]==true,
+            "shaderCacheLimitGiB":crate::shader_cache::configured(directory.as_ref(),owner,settings).gib()
+        }}));
+    }
     // A clean profile or one with a managed import can install into the default
     // even before it exists. Leave explicit roots and legacy imports alone.
     let default_runtime=if settings["runtimeRoot"].is_null() {
         crate::app_paths::existing_default_runtime(owner).or_else(|| needs_managed_default.then(crate::app_paths::default_runtime_path).flatten())
     } else {None};
-    let ui_preferences = crate::core_settings::ui::view(directory.as_ref(), owner);
-    let language = ui_preferences.get("interfaceLanguage").or_else(|| settings.get("interfaceLanguage")).and_then(Value::as_str)
-        .filter(|value| value.len() <= 32 && value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')).unwrap_or("system");
-    let market = crate::core_market::configured(directory.as_ref(), owner, settings)?;
-    let limit = crate::core_download_limit::configured(directory.as_ref(), owner, settings);
-    let (libraries,library_setup)=crate::core_game_libraries::projection_with_setup(profile,directory.as_ref(),owner)?;
+    let (preferences,libraries,invalid_limit) = project_preferences(profile,directory.as_ref(),owner,settings,default_runtime)?;
+    if matches!(view, View::Preferences) {return Ok(json!({"settings":preferences}));}
+    Ok(json!({
+        "settings":preferences,
+        "games": games, "downloads": downloads,
+        "saveImportOfferDismissed": state["saveImportOfferDismissed"] == true,
+        "editableSettings":crate::core_settings::KEYS,
+        "downloadBandwidthRecordInvalid":invalid_limit,
+        "gameLibraries":libraries,
+        "credentialStore":crate::core_login::credential_store(&crate::core_login_browser::projection(profile)),
+        "auth": {"stored":null,"running":false,"note":"Checking the launcher’s local encrypted account profile."},
+    }))
+}
+
+fn project_preferences(profile:&Path,directory:Option<&File>,owner:u32,settings:&Value,default_runtime:Option<std::path::PathBuf>) -> io::Result<(Value,Value,bool)> {
+    let configured_runtime=settings["runtimeRoot"].as_str().filter(|p|p.len()<=4096&&Path::new(p).is_absolute()&&!p.chars().any(char::is_control));
+    let market = crate::core_market::configured(directory, owner, settings)?;
+    let limit = crate::core_download_limit::configured(directory, owner, settings);
+    let (libraries,library_setup)=crate::core_game_libraries::projection_with_setup(profile,directory,owner)?;
     let install_root=crate::core_game_libraries::default_path(&libraries).ok_or_else(||invalid("Default library is unavailable"))?;
     let completed=library_setup || settings["firstRunCompleted"]==true
-        || directory.as_ref().map(|d|setup_completed(d,owner)).transpose()?.unwrap_or(false);
-    Ok(json!({
-        "settings": { "firstRunCompleted":completed, "installRoot":install_root,
-             "interfaceLanguage": language, "market": market, "closeToTray":ui_preferences.get("closeToTray").or_else(|| settings.get("closeToTray")).and_then(Value::as_bool).unwrap_or(false),
-             (crate::core_settings::ui::SCALE):ui_preferences.get(crate::core_settings::ui::SCALE).and_then(Value::as_i64).and_then(crate::core_settings::ui::scale).unwrap_or_default(),
+        || directory.map(|d|setup_completed(d,owner)).transpose()?.unwrap_or(false);
+    let mut preferences = json!({ "firstRunCompleted":completed, "installRoot":install_root,
+             "market":market,
             (crate::core_settings::AUTO_STEAM):settings[crate::core_settings::AUTO_STEAM].as_bool().unwrap_or(false),
             "parallelDownloads":crate::core_settings::parallel_downloads(settings),
             (crate::core_settings::AUTO_GAME_UPDATES):crate::core_settings::auto_game_updates(settings),
              (crate::game_tools::DUAL_SENSE):settings[crate::game_tools::DUAL_SENSE].as_bool().unwrap_or(false),
              (crate::game_tools::DUAL_SHOCK_4):settings[crate::game_tools::DUAL_SHOCK_4].as_bool().unwrap_or(false),
              "verboseLogs":settings["verboseLogs"].as_bool().unwrap_or(false),
-             "shaderCacheLimitGiB":crate::shader_cache::configured(directory.as_ref(),owner,settings).gib(),
+              "shaderCacheLimitGiB":crate::shader_cache::configured(directory,owner,settings).gib(),
             "multiAccountEnabled":settings[crate::core_saved_accounts::KEY].as_bool().unwrap_or(false),
             "downloadLimitMiB":limit.as_ref().ok().copied(),
             "runtimeRoot":configured_runtime.or_else(||default_runtime.as_deref().and_then(Path::to_str)),
              "defaultRuntimeRoot":default_runtime,
-            "libraryFilters": library_filters::load(directory.as_ref(), owner) },
-        "games": games, "downloads": downloads,
-        "saveImportOfferDismissed": state["saveImportOfferDismissed"] == true,
-        "editableSettings":crate::core_settings::KEYS,
-        "downloadBandwidthRecordInvalid":limit.is_err(),
-        "gameLibraries":libraries,
-        "credentialStore": {
-            "provider":"portable", "signIn":if crate::core_login::available(profile) {"available"} else {"unavailable"},
-            "transport":"installed-browser", "browser":crate::core_login_browser::projection(profile),
-            "reason":if crate::core_login::available(profile) {Value::Null}
-                else if !crate::core_login::backend_available() {Value::from("AUTH_BACKEND_UNAVAILABLE")}
-                else if crate::core_login_browser::choice(profile).is_none() {Value::from("AUTH_BROWSER_NOT_SELECTED")}
-                else {Value::from("AUTH_BROWSER_UNAVAILABLE")}
-        },
-        "auth": {"stored":null,"running":false,"note":"Checking the launcher’s local encrypted account profile."},
-    }))
+             "libraryFilters": library_filters::load(directory, owner) });
+    apply_interface_preferences(&mut preferences,directory,owner,settings);
+    Ok((preferences,libraries,limit.is_err()))
+}
+
+// Reuse the complete state for high-frequency events without cloning each
+// game. Restore it even when the frame limit, write or flush fails.
+fn emit_progress<T>(data: &mut Value, seq: u64, emit: impl FnOnce(&Value) -> T) -> T {
+    let mut event = json!({"v":wire::VERSION,"kind":"event","seq":seq,"target":"main","name":"snapshot","data":null});
+    event["data"] = data.take();
+    let result = emit(&event);
+    *data = event["data"].take();
+    result
+}
+
+#[test]
+fn progress_envelope_preserves_bytes_and_restores_state_on_error() {
+    let mut data = json!({"games":[{"id":"a"}],"downloads":[{"id":"b"}]});
+    for (i,status) in ["running","paused","running","cancelled","failed","completed"].iter().enumerate() {
+        data["downloads"][0]["status"] = json!(status);
+        let expected = data.clone();
+        let seq=i as u64 + 1;
+        let old = json!({"v":wire::VERSION,"kind":"event","seq":seq,"target":"main","name":"snapshot","data":data});
+        for limit in [wire::STREAM_LIMIT,1] {
+            let frame = emit_progress(&mut data,seq,|event|wire::encode_frame(event,limit));
+            if limit==1 {assert!(frame.is_err());}
+            else {assert_eq!(frame.unwrap(),wire::encode_frame(&old,limit).unwrap());}
+            assert_eq!(data,expected);
+        }
+    }
+}
+
+#[test]
+fn saved_preferences_match_fresh_projection_without_using_installs_for_ui() {
+    let fixture=tempfile::Builder::new().prefix("preference-read-").tempdir_in(profiles_root()).unwrap();
+    let profile=fixture.path().join("service");
+    std::fs::create_dir(&profile).unwrap();
+    let mut current=snapshot(&profile).unwrap()["settings"].clone();
+    for patch in [json!({"verboseLogs":true}),json!({"runtimeRoot":fixture.path()}),json!({"parallelDownloads":7}),json!({"closeToTray":true}),json!({"interfaceScalePercent":125})] {
+        crate::core_settings::update(&profile,&patch).unwrap();
+        current=saved_preferences(&profile,&patch,&current).unwrap();
+        assert_eq!(current,snapshot(&profile).unwrap()["settings"]);
+    }
+    // Unrelated invalid library must not become a guard on UI preferences.
+    let state=json!({"settings":{"runtimeRoot":fixture.path()},"games":[{"id":"duplicate"},{"id":"duplicate"}]});
+    std::fs::write(profile.join("launcher-state.json"),serde_json::to_vec(&state).unwrap()).unwrap();
+    assert!(snapshot(&profile).is_err());
+    let patch=json!({"closeToTray":false});
+    crate::core_settings::update(&profile,&patch).unwrap();
+    assert_eq!(saved_preferences(&profile,&patch,&current).unwrap()["closeToTray"],false);
+    assert!(snapshot(&profile).is_err());
 }
 
 type RpcError = (&'static str, &'static str, bool);
@@ -546,7 +654,7 @@ fn shutdown_consent<'a>(main:bool,args:Option<&[Value]>,active:Option<&'a str>)-
 
 pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
     crate::app_paths::admit_profile(profile)?;
-    crate::core_managed_backend::initialize(profile);
+    let verified_managed_cli = crate::core_managed_backend::initialize(profile);
     if crate::core_game_libraries::upgrade_legacy(profile).is_err() {
         eprintln!("[nexus] Legacy game-library markers could not be saved");
     }
@@ -559,10 +667,10 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
     }
     data[crate::core_game_content::INSTALL_ACTIVE] = false.into();
     // The hash-pinned SDK has both the startup option and live control protocol.
-    let bandwidth_available = std::fs::metadata("/proc/self").ok().is_some_and(|m| {
+    let bandwidth_available = verified_managed_cli || (!crate::app_paths::APPIMAGE && std::fs::metadata("/proc/self").ok().is_some_and(|m| {
         use std::os::unix::fs::MetadataExt;
         crate::core_account::cli(m.uid()).is_ok()
-    });
+    }));
     data["downloadBandwidth"] = json!({"available":bandwidth_available});
     let mut backend_first = None;
     if crate::core_managed_backend::needs_first_install() {
@@ -651,13 +759,15 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
     });
     let mut achievement_on_exit=AchievementExit::default();
     let records=journal.clone();
-    let mut output = io::stdout().lock();
-    let mut send = |value: Value| -> Result<(), Box<dyn std::error::Error>> {
-        records.observe(&value);
-        output.write_all(&wire::encode_frame(&value, wire::STREAM_LIMIT)?)?;
+    let output = std::cell::RefCell::new(io::stdout().lock());
+    let emit = |value: &Value| -> Result<(), Box<dyn std::error::Error>> {
+        records.observe(value);
+        let mut output = output.borrow_mut();
+        output.write_all(&wire::encode_frame(value, wire::STREAM_LIMIT)?)?;
         output.flush()?;
         Ok(())
     };
+    let send = |value: Value| emit(&value);
     let mut methods = vec!["get-snapshot",crate::domain::wire::FINISH_LOCAL_SETUP,crate::domain::wire::SET_STORE_MARKET,crate::domain::wire::SET_LIBRARY_FILTERS,crate::domain::wire::CREDENTIAL_PROVIDER_STATUS,"account-refresh","account-library","store-access","install-plan",
         "start-install","update-installed-game","install-game-content","pause-download","resume-download","cancel-download","remove-download","clear-finished-downloads","shutdown",
         "add-game-library","set-default-game-library","remove-game-library","update-settings","import-game","inspect-game","inspect-runtime-root","preview-game-runtime","runtime-families","update-game","game-locales","game-folder","download-folder","create-game-shortcut",crate::domain::wire::ACKNOWLEDGE_CLOUD_WARNING,"remove-game"];
@@ -677,10 +787,11 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
     methods.extend([crate::core_game_invite::SEND,crate::core_game_invite::ACCEPT,crate::core_game_invite::CHOOSE,crate::core_game_invite::CANCEL,crate::core_game_invite::PLAYERS]);
     methods.extend(["check-game-updates","stop-game-update-check","game-update-preview"]);
     methods.extend([crate::domain::wire::SAVE_FOLDER,crate::domain::wire::RUNTIME_FOLDER,crate::domain::wire::BACKEND_FOLDER,crate::domain::wire::SET_SIGNIN_BROWSER,crate::core_logout::METHOD,crate::core_saved_accounts::READ,crate::core_saved_accounts::USE,crate::core_saved_accounts::FORGET]);
-    data["savedPlayersSupported"]=crate::core_saved_players::available(profile).into();
+    data["savedPlayersSupported"]=false.into();
+    data["savedPlayersProbeOnRead"]=true.into();
     methods.extend(crate::core_saved_players::METHODS.iter().copied());
     if crate::core_login::can_offer() { methods.extend(["login", "cancel-login"]); }
-    methods.extend(["game-runtime-readiness","game-launch-options","install-game-vc-runtime","launch-game","cancel-game"]);
+    methods.extend(["home-game-runtime","game-runtime-readiness","game-launch-options","install-game-vc-runtime","launch-game","cancel-game"]);
     send(json!({"v":wire::VERSION,"kind":"ready","protocol":wire::PROTOCOL,
         "sourceCommit":wire::EXPECTED_SOURCE_COMMIT,"profile":profile,"mode":MODE,
         "implementedMethods":methods,"events":["snapshot",crate::download_notices::EVENT,crate::core_steam::AUTO_EVENT]}))?;
@@ -690,8 +801,8 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
             match result {
                 Ok(()) => {
                     data["backendBootstrap"]="ready".into();
-                    data["savedPlayersSupported"]=crate::core_saved_players::available(profile).into();
-                    data["credentialStore"]=snapshot(profile)?["credentialStore"].clone();
+                    data["savedPlayersSupported"]=false.into();
+                    data["credentialStore"]=crate::core_login::credential_store(&crate::core_login_browser::projection(profile));
                     data["downloadBandwidth"]=json!({"available":true});
                     components.refresh_review_compatibility();
                     data["runtimeReleaseReviews"]=components.reviews();
@@ -777,6 +888,13 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
             send(json!({"v":wire::VERSION,"kind":"response","id":job.request,"ok":true,"result":{"cancelled":cancelled}}))?;
         }
 
+        if !login.as_ref().is_some_and(|op| !op.read_only()) {
+            if let Some(preview) = content.preview(profile, &data) {
+                seq += 1;
+                send(json!({"v":wire::VERSION,"kind":"event","seq":seq,"target":"main",
+                    "name":crate::core_game_content::PREVIEW,"data":preview}))?;
+            }
+        }
         if let Some((request,result))=content.poll(){
             let result=result.and_then(|verified|{
                 if login.as_ref().is_some_and(|op| !op.read_only()) || crate::core_install_queue::waiting::Waiting::account(&data["auth"])!=Some(verified.owner.as_str()) {
@@ -862,7 +980,7 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
             seq+=1;send(json!({"v":wire::VERSION,"kind":"event","seq":seq,"target":"main","name":"snapshot","data":data}))?;
             send(json!({"v":wire::VERSION,"kind":"response","id":request,"ok":true,"result":result}))?;
         }
-        if runtime_import.busy(){let view=runtime_import.view();if data["runtimeImport"]!=view{data["runtimeImport"]=view;seq+=1;send(json!({"v":wire::VERSION,"kind":"event","seq":seq,"target":"main","name":"snapshot","data":data}))?;}}
+        if runtime_import.busy(){let view=runtime_import.view();if data["runtimeImport"]!=view{data["runtimeImport"]=view;seq+=1;emit_progress(&mut data,seq,&emit)?;}}
         if let Some((request,result))=components.poll_batch() {
             if let Ok(plan)=&result { journal.component_state(&request,plan); }
             if result.as_ref().is_ok_and(|report|report["restartRequired"]==true) {data["componentRestartRequired"]=true.into();}
@@ -883,11 +1001,11 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
             let status=components.status(&data);
             if status!=data["componentUpdates"] {
                 data["componentUpdates"]=status;seq+=1;
-                send(json!({"v":wire::VERSION,"kind":"event","seq":seq,"target":"main","name":"snapshot","data":data}))?;
+                emit_progress(&mut data,seq,&emit)?;
             }
         }
         if components.ready(){
-            let fresh=snapshot(profile).unwrap_or(Value::Null);
+            let fresh=runtime_root_view(profile).unwrap_or(Value::Null);
             if let Some((request,result))=components.poll(&fresh){
                 if let Err(error)=&result { journal.note_error(&request,error); }
                 data["componentUpdates"]=components.status(&fresh);data["runtimeReleaseReviews"]=components.reviews();seq+=1;send(json!({"v":wire::VERSION,"kind":"event","seq":seq,"target":"main","name":"snapshot","data":data}))?;
@@ -1103,6 +1221,18 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                 }
+                crate::core_login::Event::PlayerList(expected,result)=>{
+                    let active=login.take().unwrap();
+                    let list=result.as_ref().ok().and_then(Option::as_ref);
+                    let current=crate::core_saved_players::publish_read(&mut data,&expected,list);
+                    if let Err(error)=result {
+                        send(json!({"v":wire::VERSION,"kind":"response","id":active.id,"ok":false,"error":{
+                            "code":"SAVED_PLAYERS_UNAVAILABLE","message":error.to_string(),"retryable":false}}))?;
+                    } else {
+                        let reply=if current {&data["auth"]["savedPlayers"]} else {&Value::Null};
+                        send(json!({"v":wire::VERSION,"kind":"response","id":active.id,"ok":true,"result":reply}))?;
+                    }
+                }
                 crate::core_login::Event::SavedPlayers(result)=>{
                     let active=login.take().unwrap();
                     data["auth"]["running"]=false.into();
@@ -1284,7 +1414,7 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
             } else { rows.push(row); true };
             if finished || changed || followups_changed {
                 seq += 1;
-                send(json!({"v":wire::VERSION,"kind":"event","seq":seq,"target":"main","name":"snapshot","data":data}))?;
+                emit_progress(&mut data,seq,&emit)?;
             }
             for notice in completed {
                 if let Some((game,title))=auto_steam_install(&data,&notice){
@@ -1459,7 +1589,10 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 offline_check=crate::core_offline_status::Check::start(profile,None,owner).ok();
             }
         }
-        let incoming=if stopping_signal {Err(std::sync::mpsc::RecvTimeoutError::Disconnected)}else{rx.recv_timeout(std::time::Duration::from_millis(120))};
+        // A short Steam job can otherwise wait a full idle tick twice, once
+        // before profile choice and again before reporting the confirmed URI.
+        let wait_ms = if steam.busy() { 16 } else { 120 };
+        let incoming=if stopping_signal {Err(std::sync::mpsc::RecvTimeoutError::Disconnected)}else{rx.recv_timeout(std::time::Duration::from_millis(wait_ms))};
         let request = match incoming {
             Ok(Ok(request)) => request,
             Ok(Err(WireError::Closed)) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
@@ -1631,7 +1764,6 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
             let result=(||->Result<(),RpcError>{
                 use crate::core_saved_players::{self as saved,Mode};
                 let bad=("BAD_ARGUMENTS","Invalid saved Xbox player request.",false);
-                if data["savedPlayersSupported"]!=true {return Err(("SAVED_PLAYERS_UNAVAILABLE","This backend does not support saved Xbox players.",false));}
                 let args=args.filter(|_|main_request).ok_or(bad)?;
                 let (mode,target,scope)=match (method,args.as_slice()) {
                     (Some(saved::READ),[]) => (Mode::Read,None,None),
@@ -1641,6 +1773,9 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
                     _=>return Err(bad),
                 };
                 if data["settings"]["firstRunCompleted"]!=true {return Err(("SETUP_REQUIRED","Finish launcher setup before managing Xbox players.",false));}
+                if !saved::management_open(&data) || (mode!=Mode::Read && data["savedPlayersSupported"]!=true) {
+                    return Err(("SAVED_PLAYERS_UNAVAILABLE","This backend does not support saved Xbox players.",false));
+                }
                 if login.is_some()||install.is_some()||play.is_some()||launching.is_some()||vc.is_some()||offline_check.as_ref().is_some_and(|job|job.changing())
                     ||offline_accounts.pending()||components.applying()||runtime_import.busy()||content.blocks_transfer_start()||update_preview.busy()||game_updates.is_some() {
                     return Err(("PROFILE_BUSY","Finish the active launcher operation before managing Xbox players.",true));
@@ -1659,9 +1794,12 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
                      .map_err(|_|("SAVED_PLAYERS_UNAVAILABLE","The saved Xbox player operation could not be started.",false))?);
                  // Metadata reads hold the account worker slot but do not
                  // invalidate Store roles or trigger an offline status refresh.
-                 if mode!=Mode::Read {
-                     data["auth"]["running"]=true.into();
-                     data["auth"]["action"]=saved::READ.into();
+                 if mode==Mode::Read {
+                     data["savedPlayersSupported"]=false.into();
+                     data["auth"]["savedPlayers"]=Value::Null;
+                 } else {
+                      data["auth"]["running"]=true.into();
+                      data["auth"]["action"]=saved::READ.into();
                  }
                 Ok(())
             })();
@@ -1865,7 +2003,7 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
                     return Err(io::Error::new(io::ErrorKind::WouldBlock,"Wait for this game's transfer before checking add-ons."));
                 }
                 let observe_only = install.is_some() || play.is_some() || launching.is_some();
-                content.start(profile,id,game,configured,owner,observe_only)?;Ok(None)
+                content.start(profile,id,target,configured,owner,observe_only)?;Ok(None)
             })();
             match result {
                 Ok(Some(plan))=>send(json!({"v":wire::VERSION,"kind":"response","id":id,"ok":true,"result":plan}))?,
@@ -1911,7 +2049,9 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
         if crate::core_components::METHODS.contains(&method.unwrap_or("")){
             let outcome=(||->io::Result<Option<Value>>{
                 let args=args.filter(|_|main_request).ok_or_else(||invalid("Invalid component check arguments"))?;
-                let fresh=snapshot(profile)?;
+                let fresh=if matches!(method,Some("component-updates-apply"|"component-updates-retry")) {
+                    snapshot(profile)?
+                } else {runtime_root_view(profile)?};
                 match method.unwrap() {
                     "component-updates-status" if args.is_empty()=>return Ok(Some(components.status(&fresh))),
                     crate::core_components::BACKEND_CHECK if args.is_empty() => components.start_backend_check(id)?,
@@ -1971,13 +2111,23 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
         if matches!(method,Some("remove-download"|"clear-finished-downloads")) {
             let outcome=(||->io::Result<(Vec<Value>,usize,Option<io::Error>)> {
                 let args=args.filter(|_|main_request).ok_or_else(||invalid("Invalid queue history request"))?;
+                if install.is_some()||cancel_download.is_some(){return Err(invalid("Wait for the current transfer or cancellation cleanup before editing queue history"));}
+                let cached=data["downloads"].as_array().ok_or_else(||invalid("Queue is unavailable"))?;
+                if let [Value::String(scope), Value::String(review)] = args.as_slice() {
+                    let target = match method {
+                        Some("remove-download") => Some(scope.as_str()),
+                        Some("clear-finished-downloads") if scope == "updates" => None,
+                        _ => return Err(invalid("Invalid queue history arguments")),
+                    };
+                    let account=crate::core_install_queue::waiting::Waiting::account(&data["auth"]).ok_or_else(||invalid("Queue is unavailable"))?;
+                    let (rows,count)=crate::core_queue_history::change_updates(profile,cached,account,target,review)?;
+                    return Ok((rows,count,None));
+                }
                 let target=match method {
                     Some("remove-download") if args.len()==1=>Some(args[0].as_str().ok_or_else(||invalid("Choose a queue entry"))?),
                     Some("clear-finished-downloads") if args.is_empty()=>None,
                     _=>return Err(invalid("Invalid queue history arguments")),
                 };
-                if install.is_some()||cancel_download.is_some(){return Err(invalid("Wait for the current transfer or cancellation cleanup before editing queue history"));}
-                let cached=data["downloads"].as_array().ok_or_else(||invalid("Queue is unavailable"))?;
                 if target.is_some_and(|id|cached.iter().any(|row|row["id"]==id && row["preTransferHistory"]==true)) {
                     let count=waiting.dismiss(target)?;
                     return Ok((cached.clone(),count,None));
@@ -2221,7 +2371,7 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 }
                 if patch.get("runtimeRoot").is_some()&&(play.is_some()||launching.is_some()||install.is_some()||login.as_ref().is_some_and(|op| !op.read_only())||cancel_download.is_some()){return Err(invalid("Finish the active operation before changing its runtime folder"));}
                 crate::core_settings::update(profile,patch)?;
-                Ok(snapshot(profile)?["settings"].clone())
+                saved_preferences(profile,patch,&data["settings"])
             })();
             match outcome{
                 Ok(settings)=>{data["settings"]=settings.clone();send(json!({"v":wire::VERSION,"kind":"response","id":id,"ok":true,"result":settings}))?;seq+=1;send(json!({"v":wire::VERSION,"kind":"event","seq":seq,"target":"main","name":"snapshot","data":data}))?;}
@@ -2659,23 +2809,43 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
             }
             continue;
         }
-        if matches!(method,Some("game-runtime-readiness"|"game-launch-options")) {
+        if matches!(method,Some("home-game-runtime"|"game-runtime-readiness"|"game-launch-options")) {
+            let home=method==Some("home-game-runtime");
             let options=method==Some("game-launch-options");
             let game_id=args.filter(|a|main_request&&a.len()==1).and_then(|a|a[0].as_str());
-            let fresh=snapshot(profile)?;
-            let game=game_id.and_then(|id|fresh["games"].as_array()?.iter().find(|g|g["id"]==id)).cloned();
+            // Passive information only. Use the same published view as the UI;
+            // Play independently reopens the selected receipt under its lease.
+            let game=game_id.and_then(|id|data["games"].as_array()?.iter().find(|g|g["id"]==id)).cloned();
             if let Some(game)=game {
-                let settings=fresh["settings"].clone();let runtime=runtime.clone();let profile=profile.to_path_buf();
-                let key=json!([game,settings,data["runtime"]]);
+                let settings=data["settings"].clone();let runtime=runtime.clone();let profile=profile.to_path_buf();
+                let mut fresh=json!({"settings":settings});
+                if crate::core_runtime::configured_root(&fresh).is_err() {fresh["games"]=data["games"].clone();}
+                let key=json!([method,game,settings,crate::core_runtime::configured_root(&fresh).ok(),data["runtime"],data["auth"],data["backend"]]);
                 let probe=if options{&mut vc_probe}else{&mut readiness_probe};
                 let stale=probe.request(id,key,move||{
-                    if options {return crate::core_vc_runtime::options(&profile,&game,runtime.is_some());}
-                    match runtime {
+                    // This capture belongs to this one passive request only. Never reuse it for Play.
+                    let mut captured=None;
+                    let mut result=if options {Value::Null} else {match &runtime {
                         Some(runtime)=>json!(runtime.ready_for(&profile,&game,settings["market"].as_str().unwrap_or("neutral"))),
-                        None=>match crate::core_play::shared_readiness(&profile,&game,&settings) {
+                        None=>match crate::core_play::shared_readiness(&profile,&game,&fresh,&mut captured) {
                             Ok(())=>json!(true),Err(reason)=>json!({"ready":false,"reason":reason}),
                         },
+                    }};
+                    if !home && !options {return result;}
+                    // Shared Play handles VC automatically. Once readiness has
+                    // opened this game, Home only needs the cloud contract.
+                    if let Some(checked)=captured.as_ref().filter(|_|home) {
+                        if result.is_boolean() {result=json!({"ready":result});}
+                        result["vcBlocksPlay"]=false.into();
+                        result["cloudSync"]=checked.as_ref().map(crate::core_vc_runtime::shared_cloud_status).unwrap_or("runtime-unverified").into();
+                        return result;
                     }
+                    let details=crate::core_vc_runtime::probe_options(&profile,&game,runtime.is_some(),||crate::core_vc_runtime::launch_options_context(&fresh,&game));
+                    if options {return details;}
+                    if result.is_boolean() {result=json!({"ready":result});}
+                    result["vcBlocksPlay"]=details["vcBlocksPlay"].clone();
+                    result["cloudSync"]=details["cloudSync"].clone();
+                    result
                 });
                 for request in stale {send(json!({"v":wire::VERSION,"kind":"response","id":request,"ok":true,"result":{"superseded":true}}))?;}
             }else{send(json!({"v":wire::VERSION,"kind":"response","id":id,"ok":false,"error":{"code":"GAME_NOT_FOUND","message":"The game is no longer in this library.","retryable":false}}))?;}
@@ -2823,7 +2993,7 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
             })();
             match result {
                 Ok(browser) => {
-                    data["credentialStore"] = snapshot(profile)?["credentialStore"].clone();
+                    data["credentialStore"] = crate::core_login::credential_store(&browser);
                     seq+=1;
                     send(json!({"v":wire::VERSION,"kind":"event","seq":seq,"target":"main","name":"snapshot","data":data}))?;
                     send(json!({"v":wire::VERSION,"kind":"response","id":id,"ok":true,"result":browser}))?;
@@ -2873,7 +3043,7 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
             })();
             let current = match &outcome {
                 Ok(market) => Some(Value::from(market.as_str())),
-                Err(("STALE", _, _)) => snapshot(profile).ok().map(|s| s["settings"]["market"].clone()),
+                Err(("STALE", _, _)) => crate::core_market::current(profile).ok().map(Value::from),
                 _ => None,
             };
             if let Some(current) = current.filter(|m| *m != data["settings"]["market"]) {
@@ -2992,6 +3162,29 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod account_capability_tests {
     use super::*;
+
+    #[test]
+    fn narrow_runtime_view_rereads_state_and_defers_only_unrelated_library_work() {
+        let slot=tempfile::Builder::new().prefix("root-view-").tempdir_in(profiles_root()).unwrap();
+        let profile=slot.path().join("service");
+        finish_setup(&profile,None).unwrap();
+        let file=profile.join("launcher-state.json");
+        let write=|root:Value,games:Value|std::fs::write(&file,json!({"settings":{"runtimeRoot":root},"games":games}).to_string()).unwrap();
+        for root in ["/first","/changed"] {
+            write(json!(root),json!([]));
+            assert_eq!(crate::core_runtime::configured_root(&runtime_root_view(&profile).unwrap()).unwrap(),Path::new(root));
+            assert_eq!(launch_view(&profile,"example").unwrap()["settings"]["runtimeRoot"],root);
+            write(json!(root),json!(false));
+            assert!(snapshot(&profile).is_err());
+            assert_eq!(runtime_root_view(&profile).unwrap()["settings"]["runtimeRoot"],root);
+        }
+        for root in [Value::Null,json!("relative"),json!("/bad\npath")] {
+            write(root,json!(false));
+            assert!(runtime_root_view(&profile).is_err());
+        }
+        std::fs::write(&file,b"{").unwrap();
+        assert!(runtime_root_view(&profile).is_err());
+    }
 
     #[test]
     fn setup_survives_restart_without_writing_state_credentials_or_games() {

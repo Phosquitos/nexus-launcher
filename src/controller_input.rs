@@ -11,25 +11,47 @@ impl Controller{
  /// A late layout callback is not proof that its old control is still mounted.
  fn collect_view_focus(&self,ui:&App)->std::collections::HashSet<i32>{
   let mut ids=std::collections::HashSet::from([1001,1002,1003,1010,1050]);
-   if !ui.get_pad(){ids.insert(1060);}
+   if !ui.get_pad(){ids.insert(1060);} else if !self.detail.open && matches!(self.page.as_str(),"home"|"library"|"store"){ids.insert(1065);}
   if ui.get_show_update(){ids.insert(1011);}
   ids.extend(ui.get_nav().iter().chain(ui.get_bottom_nav().iter()).map(|r|r.focus_id));ids.extend(ui.get_recents().iter().map(|r|r.focus_id));
-  if self.detail.open{ids.extend(7200..7300);ids.extend([7410,7411]);return ids;}
+  if self.detail.open{
+      ids.extend(7200..7300);ids.extend([7410,7411]);
+      ids.extend(ui.get_detail_gallery().iter().map(|thumb|thumb.focus_id));
+      return ids;
+  }
   match self.page.as_str(){
    "home"=>{ids.extend([1022,1025,1061,1062,1063,1064]);if ui.get_home_has_featured(){ids.extend([1020,1021]);}if ui.get_recent_games().row_count()==0{ids.insert(1023);}if !ui.get_gamepass_error().is_empty(){ids.insert(1024);}let featured=ui.get_home_featured_card();ids.extend([featured.focus_id,featured.action_id,featured.menu_id]);for card in ui.get_recent_games().iter().chain(ui.get_home_secondary().iter()).chain(ui.get_gamepass_games().iter()){ids.extend([card.focus_id,card.action_id,card.menu_id]);}},
-   "library"=>{ids.extend(2200..2215);if ui.get_library_has_more(){ids.insert(2990);}if !ui.get_library_show_sort(){ids.remove(&2212);}for row in ui.get_library_rows().iter(){for card in row.cards.iter(){ids.extend([card.focus_id,card.action_id,card.menu_id]);}}},
-   "store"=>{if !ui.get_store_search_mode(){ids.extend((0..ui.get_store_featured_ids().row_count()).map(|i|3100+i as i32));}if !ui.get_store_error().is_empty(){ids.insert(3200);}if ui.get_store_has_more(){ids.insert(3300);}for row in ui.get_store_rows().iter(){for card in row.cards.iter(){ids.extend([card.focus_id,card.action_id]);}}},
+   "library"=>{ids.extend(2200..=2225);if ui.get_library_scope()==1{ids.remove(&2223);}if !ui.get_library_checking(){ids.remove(&2202);}if ui.get_library_error().is_empty(){ids.remove(&2215);}if !ui.get_library_expanded(){ids.remove(&2210);ids.remove(&2211);}if ui.get_library_has_more(){ids.insert(2990);}if !ui.get_library_show_sort(){ids.remove(&2212);}for row in ui.get_library_rows().iter(){for card in row.cards.iter(){ids.extend([card.focus_id,card.action_id,card.menu_id]);}}},
+   "store"=>{
+       let count=ui.get_store_featured().row_count();
+       if !ui.get_store_search_mode() && !ui.get_store_featured_loading() && count>0 {
+           ids.insert(3100);
+           if count>1 {ids.insert(3106);}
+           if count>2 {ids.insert(3107);}
+       }
+       if !ui.get_store_error().is_empty(){ids.insert(3200);}if ui.get_store_has_more(){ids.insert(3300);}for row in ui.get_store_rows().iter(){for card in row.cards.iter(){ids.extend([card.focus_id,card.action_id]);}}
+   },
    "downloads"=>{ids.extend([5097,5098]);ids.extend(ui.get_queue_update_rows().iter().filter(|row|row.enabled).map(|row|row.focus_id));if ui.get_queue_show_clear()&&ui.get_queue_clear_enabled(){ids.insert(5099);}for row in ui.get_queue_rows().iter(){if row.show_pause&&row.pause_enabled&&!row.pause_busy{ids.insert(row.pause_id);}if row.show_cancel&&!row.cancel_busy{ids.insert(row.cancel_id);}if row.show_retry&&row.retry_enabled{ids.insert(row.retry_id);}if !row.log.is_empty(){ids.insert(row.log_id);}if row.show_folder&&row.folder_enabled{ids.insert(row.folder_id);}if row.show_remove&&!row.busy{ids.insert(row.remove_id);}}},
-     "settings"=>{ids.extend(6100..6200);ids.insert(6690);if ui.get_settings_library_restore_visible(){ids.insert(6691);}for row in ui.get_settings_library_locations().iter(){if !row.is_default&&row.available{ids.insert(row.default_focus_id);}if row.removable{ids.insert(row.remove_focus_id);}}
+     "settings"=>{ids.extend(6100..6211);ids.insert(6690);if ui.get_settings_library_restore_visible(){ids.insert(6691);}for row in ui.get_settings_library_locations().iter(){if !row.is_default&&row.available{ids.insert(row.default_focus_id);}if row.removable{ids.insert(row.remove_focus_id);}}
+          if ui.get_settings_saved_management_open() {
+              for (i,name) in ui.get_settings_saved_account_names().iter().take(64).enumerate() {
+                  if ui.get_settings_saved_use_allowed() && name!=ui.get_settings_saved_active_account(){ids.insert(18200+i as i32);}
+                  if ui.get_settings_saved_forget_allowed(){ids.insert(18300+i as i32);}
+              }
+          }
           for (i,name) in ui.get_settings_saved_player_names().iter().take(64).enumerate(){if name!=ui.get_settings_saved_player_active(){
               if ui.get_settings_saved_player_use_allowed(){ids.insert(18400+i as i32);}
               if ui.get_settings_saved_player_forget_allowed(){ids.insert(18500+i as i32);}
           }}
       },
       "release-notes" => {
+          if self.pad_mode { ids.retain(|&id| id == 1010); } // Search is still an explicit pad shortcut.
           let notes = ui.get_release_notes();
           ids.insert(6350);
-          if ui.get_notes_detail_visible() && !notes.selected.is_empty() { ids.insert(6352); }
+          if ui.get_notes_detail_visible() && !notes.selected.is_empty() {
+              ids.insert(6352);
+              if self.pad_mode { ids.insert(6353); }
+          }
           if ui.get_notes_list_visible() {
               if !notes.busy { ids.insert(6351); }
               ids.extend(notes.filters.iter().map(|row| row.focus_id));
@@ -46,9 +68,19 @@ impl Controller{
         layout.set(row.focus_id,Region::Sidebar);
         if row.active {layout.active_sidebar=row.focus_id;}
     }
-    for row in ui.get_recents().iter(){layout.card(Region::Sidebar,&row.id,row.focus_id,0);}
+    // Scrolled rows can geometrically overlap Store or Settings. Keep the
+    // shortcuts between them in the same order as the visible sidebar.
+    for row in ui.get_recents().iter(){
+        layout.card(Region::Sidebar,&row.id,row.focus_id,0);
+        layout.primary_sidebar.push(row.focus_id);
+    }
+    layout.primary_sidebar.extend(ui.get_bottom_nav().iter().map(|row| row.focus_id));
+    layout.primary_sidebar.push(1003);
+    // Queue is a dedicated shortcut, not a row in either navigation model.
+    if ui.get_queue_active() {layout.active_sidebar=1003;}
     for id in [1010,1011]{layout.set(id,Region::Topbar);}
     layout.set(1060,Region::Social);
+    layout.set(1065,Region::Header);
     if self.detail.open {
         layout.preferred_body=7210;
         for id in [7200,7210,7211,7212,7213,7214]{layout.set(id,Region::Header);}
@@ -60,7 +92,8 @@ impl Controller{
     }
     match self.page.as_str(){
         "home"=>{
-            layout.preferred_body=1021;
+            // Without a recent game the hero has a Library action instead of Details.
+            layout.preferred_body=if ui.get_recent_games().row_count()==0 {1023} else {1021};
             for id in [1020,1021,1023]{layout.set(id,Region::Hero);}
              layout.set(1022,Region::Header);
             for id in [1061,1062]{layout.set(id,Region::Picks);}
@@ -73,19 +106,24 @@ impl Controller{
         }
         "library"=>{
             layout.more=ui.get_library_has_more();
-            for id in 2200..2210{layout.set(id,Region::Header);}for id in 2210..=2214{layout.set(id,Region::Filters);}
+            for id in 2200..2210{layout.set(id,Region::Header);}for id in 2210..=2225{layout.set(id,Region::Filters);}
             layout.set(2990,Region::Footer);
             for row in ui.get_library_rows().iter(){for card in row.cards.iter(){game(&mut layout,Region::Grid,card);}}
         }
-        "store"=>{
+         "store"=>{
+            layout.preferred_body=3100;
             layout.more=ui.get_store_has_more();
-            for (index,key) in ui.get_store_featured_ids().iter().enumerate(){layout.card(Region::Featured,&key,3100+index as i32,0);}
+            layout.set(3100,Region::Featured);
+            for id in [3106,3107] {layout.set(id,Region::Featured);}
             for row in ui.get_store_rows().iter(){for card in row.cards.iter(){
                 layout.card(Region::Grid,&card.product_id,card.focus_id,0);layout.card(Region::Grid,&card.product_id,card.action_id,1);
             }}
             layout.set(3200,Region::Footer);layout.set(3300,Region::Footer);
         }
-         "settings"=>for id in &self.focus_view_ids { if layout.region(*id)==Region::Body{layout.set(*id,Region::Settings);} },
+         "settings"=>for &id in &self.focus_view_ids {
+             if (6200..6211).contains(&id) {layout.set(id,Region::SettingsIndex);}
+             else if layout.region(id)==Region::Body {layout.set(id,Region::Settings);}
+         },
          "release-notes"=>{
              layout.preferred_body=6350;
              for id in 6350..6360 {layout.set(id,Region::Header);}
@@ -105,21 +143,29 @@ impl Controller{
   pub(super) fn pad_sidebar_page(&self,ui:&App,from:i32,to:i32,direction:crate::input::Direction)->Option<String>{
     if !self.pad_mode || !self.focus_scope.starts_with("page:") || self.focus_layout.region(from)!=Region::Sidebar
         || !matches!(direction,crate::input::Direction::Up|crate::input::Direction::Down){return None;}
-    ui.get_nav().iter().find(|r|r.focus_id==to && !r.active && matches!(r.key.as_str(),"home"|"library"|"store")).map(|r|r.key.to_string())
+    if to==1003 {return (!ui.get_queue_active() || self.detail.open).then(||"downloads".into());}
+    ui.get_nav().iter().chain(ui.get_bottom_nav().iter())
+        .find(|r|r.focus_id==to && !r.active && matches!(r.key.as_str(),"home"|"library"|"store"|"settings"))
+        .map(|r|r.key.to_string())
   }
   pub(super) fn can_scroll_for_more(&self)->bool{
     self.focus_scope.starts_with("page:") && self.focus_layout.more && self.focus_layout.region(self.focused)==Region::Grid
   }
  fn collect_foreground_focus(&self,ui:&App)->std::collections::HashSet<i32>{let mut ids=std::collections::HashSet::new();
-  if self.focus_scope.starts_with("dialog:package-content:") {
-      if ui.get_install_content_open() && !ui.get_install_location_step() {
+  if self.install_focus_scope() {
+      if ui.get_install_content_open() && ui.get_install_location_step()==self.focus_scope.starts_with("dialog:package-location:") {
           ids.insert(11898);
           if ui.get_dialog_show_confirm() && ui.get_dialog_confirm_enabled() {ids.insert(11899);}
           ids.extend(ui.get_install_content_items().iter().enumerate().filter(|(_,row)|row.enabled).map(|(i,_)|11900+i as i32));
       }
       return ids;
   }
-  if self.notifications_open{ids.insert(1070);ids.extend(ui.get_notices().iter().flat_map(|n|[n.focus_id,n.dismiss_id]).filter(|id|*id!=0));return ids;}
+  if self.notifications_open {
+      ids.insert(1070);
+      if ui.get_notices().row_count() != 0 { ids.insert(1071); }
+      ids.extend(ui.get_notices().iter().flat_map(|n|[n.focus_id,n.dismiss_id]).filter(|id|*id!=0));
+      return ids;
+  }
   if self.social_open{return social_focus::targets(ui);}
   if ui.get_search_open(){ids.insert(1010);if !ui.get_query().is_empty(){ids.insert(14098);}if ui.get_show_search_all(){ids.insert(14099);}ids.extend(ui.get_search_results().iter().map(|r|r.focus_id));}ids
  }
@@ -151,11 +197,11 @@ impl Controller{
   if s=="shutdown"{return id==9100;}
    if s.starts_with("picker:"){return id==4099||self.picker.as_ref().is_some_and(|p|id>=4100&&(id-4100)<p.options.len()as i32);}
    if s=="game-settings"{return (5301..=5315).contains(&id);}
-   if s.starts_with("dialog:package-content:"){return self.focus_front_ids.contains(&id);}
+    if self.install_focus_scope(){return self.focus_front_ids.contains(&id);}
    if s.starts_with("dialog:"){return (8800..=8840).contains(&id)||(11898..=12100).contains(&id);}
    if s.starts_with("menu:"){let items=if let Some(m)=&self.menu{m.items.clone()}else{self.detail_menu_specs()};return items.iter().any(|i|i.focus_id==id&&i.enabled);}
-  if s=="gallery"{return (7100..=7102).contains(&id)||(7300..7400).contains(&id);}
-   if s=="achievements"{return id==7420||(self.pad_mode&&(7421..=7423).contains(&id))||(7700..7900).contains(&id);}
+   if s=="gallery"{return (7100..=7102).contains(&id);}
+   if s=="achievements"{return (7420..=7423).contains(&id)||(7700..7900).contains(&id);}
   if s.starts_with("content:"){return (10100..=10191).contains(&id);}
   if matches!(s,"notifications"|"search")||s.starts_with("social:"){return self.focus_front_ids.contains(&id);}
   if s=="wizard"{return (8000..8200).contains(&id);}
@@ -182,13 +228,22 @@ impl Controller{
     let entering=next!=self.focus_scope;
     let retained=(next==self.focus_scope&&self.focused>0).then(||self.focus_layout.address(self.focused));
    self.switch_input_scope(next);
+   ui.global::<crate::generated::Focus>().set_bright_ring(
+       matches!(self.focus_scope.as_str(), "page:settings:" | "page:store:" | "page:downloads:" | "search")
+           || self.focus_scope.starts_with("social:") || self.focus_scope.starts_with("dialog:diagnostic-report:"));
    self.focus_view_ids=self.collect_view_focus(ui);
    self.focus_front_ids=self.collect_foreground_focus(ui);
     self.focus_layout=self.collect_pad_layout(ui);
-     let detail_page=self.detail.open&&self.focus_scope.starts_with("page:");
+      let detail_page=self.detail.open&&self.focus_scope.starts_with("page:");
      let primary_ready=ui.get_detail_play_visible()&&ui.get_detail_play_enabled()&&!ui.get_detail_play_busy()
          && matches!(ui.get_detail_play_mode().as_str(),"play"|"install");
-     if let Some(address)=self.focus_restore.take().or(retained){self.focused=self.focus_layout.resolve(&address);}
+     // Never let a held keyboard/controller action select the new destructive
+     // button. On narrow screens the topmost button is not Cancel.
+     if entering && ["dialog:remove:", "dialog:delete-files-confirm:"].iter().any(|prefix| self.focus_scope.starts_with(prefix)) {
+         self.focus_restore = None;
+         self.focused = 8800;
+     }
+     else if let Some(address)=self.focus_restore.take().or(retained){self.focused=self.focus_layout.resolve(&address);}
      else if entering && self.pad_mode {
         // The layout publishes buttons and repeater rows separately. Make
         // the intended landing target logical before any rect can settle focus.
@@ -197,7 +252,11 @@ impl Controller{
               self.focused=if primary_ready{7210}else if ui.get_detail_store_enabled(){7211}else{7200};
           }
           else if self.focus_scope.starts_with("dialog:quit-active-download:"){self.focused=8800;}
-         else if self.focus_scope.starts_with("dialog:package-location:"){self.focused=8821;}
+          else if self.focus_scope.starts_with("dialog:package-location:"){
+              let rows=ui.get_install_content_items();
+              self.focused=rows.iter().position(|row|row.checked && row.enabled)
+                  .or_else(||rows.iter().position(|row|row.enabled)).map_or(11898,|i|11900+i as i32);
+          }
           else if self.focus_scope.starts_with("dialog:package-content:") {
              self.focused=ui.get_install_content_items().iter().position(|row|row.enabled)
                 .map_or(if ui.get_dialog_show_confirm() {11899} else {11898},|index|11900+index as i32);
@@ -207,6 +266,16 @@ impl Controller{
         self.focused=7210;
     }
     }
+   if self.pad_mode && self.notes_scope() {
+       // Both panes reveal their own focus. Never scroll the page behind them.
+       self.focus_reveal_pending = false;
+       if !self.input_allows(self.focused) {
+           let notes = ui.get_release_notes();
+           self.focused = if !ui.get_notes_list_visible() { 6353 }
+               else if !notes.selected.is_empty() { 6400 + notes.selected_index }
+               else { notes.filters.iter().find(|f| f.active).map_or(6350, |f| f.focus_id) };
+       }
+   }
    self.paint_generation=self.paint_generation%1_000_000_000+1;self.geometry.set_route(&self.focus_scope);
    self.registry.invalidate(self.paint_generation,&self.focus_scope);
    }
@@ -250,18 +319,29 @@ impl Controller{
   // publishers fire. Keep the logical return target, but never activate it
   // without a current rectangle. Repaints must not erase keyboard ownership.
    let candidates=self.input_candidates();
-   let preferred=if self.pad_mode && self.focus_scope.starts_with("page:") {
+   let preferred=if self.pad_mode && self.notes_scope() {
+       [6400,6353,6360,6350].into_iter().find(|id|self.input_allows(*id)).unwrap_or(6350)
+   }else if self.pad_mode && self.focus_scope.starts_with("page:") {
        if self.detail.open && candidates.iter().any(|(id,_)|*id==7210) {7210} else if self.detail.open {7200} else {self.focus_layout.active_sidebar}
-    }else if self.pad_mode && self.focus_scope.starts_with("dialog:package-location:"){8821}else{0};
-   if preferred!=0&&candidates.iter().any(|(id,_)|*id==preferred){self.focused=preferred;}
+    }else{0};
+   if self.pad_mode && self.notes_scope() {self.focused=preferred;}
+   else if preferred!=0&&candidates.iter().any(|(id,_)|*id==preferred){self.focused=preferred;}
    else if let Some((id,_))=candidates.first(){self.focused=*id;}
  }
-  fn input_candidates(&self)->Vec<(i32,crate::input::Rect)>{let mut items=self.registry.candidates(0,0).into_iter().filter(|(id,_)|self.input_allows(*id)).collect::<Vec<_>>();items.sort_by(|(ai,a),(bi,b)|a.top.total_cmp(&b.top).then(a.left.total_cmp(&b.left)).then(ai.cmp(bi)));items}
+  pub(super) fn install_focus_scope(&self)->bool {
+      self.focus_scope.starts_with("dialog:package-content:") || self.focus_scope.starts_with("dialog:package-location:")
+  }
+  fn input_candidates(&self)->Vec<(i32,crate::input::Rect)>{
+      let mut items=self.registry.candidates(0,0).into_iter().filter(|(id,_)|self.input_allows(*id)).collect::<Vec<_>>();
+      // Clipped rows can be geometrically below the fixed footer. Tab and D-pad
+      // follow model order, not the current viewport coordinates.
+      if self.install_focus_scope() {items.sort_by_key(|(id,_)|(*id<11900,*id));}
+      else {items.sort_by(|(ai,a),(bi,b)|a.top.total_cmp(&b.top).then(a.left.total_cmp(&b.left)).then(ai.cmp(bi)));}
+      items
+  }
   pub(super) fn return_to_social_tab(&mut self,ui:&App,direction:crate::input::Direction)->bool {
-    use crate::input::Direction::{Down,Up};
     if !self.pad_mode || !self.focus_scope.starts_with("social:friends:") || ui.get_social_in_detail()
-        || !(matches!((self.focused,direction),(9401,Down))
-            || !ui.get_social_stream_visible() && matches!((self.focused,direction),(9411,Up))) {return false;}
+        || ui.get_social_stream_visible() || !matches!((self.focused,direction),(9411,crate::input::Direction::Up)) {return false;}
     // The top-row controls can miss the centered strip. New chat in the
     // non-merged header instead navigates to its immediate spatial neighbor.
     let Some(tab)=ui.get_social_tabs().iter().find(|tab|tab.key=="friends"
@@ -269,21 +349,108 @@ impl Controller{
     self.focus_moved(ui,tab.focus_id);
     true
   }
+  pub(super) fn back_to_sidebar(&mut self,ui:&App)->bool {
+      if !self.pad_mode || !self.focus_scope.starts_with("page:") || self.detail.open
+          || self.focus_layout.region(self.focused)==Region::Sidebar {return false;}
+      let id=self.focus_layout.active_sidebar;
+      if !self.input_allows(id) || self.registry.rect(id).is_none() {return false;}
+      self.remember_page_focus();
+      self.focus_reveal_pending=false;
+      self.focus_moved(ui,id);
+      true
+  }
+  // The facts column is beside the screenshots on wide layouts and below
+  // them on narrow ones. Never treat a lower item in a side column as a row.
+  fn detail_neighbor(&self,direction:crate::input::Direction)->Option<i32> {
+      use crate::input::Direction::*;
+      let rect=|id|self.registry.rect(id).filter(|_|self.input_allows(id));
+      let first=rect(7300)?;
+      let last=(7300..7400).take_while(|&id|rect(id).is_some()).last()?;
+      let side=rect(7221).filter(|r|r.left>=first.right);
+      let next=match (self.focused,direction) {
+          (7220,Down)=>7300,
+          (7220,Right) if side.is_some()=>7221,
+          (7221,Left) if side.is_some()=>last,
+          (7221,Up) if side.is_none()=>7300,
+          (7300..=7399,Up) if rect(7220).is_some()=>7220,
+          (7300..=7399,Down) if side.is_none() && rect(7221).is_some()=>7221,
+          (7300..=7399,Down)=>self.focused,
+          (id,Right) if id==last && side.is_some()=>7221,
+          _=>return None,
+      };
+      Some(next)
+  }
   pub(super) fn move_input_focus(&mut self,direction:crate::input::Direction)->Option<i32>{
    if self.awaiting_current_focus(){return None;}
     let mut candidates=self.input_candidates();
-   if self.pad_mode && self.focus_scope.starts_with("page:") {
+    if self.pad_mode && self.focus_scope=="game-settings" {
+        use crate::input::Direction::*;
+        // The footer is fixed. Scrolled fields can be behind it, not beside it.
+        let footer=|id| matches!(id,5303|5304);
+        let current=self.focused;
+        let from=self.registry.rect(current)?;
+        let fields=candidates.iter().copied().filter(|(id,_)| !footer(*id)).collect::<Vec<_>>();
+        let next=match direction {
+            Up if footer(current)=>fields.last().map(|p|p.0),
+            Down if footer(current)=>None,
+            Up=>crate::input::grid_navigation_target(from,&fields,Up),
+            Down=>crate::input::grid_navigation_target(from,&fields,Down)
+                .or_else(||candidates.iter().find(|(id,_)|footer(*id)).map(|p|p.0)),
+            Left|Right=>{
+                candidates.retain(|(id,_)|footer(*id)==footer(current));
+                crate::input::navigation_target(from,&candidates,direction)
+            }
+        }?;
+        self.focused=next;
+        return Some(next);
+    }
+    if self.install_focus_scope() {
+        use crate::input::Direction::*;
+        let current=self.focused;
+        let next=match direction {
+            Up if current<11900 => candidates.iter().rev().find(|(id,_)|*id>=11900),
+            Up => candidates.iter().rev().find(|(id,_)|*id>=11900 && *id<current),
+            Down if current>=11900 => candidates.iter().find(|(id,_)|*id>current || *id==11898),
+            Left if current==11899 => candidates.iter().find(|(id,_)|*id==11898),
+            Right if current==11898 => candidates.iter().find(|(id,_)|*id==11899),
+            _ => None,
+        }?.0;
+        self.focused=next;return Some(next);
+    }
+    let vertical_sidebar = self.focus_layout.primary_sidebar.contains(&self.focused)
+        && matches!(direction,crate::input::Direction::Up|crate::input::Direction::Down);
+    let chart = self.focus_layout.region(self.focused)==Region::Featured;
+    if ((self.pad_mode || vertical_sidebar || chart) && self.focus_scope.starts_with("page:")) || self.focus_scope=="page:settings:" {
+        if self.focus_scope=="page:library:" && self.focus_layout.region(self.focused)==Region::Grid {
+            use crate::input::Direction::*;
+            let part=match direction {Down=>Some(1),Up=>Some(0),_=>None};
+            if let Some(id)=part.and_then(|part|self.focus_layout.sibling(self.focused,part))
+                .filter(|&id|id!=self.focused && candidates.iter().any(|(item,_)|*item==id)) {
+                self.focused=id;self.remember_page_focus();return Some(id);
+            }
+        }
        candidates.retain(|(id,_)| *id==self.focused||!self.focus_layout.tile_action(*id));
-       let next=self.focus_layout.choose(&candidates,self.focused,direction,self.focus_page_memory.get(&self.focus_scope))?;
+       let detail=if self.pad_mode && self.detail.open {self.detail_neighbor(direction)} else {None};
+       let next=detail.or_else(||self.focus_layout.choose(&candidates,self.focused,direction,self.focus_page_memory.get(&self.focus_scope)))?;
+       if self.pad_mode && (next==self.focused || (self.focus_layout.region(next)==Region::Sidebar
+           && self.focus_layout.region(self.focused)!=Region::Sidebar)) {return None;}
        self.focused=next;self.remember_page_focus();return Some(next);
    }
    let old=candidates.iter().find(|(id,_)|*id==self.focused).map(|(_,r)|*r);
    let next=if let Some(from)=old{
        let others=candidates.iter().copied().filter(|(id,_)|*id!=self.focused).collect::<Vec<_>>();
-       if self.focus_scope.starts_with("menu:")&&matches!(direction,crate::input::Direction::Up|crate::input::Direction::Down){
-           let index=candidates.iter().position(|(id,_)|*id==self.focused)?;
-           let step=if direction==crate::input::Direction::Up{-1}else{1};
-           Some(candidates[(index as i32+step).rem_euclid(candidates.len()as i32)as usize].0)
+        if self.focus_scope.starts_with("menu:")&&matches!(direction,crate::input::Direction::Up|crate::input::Direction::Down){
+            if !self.pad_mode {
+                let index=candidates.iter().position(|(id,_)|*id==self.focused)?;
+                let step=if direction==crate::input::Direction::Up{-1}else{1};
+                Some(candidates[(index as i32+step).rem_euclid(candidates.len()as i32)as usize].0)
+            } else {
+            // Quick actions share the first row. Only Left/Right moves between them.
+            crate::input::grid_navigation_target(from,&others,direction).or_else(||{
+                let edge=if direction==crate::input::Direction::Up {candidates.last()} else {candidates.first()}?;
+                (edge.1.bottom<=from.top+1. || edge.1.top>=from.bottom-1.).then_some(edge.0)
+            })
+            }
         } else if self.pad_mode {crate::input::navigation_target(from,&others,direction).or_else(||{
             // Close is right-aligned; the next row of filters/tabs starts at
             // the left. A strict vertical beam alone strands the controller.
@@ -294,6 +461,9 @@ impl Controller{
    }else{candidates.first().map(|(id,_)|*id)}?;
    self.focused=next;self.remember_page_focus();Some(next)
   }
+  pub(crate) fn settings_form_focused(&self)->bool {
+    self.focus_scope=="page:settings:" && self.focus_layout.region(self.focused)==Region::Settings
+  }
   pub(crate) fn take_focus_reveal(&mut self,ui:&App)->Option<UiInput>{
     if !self.focus_reveal_pending || !self.pad_mode || self.focus_scope!=self.current_input_scope(ui){return None;}
     let rect=self.registry.rect(self.focused)?;
@@ -303,12 +473,20 @@ impl Controller{
     let delta=crate::input::reveal_delta(rect.top,rect.bottom,top+10.,ui.get_rendered_height()-ui.get_pad_bottom_inset()-10.);
     (delta!=0.).then_some(UiInput::Scroll(delta))
   }
- pub(super) fn tab_input_focus(&mut self,previous:bool)->Option<UiInput>{let items=self.input_candidates();if items.is_empty(){return None;}let index=items.iter().position(|(id,_)|*id==self.focused);let next=match index{Some(i)=>(i as i32+if previous{-1}else{1}).rem_euclid(items.len()as i32)as usize,None=>if previous{items.len()-1}else{0}};let old=self.registry.rect(self.focused);self.focused=items[next].0;old.map(|from|UiInput::Reveal(from,items[next].1))}
+ pub(super) fn tab_input_focus(&mut self,previous:bool)->Option<UiInput>{
+    let mut items=self.input_candidates();
+    // Scrolling must not interleave fixed outline buttons with moving fields.
+    if self.focus_scope=="page:settings:" {
+        items.sort_by_key(|(id,_)|match self.focus_layout.region(*id) {
+            Region::SettingsIndex => 1, Region::Settings => 2, _ => 0,
+        });
+    }
+    if items.is_empty(){return None;}let index=items.iter().position(|(id,_)|*id==self.focused);let next=match index{Some(i)=>(i as i32+if previous{-1}else{1}).rem_euclid(items.len()as i32)as usize,None=>if previous{items.len()-1}else{0}};let old=self.registry.rect(self.focused);self.focused=items[next].0;if self.install_focus_scope(){return None;}old.map(|from|UiInput::Reveal(from,items[next].1))}
  pub(super) fn open_focused_menu(&mut self,ui:&App){
   if self.menu.is_some()||self.manage_menu_open{self.menu=None;self.manage_menu_open=false;self.paint(ui);return;}
   if !self.focus_scope.starts_with("page:"){return;}
   if self.picker.is_some()||self.dialog.is_some()||self.content.open||self.gallery.is_some(){return;}
-   if self.detail.open{if !self.detail_has_manage_menu(){return;}if let Some(r)=self.registry.rect(7213){self.manage_menu_anchor=(r.right-215.0,r.bottom+6.0);}self.manage_menu_open=!self.manage_menu_open;self.paint(ui);return;}
+   if self.detail.open{if !self.detail_has_manage_menu(){return;}if let Some(r)=self.registry.rect(7213){self.manage_menu_anchor=(r.left,r.bottom+6.0);}self.manage_menu_open=!self.manage_menu_open;self.paint(ui);return;}
   let card=ui.get_library_rows().iter().flat_map(|row|row.cards.iter().collect::<Vec<_>>()).find(|c|c.focus_id==self.focused||c.menu_id==self.focused).map(|c|c.key.to_string())
    .or_else(||ui.get_recent_games().iter().find(|c|c.focus_id==self.focused).map(|c|c.key.to_string()))
    .or_else(||ui.get_recents().iter().find(|c|c.focus_id==self.focused).map(|c|c.id.to_string()));
@@ -323,12 +501,50 @@ impl Controller{
   if self.social.tab=="profile"&&!self.social.profile_target.is_empty()&&self.social.profile_target!="me"{self.social.tab="friends".into();self.social.profile_target="me".into();self.social.profile=None;}
   self.social.selected=None;self.social.conversation=None;self.paint(ui);
  }
+ pub(super) fn notes_scope(&self) -> bool {
+     matches!(self.focus_scope.as_str(), "page:release-notes:" | "page:release-notes:detail")
+ }
+ pub(super) fn leave_notes_reader(&mut self, ui: &App) {
+     self.release_notes.compact_detail = false;
+     self.paint(ui);
+     self.focus_moved(ui, 6400 + ui.get_release_notes().selected_index);
+ }
+ // Spatial navigation cannot distinguish a clipped release from a fixed filter
+ // at the same coordinates. Follow model order and leave reveal to NotesList.
+ pub(super) fn notes_direction(&mut self, ui: &App, direction: crate::input::Direction) -> Option<UiInput> {
+     use crate::input::Direction::*;
+     let notes = ui.get_release_notes();
+     let active = notes.filters.iter().find(|f| f.active).map_or(6350, |f| f.focus_id);
+     let current = self.focused;
+     let next = match (current, direction) {
+         (6353, Up | Down) => return Some(UiInput::Scroll(if direction == Up { -160. } else { 160. })),
+         (6353, Right) => 6352,
+         (6353, Left) => { self.leave_notes_reader(ui); return None; }
+         (6352, Left | Down) => 6353,
+         (6352, Up) => 6350,
+         (6350, Right) => 6351,
+         (6351, Left) => 6350,
+         (6350 | 6351, Down) => if ui.get_notes_list_visible() { active } else { 6353 },
+         (6360..=6364, Up) => if current >= 6363 && !notes.busy { 6351 } else { 6350 },
+         (6361..=6364, Left) => current - 1,
+         (6360..=6363, Right) => current + 1,
+         (6360..=6364, Down) => 6400 + notes.selected_index,
+         (6400, Up) => active,
+         (6401.., Up) => current - 1,
+         (6400.., Down) => current + 1,
+         (6400.., Right) => return self.activation_rect(current, self.paint_generation, ui)
+             .map(|_| UiInput::Activate(current, self.paint_generation)),
+         _ => return None,
+     };
+     if self.input_allows(next) { self.focus_moved(ui, next); }
+     None
+ }
  pub(crate) fn scroll_pad_view(&self,ui:&App,distance:f32)->bool {
   use crate::generated::{PadScroll,PadScrollLayer::*};
   if !distance.is_finite()||distance==0.||ui.get_booting()||self.text_entry_active(ui)||self.current_input_scope(ui)!=self.focus_scope{return false;}
   let scope=self.focus_scope.as_str();
-   let layer=if scope.starts_with("page:release-notes:") {
-       if ui.get_notes_detail_visible() { NotesDetail } else { NotesList }
+   let layer=if self.notes_scope() {
+       if ui.get_notes_detail_visible() && (!ui.get_notes_list_visible() || matches!(self.focused, 6352 | 6353)) { NotesDetail } else { NotesList }
    } else if scope.starts_with("page:"){Page}
   else if scope.starts_with("picker:"){Picker}
   else if scope=="game-settings"{GameSettings}
