@@ -33,14 +33,9 @@ fn fixture() -> (tempfile::TempDir, Prepared, String) {
         fs::DirBuilder::new().mode(0o700).create(path).unwrap();
     }
     let steam = Profile::capture(config).unwrap();
-    let launch = Launch {
-        title: "Fixture launcher".into(),
-        executable: "\"/bin/sh\"".into(),
-        options: "\"/fixture/launch-nexus\"".into(),
-        directory: profile.clone(),
-        identity: "fixture".into(),
-        icon: String::new(),
-    };
+    let shortcuts = Shortcuts::fixture_entry(&profile).unwrap();
+    let launch = shortcuts.steam_launch(None).unwrap();
+    assert!(!profile.join("shortcuts").exists());
     let planned = crate::steam_shortcuts::plan(None, &launch).unwrap();
     let expected = crate::steam_shortcuts::uri(planned.appid);
     fs::write(steam.config.join("shortcuts.vdf"), planned.bytes).unwrap();
@@ -51,15 +46,16 @@ fn fixture() -> (tempfile::TempDir, Prepared, String) {
         profile,
         game: None,
         profiles: vec![steam],
-        launch,
-        desktop: root.path().join("fixture.desktop"),
-        art: Artwork::default(),
+        shortcuts,
+        market: None,
         choices,
     };
     (root, prepared, expected)
 }
 #[test]
 fn steam_ticket_choices_are_bound_single_use_and_never_accept_caller_paths() {
+    // The test runner bypasses main; AppImage wrappers need the desktop layout.
+    if crate::app_paths::APPIMAGE { let _ = crate::app_paths::initialize(false); }
     let (_root, mut prepared, expected) = fixture();
     let profile = prepared.profile.clone();
     let ticket = prepared.token.clone();

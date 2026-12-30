@@ -9,6 +9,8 @@ use std::{
 };
 
 const MAX_MEMBERS: usize = 24;
+#[path = "core_bundle_licenses.rs"]
+mod licenses;
 
 /// Extract strict forward edges. Ownership is reported per product, not per
 /// SKU; accept an edge only if all full SKUs of this wrapper agree on it.
@@ -93,6 +95,7 @@ pub(super) fn annotate(card: &mut Value, product: &Value, market: &str) {
         }
         card["ownedBundleRefs"] = json!(members);
     }
+    licenses::annotate(card, product, market);
     // Reverse relationships only discover which owned product to inspect.
     let Some(related) = region["RelatedProducts"]
         .as_array()
@@ -206,6 +209,41 @@ pub(crate) struct Member {
     pub expiry: DateTime<Utc>,
 }
 
+fn load_batches(
+    ids: &[&str],
+    market: &str,
+    fetch: &impl Fn(&[&str], &str) -> io::Result<Vec<Value>>,
+) -> Vec<Value> {
+    ids.chunks(MAX_MEMBERS)
+        .flat_map(|batch| fetch(batch, market).unwrap_or_default())
+        .collect()
+}
+
+// Every route starts at a current purchase, never a public license hint.
+// An explicit offer is restricted to that wrapper's actual package plan.
+fn membership(
+    root: &Value,
+    peers: &[Value],
+    child: &Value,
+    explicit: bool,
+    now: DateTime<Utc>,
+    until: DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
+    if licenses::forward_matches(root, child)
+        && (explicit || refs(child, "bundleParents").any(|x| root["productId"] == x))
+    {
+        return Some(until);
+    }
+    if explicit {
+        return None;
+    }
+    std::iter::once(root)
+        .chain(peers)
+        .filter_map(|via| licenses::member_until(root, via, child, now))
+        .max()
+        .map(|end| until.min(end))
+}
+
 /// For an individual game the candidate bundle is discovered from the exact
 /// product. For a bundle preview the already-selected offer is the candidate.
 /// In both cases only a matching strict forward edge can yield a member.
@@ -231,13 +269,32 @@ pub(crate) fn resolve(
             offer
                 .into_iter()
                 .chain(refs(row, "bundleParents").filter(|_| offer.is_none()))
+                .chain(licenses::sources(row, now).filter(|_| offer.is_none()))
         })
         .filter(|id| purchase_expiry(proof, id, now).is_some())
         .collect();
-    if parents.is_empty() || parents.len() > MAX_MEMBERS {
+    if parents.is_empty() {
         return Ok(HashMap::new());
     }
-    let sources = fetch(&parents.iter().copied().collect::<Vec<_>>(), &proof.market)?;
+    let sources = load_batches(
+        &parents.iter().copied().collect::<Vec<_>>(),
+        &proof.market,
+        &fetch,
+    );
+    let peers = if offer.is_none() {
+        let wanted: BTreeSet<_> = targets
+            .iter()
+            .flat_map(|row| licenses::sources(row, now))
+            .collect();
+        let ids = licenses::peers(&sources.iter().collect::<Vec<_>>(), now);
+        load_batches(
+            &ids.intersection(&wanted).copied().collect::<Vec<_>>(),
+            &proof.market,
+            &fetch,
+        )
+    } else {
+        Vec::new()
+    };
     let mut result = HashMap::new();
     for row in &targets {
         let Some(id) = row["productId"]
@@ -252,14 +309,11 @@ pub(crate) fn resolve(
                 let source = parent["productId"]
                     .as_str()
                     .filter(|source| *source != id && parents.contains(source))?;
-                if !offer.map_or_else(
-                    || refs(row, "bundleParents").any(|hint| hint == source),
-                    |expected| expected == source,
-                ) || !refs(parent, "ownedBundleRefs").any(|child| child == id)
-                {
-                    return None;
-                }
-                Some((purchase_expiry(proof, source, now)?, source))
+                let until = purchase_expiry(proof, source, now)?;
+                Some((
+                    membership(parent, &peers, row, offer.is_some(), now, until)?,
+                    source,
+                ))
             })
             .max();
         if let Some((expiry, source)) = source {
@@ -275,60 +329,111 @@ pub(crate) fn resolve(
     Ok(result)
 }
 
-pub(super) fn add_library_members(
+#[cfg(test)]
+fn add_library_members(
     page: &mut Value,
     proof: &LibraryProof,
     now: DateTime<Utc>,
     fetch: impl Fn(&[&str], &str) -> io::Result<Vec<Value>>,
 ) {
+    library_members(page, proof, now, None, fetch);
+}
+
+pub(super) fn library_members(
+    page: &mut Value,
+    proof: &LibraryProof,
+    now: DateTime<Utc>,
+    after: Option<(&str, &str)>,
+    fetch: impl Fn(&[&str], &str) -> io::Result<Vec<Value>>,
+) -> Option<String> {
     if !matches!(page["kind"].as_str(), Some("all" | "owned")) {
-        return;
+        return None;
     }
-    let Some(rows) = page["products"].as_array_mut() else {
-        return;
-    };
-    let mut allowed = std::collections::BTreeMap::new();
-    for row in rows.iter() {
-        let Some(source) = row["productId"]
-            .as_str()
-            .filter(|id| purchase_expiry(proof, id, now).is_some())
-        else {
-            continue;
-        };
-        for id in refs(row, "ownedBundleRefs")
-            .filter(|id| !proof.entries.contains_key(*id) && *id != source)
-        {
-            allowed
-                .entry(id.to_owned())
-                .or_insert_with(|| source.to_owned());
-        }
-    }
-    let ids: Vec<_> = allowed
-        .keys()
-        .map(String::as_str)
-        .take(MAX_MEMBERS)
+    let owned_only = page["kind"] == "owned";
+    let rows = page["products"].as_array_mut()?;
+    let roots: Vec<_> = rows
+        .iter()
+        .filter(|row| {
+            row["ownedBundleRefs"].is_array()
+                && row["productId"]
+                    .as_str()
+                    .is_some_and(|id| purchase_expiry(proof, id, now).is_some())
+        })
         .collect();
-    if ids.is_empty() {
-        return;
+    let (peer_after, member_after) = after.unwrap_or_default();
+    let mut candidates = licenses::peers(&roots, now)
+        .into_iter()
+        .filter(|id| *id > peer_after);
+    let peer_ids: Vec<_> = candidates.by_ref().take(2 * MAX_MEMBERS).collect();
+    let next_peers = candidates
+        .next()
+        .map(|_| format!("{}:", peer_ids.last().unwrap()));
+    drop(candidates);
+    let peers = load_batches(&peer_ids, &proof.market, &fetch);
+    let mut allowed = std::collections::BTreeMap::new();
+    for root in roots {
+        let source = root["productId"].as_str()?;
+        for via in std::iter::once(root)
+            .filter(|_| peer_after.is_empty())
+            .chain(
+                peers
+                    .iter()
+                    .filter(|peer| licenses::linked(root, peer, now).is_some()),
+            )
+        {
+            for id in refs(via, "ownedBundleRefs").filter(|id| {
+                proof.entries.get(*id).is_none_or(|(kind, until)| {
+                    *until <= now || (owned_only && *kind == "gamepass")
+                }) && *id != source
+                    && *id > member_after
+            }) {
+                allowed
+                    .entry(id)
+                    .or_insert_with(std::collections::BTreeMap::new)
+                    .insert(source, root);
+            }
+        }
     }
-    let Ok(entries) = fetch(&ids, &proof.market) else {
-        return;
-    };
-    for mut row in entries {
-        let Some(id) = row["productId"]
-            .as_str()
-            .filter(|id| ids.contains(id) && pc_member(&row))
-        else {
+    // Keep individual requests and the IPC response bounded. Resume by ID,
+    // not by count: expired sources can disappear between page reads.
+    let ids: Vec<_> = allowed.keys().copied().take(2 * MAX_MEMBERS).collect();
+    let next = (allowed.len() > ids.len())
+        .then(|| format!("{peer_after}:{}", ids.last().unwrap()))
+        .or(next_peers);
+    let mut members = Vec::new();
+    for batch in ids.chunks(MAX_MEMBERS) {
+        let Ok(entries) = fetch(batch, &proof.market) else {
             continue;
         };
-        let source = &allowed[id];
-        // Individual Store/preview/install uses this same official pair.
-        if !refs(&row, "bundleParents").any(|parent| parent == source) {
-            continue;
+        for mut row in entries {
+            let Some(id) = row["productId"]
+                .as_str()
+                .filter(|id| batch.contains(id) && pc_member(&row))
+            else {
+                continue;
+            };
+            let sources: Vec<_> = allowed[id]
+                .iter()
+                .filter_map(|(&source, root)| {
+                    let until = purchase_expiry(proof, source, now)?;
+                    // A cached public edge must remain valid for the source's
+                    // whole remaining display lifetime; install rechecks afresh.
+                    (membership(root, &peers, &row, false, now, until)? == until).then_some(source)
+                })
+                .collect();
+            if sources.is_empty() {
+                continue;
+            }
+            row["libraryBundleSources"] = json!(sources);
+            row["access"] = "bundle".into();
+            members.push(row);
         }
-        row["access"] = "bundle".into();
-        rows.push(row);
     }
+    if after.is_some() {
+        rows.clear();
+    }
+    rows.extend(members);
+    next
 }
 
 #[cfg(test)]
@@ -340,6 +445,221 @@ mod tests {
     const OTHER: &str = "9P60KL3MHCNH";
     fn catalog() -> Value {
         serde_json::from_str(include_str!("core_owned_bundles_fixture.json")).unwrap()
+    }
+    // PL DisplayCatalog, 2026-12-29. Only the two relevant full-SKU
+    // license alternatives retained; the account below is synthetic.
+    fn saga() -> Value {
+        serde_json::from_str(include_str!("core_bundle_saga_fixture.json")).unwrap()
+    }
+    const XBOX: &str = "9N9Z4S1RD397";
+    const ENHANCED: &str = "9PBW29W139S4";
+    const PC: [&str; 4] = [FIRST, SECOND, OTHER, ENHANCED];
+    fn saga_proof(root: &str, now: DateTime<Utc>) -> LibraryProof {
+        let mut p = proof(now);
+        p.entries = [(root.to_string(), ("owned", p.expiry))].into();
+        p.purchased_roots = [(root.to_string(), p.expiry)].into();
+        p
+    }
+
+    #[test]
+    fn saga_both_purchased_roots_resolve_four_pc_choices_without_granting_direct_access() {
+        let now = "2026-12-29T12:00:00Z".parse().unwrap();
+        let data = saga();
+        for root in [ROOT, XBOX] {
+            let p = saga_proof(root, now);
+            let fetch = |ids: &[&str], market: &str| {
+                super::super::normalize_products(&data, ids, true, Some(market))
+            };
+            let mut page = json!({"kind":"owned","products":fetch(&[root],"PL").unwrap(),"accessByProductId":{(root):"owned"}});
+            add_library_members(&mut page, &p, now, fetch);
+            let shown: BTreeSet<_> = page["products"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .skip(1)
+                .map(|row| {
+                    assert_eq!(row["access"], "bundle");
+                    assert_eq!(row["libraryBundleSources"], json!([root]));
+                    row["productId"].as_str().unwrap()
+                })
+                .collect();
+            assert_eq!(shown, PC.into(), "Library root {root}");
+            assert_eq!(page["accessByProductId"], json!({(root):"owned"}));
+            let store = resolve(&p, &PC, None, now, fetch).unwrap();
+            for id in PC {
+                assert_eq!(store[id].source, root);
+                assert!(!p.entries.contains_key(id));
+            }
+            assert!(resolve(
+                &p,
+                &["BPPTRQZRJ341", "C03J6WR23XQ9", "C1TBTQBVJMFL"],
+                None,
+                now,
+                fetch
+            )
+            .unwrap()
+            .is_empty());
+            assert_eq!(
+                resolve(&p, &PC, Some(root), now, fetch).unwrap().len(),
+                if root == ROOT { 4 } else { 0 }
+            );
+        }
+    }
+
+    #[test]
+    fn late_partner_is_not_starved_by_lower_ids_or_multiple_skus() {
+        let now = "2026-12-29T12:00:00Z".parse().unwrap();
+        let p = saga_proof(XBOX, now);
+        let mut data = saga();
+        let keys = data["Products"][0]["DisplaySkuAvailabilities"][0]["Availabilities"][0]
+            ["LicensingData"]["SatisfyingEntitlementKeys"]
+            .as_array_mut()
+            .unwrap();
+        for i in 0..48 {
+            keys.push(json!({"EntitlementKeys":[format!("big:000{i:09}:0010")]}));
+        }
+        let fetch = |ids: &[&str], market: &str| {
+            assert!(ids.len() <= 24);
+            super::super::normalize_products(&data, ids, true, Some(market))
+        };
+        let page = || json!({"kind":"owned","products":fetch(&[XBOX],"PL").unwrap()});
+        let mut first = page();
+        let next = library_members(&mut first, &p, now, None, fetch).unwrap();
+        assert_eq!(next, "000000000047:");
+        assert_eq!(first["products"].as_array().unwrap().len(), 1);
+        let mut second = page();
+        assert!(library_members(&mut second, &p, now, next.split_once(':'), fetch).is_none());
+        assert_eq!(second["products"].as_array().unwrap().len(), 4);
+        assert_eq!(resolve(&p, &PC, None, now, fetch).unwrap().len(), 4);
+    }
+
+    #[test]
+    fn explicit_child_sku_restricts_reverse_and_explicit_offer_paths() {
+        let now = "2026-12-29T12:00:00Z".parse().unwrap();
+        let p = saga_proof(ROOT, now);
+        for sku in ["0010", "0011"] {
+            let mut data = saga();
+            let edge = &mut data["Products"][1]["DisplaySkuAvailabilities"][0]["Sku"]["Properties"]
+                ["BundledSkus"][3];
+            assert_eq!(edge["BigId"], FIRST);
+            edge["SkuId"] = json!(sku);
+            let fetch = |ids: &[&str], market: &str| {
+                super::super::normalize_products(&data, ids, true, Some(market))
+            };
+            for offer in [None, Some(ROOT)] {
+                assert_eq!(
+                    resolve(&p, &[FIRST], offer, now, fetch)
+                        .unwrap()
+                        .contains_key(FIRST),
+                    sku == "0010"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn owned_member_and_direct_subscription_do_not_hide_each_other() {
+        let now = Utc::now();
+        let mut p = proof(now);
+        let data = catalog();
+        let fetch = |ids: &[&str], market: &str| {
+            super::super::normalize_products(&data, ids, true, Some(market))
+        };
+        p.entries.insert(FIRST.to_owned(), ("gamepass", p.expiry));
+        p.entries.insert(SECOND.to_owned(), ("owned", p.expiry));
+        for kind in ["all", "owned"] {
+            let mut page = json!({"kind":kind,"products":fetch(&[ROOT],"PL").unwrap()});
+            add_library_members(&mut page, &p, now, fetch);
+            let rows = page["products"].as_array().unwrap();
+            assert_eq!(
+                rows.iter()
+                    .any(|r| r["productId"] == FIRST && r["access"] == "bundle"),
+                kind == "owned"
+            );
+            assert!(!rows.iter().any(|r| r["productId"] == SECOND));
+        }
+        assert_eq!(p.entries[FIRST].0, "gamepass");
+    }
+
+    #[test]
+    fn saga_cross_listing_requires_every_active_market_sku_edge_and_real_purchase() {
+        let now = "2026-12-29T12:00:00Z".parse().unwrap();
+        let mut p = saga_proof(XBOX, now);
+        let check = |data: &Value, p: &LibraryProof| {
+            resolve(p, &[OTHER], None, now, |ids, market| {
+                super::super::normalize_products(data, ids, true, Some(market))
+            })
+            .unwrap()
+            .remove(OTHER)
+        };
+        let mut data = saga();
+        assert!(check(&data, &p).is_some());
+        p.purchased_roots.clear();
+        assert!(check(&data, &p).is_none());
+        p = saga_proof(XBOX, now);
+        p.market = "CZ".into();
+        assert!(check(&data, &p).is_none());
+        p.market = "PL".into();
+        let edge = "/Products/2/DisplaySkuAvailabilities/0/Availabilities/1";
+        for (path, value) in [
+            (
+                "/Products/0/DisplaySkuAvailabilities/0/Availabilities",
+                json!([]),
+            ),
+            (
+                "/Products/1/DisplaySkuAvailabilities/0/Availabilities",
+                json!([]),
+            ),
+            (
+                "/Products/1/DisplaySkuAvailabilities/0/Sku/Properties/BundledSkus/0/BigId",
+                json!(FIRST),
+            ),
+            (
+                "/Products/0/DisplaySkuAvailabilities/0/Sku/SkuId",
+                json!("0020"),
+            ),
+            (
+                "/Products/2/DisplaySkuAvailabilities/0/Sku/Properties/IsTrial",
+                json!(true),
+            ),
+            (
+                "/Products/2/DisplaySkuAvailabilities/1/Sku/Properties/IsTrial",
+                json!(false),
+            ),
+            (
+                "/Products/2/DisplaySkuAvailabilities/0/Sku/Properties/Packages",
+                json!([]),
+            ),
+        ] {
+            let mut altered = data.clone();
+            *altered.pointer_mut(path).unwrap() = value;
+            assert!(check(&altered, &p).is_none(), "{path}");
+        }
+        for (path, value) in [
+            ("/SkuId", json!("0011")),
+            ("/Markets", json!(["US"])),
+            ("/Actions", json!(["Browse"])),
+            (
+                "/Conditions/ClientConditions/AllowedPlatforms/0/PlatformName",
+                json!("Windows.Xbox"),
+            ),
+            ("/Conditions/StartDate", json!("2027-01-01T00:00:00Z")),
+            ("/Conditions/EndDate", json!(now.to_rfc3339())),
+            (
+                "/LicensingData/SatisfyingEntitlementKeys/0/EntitlementKeys",
+                json!(["big:9N9Z4S1RD397:0010", "big:AAA000000001:0001"]),
+            ),
+        ] {
+            let mut altered = data.clone();
+            *altered.pointer_mut(&format!("{edge}{path}")).unwrap() = value;
+            assert!(check(&altered, &p).is_none(), "{path}");
+        }
+        let until = now + chrono::Duration::seconds(2);
+        data.pointer_mut(edge).unwrap()["Conditions"]["EndDate"] = json!(until.to_rfc3339());
+        assert_eq!(check(&data, &p).unwrap().expiry, until);
+        data["Products"][1]["DisplaySkuAvailabilities"][0]["Sku"]["Properties"]["BundledSkus"][0]
+            ["SkuId"] = json!("0011");
+        assert!(check(&data, &p).is_none());
     }
     fn proof(now: DateTime<Utc>) -> LibraryProof {
         let expiry = now + chrono::Duration::seconds(30);
@@ -396,6 +716,32 @@ mod tests {
             resolve(&data, &rights, now).is_empty(),
             "intersection of multiple SKUs must not masquerade as a single-base offer"
         );
+    }
+
+    #[test]
+    fn library_member_batches_preserve_later_games_after_a_failed_batch() {
+        let now = Utc::now();
+        let proof = proof(now);
+        let ids: Vec<_> = (0..47).map(|i| format!("AAA{i:09}")).collect();
+        let mut page =
+            json!({"kind":"owned","products":[{"productId":ROOT,"ownedBundleRefs":ids}]});
+        let sizes = std::cell::RefCell::new(Vec::new());
+        add_library_members(&mut page, &proof, now, |batch, _| {
+            sizes.borrow_mut().push(batch.len());
+            if batch[0] == ids[0] {
+                return Err(io::Error::other("offline"));
+            }
+            Ok(batch
+                .iter()
+                .map(|id| {
+                    json!({"productId":id,"productType":"Game","packageFormat":"MSIXVC",
+                "installability":"supported","bundleParents":[ROOT]})
+                })
+                .collect())
+        });
+        assert_eq!(sizes.into_inner(), [24, 23]);
+        assert_eq!(page["products"][23]["productId"], ids[46]);
+        assert_eq!(page["products"][23]["access"], "bundle");
     }
 
     #[test]

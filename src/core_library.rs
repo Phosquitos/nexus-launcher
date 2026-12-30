@@ -28,12 +28,16 @@ pub(crate) enum Error {
 fn catalog_error() -> io::Error { io::Error::other("Microsoft Store metadata unavailable") }
 
 fn image(item: &Value,purposes:&[&str]) -> Option<String> {
+    image_matching(item, purposes, |_| true)
+}
+
+fn image_matching(item: &Value, purposes: &[&str], accept: impl Fn(&str) -> bool) -> Option<String> {
     let images = item["Images"].as_array()?;
     for &purpose in purposes {
         for image in images.iter().take(200).filter(|entry| entry["ImagePurpose"] == purpose) {
             let Some(raw) = image["Uri"].as_str().filter(|url| url.len() <= 2048) else { continue };
             let absolute = if raw.starts_with("//") { format!("https:{raw}") } else { raw.to_owned() };
-            if crate::images::is_allowed(&absolute) { return Some(absolute); }
+            if crate::images::is_allowed(&absolute) && accept(&absolute) { return Some(absolute); }
         }
     }
     None
@@ -178,6 +182,11 @@ fn normalize_products(data: &Value, wanted: &[&str], all_types:bool, market:Opti
             }
         }
         card["bundleReferencesComplete"]=complete_references.into();
+        // BoxArt is often both squareUrl and posterUrl. Preserve a genuinely
+        // different rendition of this product for failed thumbnail loads.
+        if let Some(cover) = image_matching(item, &["TitledPoster", "Poster", "FeaturePromotionalSquareArt"], |url|
+            url.len() <= 2048 && card["posterUrl"] != url && card["squareUrl"] != url && crate::images::is_store_art(url))
+        { card["coverUrl"] = cover.into(); }
         if let Some(market)=market {bundles::annotate(&mut card,row,market);}
         unique.insert(id, card);
     }
@@ -185,7 +194,7 @@ fn normalize_products(data: &Value, wanted: &[&str], all_types:bool, market:Opti
 }
 
 pub(crate) fn fetch_metadata(ids: &[&str], market: &str) -> io::Result<Vec<Value>> {
-    fetch_metadata_mode(ids, market, DEFAULT_LANGUAGES, false)
+    fetch_metadata_mode(ids, market, DEFAULT_LANGUAGES, false, None)
 }
 
 pub(crate) fn detail_languages(language: &str) -> String {
@@ -206,7 +215,7 @@ fn products_url(ids: &[&str], market: &str, languages: &str) -> io::Result<Url> 
     Ok(url)
 }
 
-fn fetch_metadata_mode(ids: &[&str], market: &str, languages: &str, parallel: bool) -> io::Result<Vec<Value>> {
+fn fetch_metadata_mode(ids: &[&str], market: &str, languages: &str, parallel: bool, timeout: Option<Duration>) -> io::Result<Vec<Value>> {
     if ids.len() > PAGE || !market_code(market) || ids.iter().any(|id| !product_id(id)) { return Err(catalog_error()); }
     if ids.is_empty() { return Ok(Vec::new()); }
     static AGENT:std::sync::OnceLock<ureq::Agent>=std::sync::OnceLock::new();
@@ -214,7 +223,12 @@ fn fetch_metadata_mode(ids: &[&str], market: &str, languages: &str, parallel: bo
         .timeout_global(Some(Duration::from_secs(8))).build().into());
     public_batches(ids, parallel, |batch| {
         let url = products_url(batch, market, languages)?;
-        let response = agent.get(url.as_str()).header("Accept", "application/json").call().map_err(|_| catalog_error())?;
+        let request = agent.get(url.as_str()).header("Accept", "application/json");
+        let request = match timeout {
+            Some(limit) => request.config().timeout_global(Some(limit)).build(),
+            None => request,
+        };
+        let response = request.call().map_err(|_| catalog_error())?;
         if response.status().as_u16() != 200 { return Err(catalog_error()); }
         let mut raw = Vec::new();
         response.into_body().into_reader().take(LIMIT as u64 + 1).read_to_end(&mut raw).map_err(|_| catalog_error())?;
@@ -333,6 +347,16 @@ fn catalog_metadata_mode(ids:&[&str],market:&str,parallel:bool)->io::Result<Vec<
 }
 
 pub(crate) fn catalog_metadata_with_languages(ids: &[&str], market: &str, languages: &str, parallel: bool) -> io::Result<Vec<Value>> {
+    cached_metadata(ids, market, languages, parallel, None)
+}
+
+/// A shortcut should use cached artwork metadata, but never wait out the
+/// normal eight-second Library timeout to fill in optional missing images.
+pub(crate) fn shortcut_metadata(id: &str, market: &str) -> Option<Value> {
+    cached_metadata(&[id], market, DEFAULT_LANGUAGES, false, Some(Duration::from_millis(600))).ok()?.into_iter().next()
+}
+
+fn cached_metadata(ids: &[&str], market: &str, languages: &str, parallel: bool, timeout: Option<Duration>) -> io::Result<Vec<Value>> {
     use std::sync::{Mutex,OnceLock};use std::time::Instant;
     type Cache=HashMap<(String,String,String),(Instant,Value)>;
     static CACHE:OnceLock<Mutex<Cache>>=OnceLock::new();
@@ -344,7 +368,7 @@ pub(crate) fn catalog_metadata_with_languages(ids: &[&str], market: &str, langua
     }
     let missing:Vec<_>=ids.iter().copied().filter(|id|!found.contains_key(*id)).collect();
     if !missing.is_empty(){
-        let fetched=fetch_metadata_mode(&missing,market,languages,parallel)?;
+        let fetched=fetch_metadata_mode(&missing,market,languages,parallel,timeout)?;
         let mut locked=cache.lock().map_err(|_|catalog_error())?;
         for value in fetched{
             let Some(id)=value["productId"].as_str().map(str::to_owned)else{continue;};
@@ -376,10 +400,10 @@ impl<'a> Request<'a> {
 }
 
 #[derive(Default)]
-pub(crate) struct Library { generation: u64, current: Option<LibraryProof>, recent_ids: Option<Vec<String>>, display_binding: Option<String> }
+pub(crate) struct Library { order: Option<PageOrder>, generation: u64, current: Option<LibraryProof>, recent_ids: Option<Vec<String>>, display_binding: Option<String>, checked_ids: Vec<String> }
 
 impl Library {
-    pub(crate) fn clear(&mut self) { self.current = None; self.recent_ids = None; self.display_binding = None; }
+    pub(crate) fn clear(&mut self) { self.order = None; self.current = None; self.recent_ids = None; self.display_binding = None; self.checked_ids.clear(); }
     pub(crate) fn current_account(&self) -> Option<&str> {
         self.current.as_ref().map(|proof| proof.account.as_str())
     }
@@ -388,6 +412,7 @@ impl Library {
         self.generation = self.generation.checked_add(1).ok_or(Error::Expired)?;
         self.recent_ids = None;
         self.display_binding = None;
+        self.order = None;
         self.current = Some(proof);
         Ok(())
     }
@@ -408,9 +433,27 @@ impl Library {
         self.prepare_with(profile, market, args, || false, |profile, market| library_proof(profile, market).map(|proof| (proof, None)))
     }
 
-    pub(crate) fn prepare_display(&mut self, profile: &Path, market: &str, args: &[Value], cancelled: impl Fn() -> bool) -> Result<(), Error> {
+    pub(crate) fn prepare_display(&mut self, profile: &Path, market: &str, args: &[Value],
+        candidates: &crate::core_entitlements::StoreCandidates, cancelled: impl Fn() -> bool) -> Result<(), Error> {
+        // Never change a cursor generation mid-page. Recheck a newly discovered
+        // game once on the next first page, not on every filter change.
+        if self.needs_discovery(Request::parse(args)?.cursor, candidates) { self.clear(); }
+        let generation = self.generation;
         self.prepare_with(profile, market, args, &cancelled, |profile, market|
-            crate::core_entitlements::library_display_proof(profile, market, &cancelled))
+            crate::core_entitlements::library_display_proof(profile, market, candidates, &cancelled))?;
+        if self.generation != generation {
+            if let Some(proof) = &self.current {
+                self.checked_ids = candidates.ids_for(&proof.account, &proof.market).to_vec();
+            }
+        }
+        Ok(())
+    }
+
+    fn needs_discovery(&self, cursor: Option<&str>, candidates: &crate::core_entitlements::StoreCandidates) -> bool {
+        cursor.is_none() && self.current.as_ref().is_some_and(|proof| {
+            candidates.ids_for(&proof.account, &proof.market).iter().any(|id|
+                !proof.entries.contains_key(id) && !self.checked_ids.contains(id))
+        })
     }
 
     fn prepare_with(&mut self, profile: &Path, market: &str, args: &[Value], cancelled: impl Fn() -> bool,
@@ -507,14 +550,42 @@ impl Library {
             if self.recent_ids.is_none() { self.recent_ids = Some(recent::fetch(&proof.market)?); }
             self.recent_ids.as_deref().unwrap_or_default()
         } else { &[] };
-        let mut result = page(proof, self.generation, request, order, |ids,market|resolved_metadata_mode(ids,market,DEFAULT_LANGUAGES,parallel))?;
-        bundles::add_library_members(&mut result,proof,Utc::now(),|ids,market|catalog_metadata_mode(ids,market,parallel));
-        if proof.expiry <= DateTime::<Utc>::from(SystemTime::now()) {
+        if self.order.as_ref().is_none_or(|index| !index.matches(&request)) {
+            self.order = Some(PageOrder::new(proof, &request, order));
+        }
+        let mut result = expanded_page(proof, self.generation, request, order, self.order.as_ref().unwrap(),
+            |ids,market|resolved_metadata_mode(ids,market,DEFAULT_LANGUAGES,parallel),
+            |ids,market|catalog_metadata_mode(ids,market,parallel))?;
+        let now = DateTime::<Utc>::from(SystemTime::now());
+        if proof.expiry <= now {
             self.clear();
             return Err(Error::Expired);
         }
+        if !self.order.as_ref().unwrap().stable_until_expiry { prune_expired(&mut result,proof,now); }
         Ok(result)
     }
+}
+
+fn expanded_page(proof: &LibraryProof, generation: u64, mut request: Request<'_>, order: &[String], index: &PageOrder,
+    roots: impl FnOnce(&[&str], &str) -> io::Result<Vec<Value>>,
+    members: impl Fn(&[&str], &str) -> io::Result<Vec<Value>>) -> Result<Value, Error> {
+    let original = request.cursor;
+    let first = format!("{generation}:{}:0",request.kind);
+    let mut after = None;
+    if let Some((base, suffix)) = original.and_then(|c| c.split_once('+')) {
+        let (peer,member) = suffix.split_once(':').ok_or(Error::CursorExpired)?;
+        if !matches!(request.kind,"owned"|"all") || (peer.is_empty() && member.is_empty())
+            || [peer,member].iter().any(|id| !id.is_empty() && !product_id(id)) { return Err(Error::CursorExpired); }
+        request.cursor = (base != first).then_some(base);
+        after = Some((peer,member));
+    }
+    let base = request.cursor.unwrap_or(&first);
+    let mut result = page_indexed(proof,generation,request,order,index,roots)?;
+    if result["accessCursor"].is_string() { result["accessCursor"] = json!(original); }
+    if let Some(last) = bundles::library_members(&mut result,proof,Utc::now(),after,members) {
+        result["cursor"] = json!(format!("{base}+{last}"));
+    }
+    Ok(result)
 }
 
 fn same_account(profile: &Path, account: &str) -> bool {
@@ -537,7 +608,49 @@ fn offset(cursor: Option<&str>, generation: u64, kind: &str, length: usize) -> R
     Ok(offset)
 }
 
+// Bundle metadata may take another round trip after the initial page check.
+fn prune_expired(page: &mut Value, proof: &LibraryProof, now: DateTime<Utc>) {
+    let active = |id:&str| proof.entries.get(id).is_some_and(|(_,until)|*until>now);
+    if let Some(map)=page["accessByProductId"].as_object_mut() {map.retain(|id,_|active(id));}
+    if let Some(ids)=page["recentProductIds"].as_array_mut() {ids.retain(|id|id.as_str().is_some_and(active));}
+    if let Some(rows)=page["products"].as_array_mut() {rows.retain(|row| {
+        if row["access"]=="bundle" {
+            row["libraryBundleSources"].as_array().is_some_and(|sources| sources.iter().filter_map(Value::as_str)
+                .any(|id| proof.purchased_roots.get(id).is_some_and(|until| *until>now)))
+        } else {row["productId"].as_str().is_some_and(active)}
+    });}
+}
+
+// Only presentation order is cached, never approval of a product. Replacement
+// of the proof clears this index; individual expiry is checked after I/O.
+struct PageOrder {
+    kind: String,
+    recent: bool,
+    ids: Vec<String>,
+    stable_until_expiry: bool,
+}
+impl PageOrder {
+    fn matches(&self, request: &Request<'_>) -> bool {
+        self.kind == request.kind && self.recent == request.recent
+    }
+    fn new(proof: &LibraryProof, request: &Request<'_>, order: &[String]) -> Self {
+        let ranks: HashMap<_,_> = order.iter().enumerate().map(|(i,id)| (id.as_str(),i)).collect();
+        let mut ids: Vec<_> = proof.entries.iter().filter(|(_, (access,_))| request.kind == "all" || request.kind == *access)
+            .map(|(id,(access,_))| (ranks.get(id.as_str()).copied().unwrap_or(usize::MAX), *access != "owned", id.clone())).collect();
+        ids.sort_unstable();
+        Self { kind: request.kind.into(), recent: request.recent, ids: ids.into_iter().map(|(_,_,id)| id).collect(),
+            stable_until_expiry: proof.entries.values().all(|(_,expires)| *expires >= proof.expiry) }
+    }
+}
+
+#[cfg(test)]
 fn page(proof: &LibraryProof, generation: u64, request: Request<'_>, order: &[String],
+    fetch: impl FnOnce(&[&str], &str) -> io::Result<Vec<Value>>) -> Result<Value, Error> {
+    let index = PageOrder::new(proof, &request, order);
+    page_indexed(proof,generation,request,order,&index,fetch)
+}
+
+fn page_indexed(proof: &LibraryProof, generation: u64, request: Request<'_>, order: &[String], index: &PageOrder,
     fetch: impl FnOnce(&[&str], &str) -> io::Result<Vec<Value>>) -> Result<Value, Error> {
     let scope = if request.recent { "gamepass:recent-gamepass" } else { request.kind };
     let ranks: HashMap<_,_> = order.iter().enumerate().map(|(i, id)| (id.as_str(), i)).collect();
@@ -545,16 +658,25 @@ fn page(proof: &LibraryProof, generation: u64, request: Request<'_>, order: &[St
     // Only the proof supplies IDs. Rank before slicing so the first card can
     // come from beyond the first default-order page. Keep offsets stable even
     // if an individual license expires during the metadata request.
-    let mut ids: Vec<_> = proof.entries.iter().filter(|(_, (access,_))| request.kind == "all" || request.kind == *access)
-        .map(|(id, (access,_))| (rank(id), *access != "owned", id.as_str())).collect();
-    ids.sort_unstable();
+    let ids = &index.ids;
     let start = offset(request.cursor,generation,scope,ids.len())?;
     let end = (start + PAGE).min(ids.len());
-    let batch: Vec<_> = ids[start..end].iter().map(|(_,_,id)| *id).collect();
+    let batch: Vec<_> = ids[start..end].iter().map(String::as_str).collect();
     let list = fetch(&batch,&proof.market).map_err(|_|Error::Catalog)?;
     let now = DateTime::<Utc>::from(SystemTime::now());
-    let access: Map<String, Value> = proof.entries.iter().filter(|(_, (_, expiry))| *expiry > now)
-        .map(|(id, (kind,_))| (id.clone(), Value::from(*kind))).collect();
+    // A continuation can reuse the first page's display map only while all
+    // individual grants outlive the proof. A mixed-expiry proof always gets
+    // the complete, freshly filtered map. Never infer ownership from a card.
+    let continuation = request.cursor.filter(|_| index.stable_until_expiry && proof.expiry > now);
+    let access: Map<String, Value> = if continuation.is_some() {
+        batch.iter().filter_map(|&id| {
+            let (kind,expiry) = proof.entries.get(id)?;
+            (*expiry > now).then(|| (id.to_owned(),Value::from(*kind)))
+        }).collect()
+    } else {
+        proof.entries.iter().filter(|(_, (_, expiry))| *expiry > now)
+            .map(|(id, (kind,_))| (id.clone(), Value::from(*kind))).collect()
+    };
     let mut cards: Vec<_> = list.into_iter().filter_map(|mut entry| {
         let id = entry["productId"].as_str().filter(|id| batch.contains(id))?;
         if entry["productType"]=="Bundle" && entry["ownedBundleRefs"].is_null() {return None;}
@@ -565,8 +687,9 @@ fn page(proof: &LibraryProof, generation: u64, request: Request<'_>, order: &[St
     cards.sort_by(|a,b| rank(a["productId"].as_str().unwrap_or_default()).cmp(&rank(b["productId"].as_str().unwrap_or_default()))
         .then_with(|| a["title"].as_str().cmp(&b["title"].as_str())));
     let cursor = (end < ids.len()).then(|| format!("{generation}:{scope}:{end}"));
-    let recent_ids = request.recent.then(|| order.iter().filter(|id| access.get(id.as_str()).and_then(Value::as_str) == Some("gamepass")).collect::<Vec<_>>());
+    let recent_ids = request.recent.then(|| order.iter().filter(|id| proof.entries.get(id.as_str()).is_some_and(|(kind,until)| *kind == "gamepass" && *until > now)).collect::<Vec<_>>());
     let mut page = json!({"kind":request.kind,"checkedAt":proof.checked_at,"products":cards,"accessByProductId":access,"cursor":cursor});
+    if let Some(cursor) = continuation { page["accessCursor"] = json!(cursor); }
     if let Some(recent_ids) = recent_ids { page["sort"] = json!("recent-gamepass"); page["recentProductIds"] = json!(recent_ids); }
     Ok(page)
 }
@@ -574,6 +697,57 @@ fn page(proof: &LibraryProof, generation: u64, request: Request<'_>, order: &[St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discovery_rechecks_first_page_once_and_preserves_cursors() {
+        let id = "BS8LFD7729CL";
+        let mut library = Library::default();
+        library.fixture_cache();
+        let mut hints = crate::core_entitlements::StoreCandidates::default();
+        assert!(!library.needs_discovery(None, &hints));
+        let proof = library.current.as_mut().unwrap();
+        proof.entries.insert(id.into(), ("owned", proof.expiry));
+        hints.remember(proof, "session", &[id], Utc::now());
+        assert!(!library.needs_discovery(None, &hints));
+        library.current.as_mut().unwrap().entries.clear();
+        assert!(!library.needs_discovery(Some("1:owned:60"), &hints));
+        assert!(library.needs_discovery(None, &hints));
+        library.checked_ids.push(id.into());
+        assert!(!library.needs_discovery(None, &hints));
+        library.clear();
+        assert!(library.checked_ids.is_empty());
+    }
+
+    #[test]
+    fn member_continuations_are_bounded_and_resume_the_correct_license_page() {
+        let expiry = Utc::now() + chrono::Duration::minutes(1);
+        let mut proof = LibraryProof { account:"fixture".into(),market:"PL".into(),checked_at:"fixture".into(),expiry,
+            purchased_roots:Default::default(), entries:(0..121).map(|i|(format!("AAA{i:09}"),("owned",expiry))).collect() };
+        let root = "AAA000000060";
+        proof.purchased_roots.insert(root.into(),expiry);
+        let children:Vec<_> = (0..100).map(|i|format!("BBB{i:09}")).collect();
+        let index = PageOrder::new(&proof,&Request{kind:"owned",cursor:None,refresh:false,recent:false},&[]);
+        let read = |generation,kind,cursor:Option<&str>| expanded_page(&proof,generation,Request{kind,cursor,refresh:false,recent:false},&[],&index,
+            |ids,_| Ok(ids.iter().map(|&id|if id==root {json!({"productId":root,"ownedBundleRefs":children})} else {json!({"productId":id})}).collect()),
+            |ids,_| {assert!(ids.len()<=24);Ok(ids.iter().map(|id|json!({"productId":id,"productType":"Game","packageFormat":"MSIXVC",
+                "installability":"supported","bundleParents":[root]})).collect())});
+        let mut cursor = None;
+        let mut seen = HashSet::new();
+        for expected in [60,108,48,4,1] {
+            let result = read(3,"owned",cursor.as_deref()).unwrap();
+            assert_eq!(result["accessCursor"].as_str(),cursor.as_deref());
+            assert_eq!(result["products"].as_array().unwrap().len(),expected);
+            for row in result["products"].as_array().unwrap() {assert!(seen.insert(row["productId"].as_str().unwrap().to_string()));}
+            cursor = result["cursor"].as_str().map(str::to_string);
+            if cursor.as_ref().is_some_and(|c|c.contains('+')) {
+                assert_eq!(read(4,"owned",cursor.as_deref()),Err(Error::CursorExpired));
+                assert_eq!(read(3,"all",cursor.as_deref()),Err(Error::CursorExpired));
+            }
+        }
+        assert!(cursor.is_none());
+        assert_eq!(seen.len(),221);
+        assert_eq!(read(3,"owned",Some("3:owned:0+bad")),Err(Error::CursorExpired));
+    }
 
     #[test]
     fn library_public_batches_overlap_and_preserve_order() {
@@ -692,6 +866,22 @@ mod tests {
         check(offer(ARK,"Game",json!({"Packages":[pkg("MSIXVC","Windows.Desktop")]})),edition,Some(dlc),"supported");
     }
     #[test]
+    fn box_art_keeps_a_distinct_public_poster_for_recovery() {
+        let id = "9NV8BWGH15GN";
+        let data = json!({"Products":[{"ProductId":id,"ProductType":"Game","LocalizedProperties":[{
+            "ProductTitle":"Example", "Images":[
+                {"ImagePurpose":"TitledPoster","Uri":"//store-images.s-microsoft.com/image/box"},
+                {"ImagePurpose":"Poster","Uri":"//other.example/unsafe"},
+                {"ImagePurpose":"Poster","Uri":"//store-images.s-microsoft.com/image/box"},
+                {"ImagePurpose":"Poster","Uri":"//store-images.s-microsoft.com/image/poster"},
+                {"ImagePurpose":"BoxArt","Uri":"//store-images.s-microsoft.com/image/box"}]
+        }]}]});
+        let row = &products(&data, &[id]).unwrap()[0];
+        assert_eq!(row["posterUrl"], "https://store-images.s-microsoft.com/image/box");
+        assert_eq!(row["squareUrl"], row["posterUrl"]);
+        assert_eq!(row["coverUrl"], "https://store-images.s-microsoft.com/image/poster");
+    }
+    #[test]
     fn home_uses_titled_box_art_instead_of_unbranded_promotional_images(){
         let id="AAA000000001";let data=json!({"Products":[{"ProductId":id,"ProductType":"Game","LocalizedProperties":[{"ProductTitle":"Fixture","Images":[{"ImagePurpose":"FeaturePromotionalSquareArt","Uri":"//store-images.s-microsoft.com/promo"},{"ImagePurpose":"BoxArt","Uri":"//store-images.s-microsoft.com/titled-box"}]}]}]});
         let rows=products(&data,&[id]).unwrap();assert_eq!(rows[0]["squareUrl"],"https://store-images.s-microsoft.com/titled-box");
@@ -805,4 +995,42 @@ mod tests {
                 || (p["installability"] == "supported" && p["packageFormat"] == "MSIXVC"))));
         println!("PASS: real Microsoft Store descriptions arrived without credentials, ownership, or install admission.");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn indexed_paging_retains_scope_and_rechecks_individual_expiry() {
+    let expiry = Utc::now() + chrono::Duration::seconds(60);
+    let mut proof = LibraryProof { account:"fixture".into(), market:"CZ".into(), checked_at:"fixture".into(), expiry, purchased_roots:Default::default(),
+        entries:(0..1000).map(|i|(format!("AAA{i:09}"),("owned",expiry))).collect() };
+    fn request(cursor:Option<&str>) -> Request<'_> {Request {kind:"all", cursor, refresh:false, recent:false}}
+    let index = PageOrder::new(&proof,&request(None),&[]);
+    let mut cursor = None;
+    let mut entries = 0;
+    let mut products = Vec::new();
+    for _ in 0..17 {
+        let page = page_indexed(&proof,1,request(cursor.as_deref()),&[],&index,|batch,_| Ok(batch.iter().map(|id|json!({"productId":id})).collect())).unwrap();
+        assert_eq!(page["accessCursor"].as_str(),cursor.as_deref());
+        entries += page["accessByProductId"].as_object().unwrap().len();
+        products.extend(page["products"].as_array().unwrap().iter().map(|p|p["productId"].as_str().unwrap().to_owned()));
+        cursor = page["cursor"].as_str().map(str::to_owned);
+    }
+    assert_eq!(products,index.ids);
+    assert_eq!(entries,1940);
+    assert!(cursor.is_none());
+    proof.entries.get_mut(&index.ids[2]).unwrap().1 = Utc::now() - chrono::Duration::seconds(1);
+    let page = page(&proof,1,request(Some("1:all:60")),&[],|_,_|Ok(vec![])).unwrap();
+    assert!(page["accessCursor"].is_null());
+    assert!(page["accessByProductId"].get(&index.ids[2]).is_none());
+    assert_eq!(page["accessByProductId"].as_object().unwrap().len(),999);
+    let mut stale=json!({"products":[{"productId":index.ids[2]},{"productId":index.ids[3]},
+        {"access":"bundle","libraryBundleSources":[index.ids[2]]},
+        {"access":"bundle","libraryBundleSources":[index.ids[2],index.ids[3]]}],
+        "accessByProductId":{(index.ids[2].clone()):"owned",(index.ids[3].clone()):"owned"}});
+    proof.purchased_roots.insert(index.ids[3].clone(),expiry);
+    prune_expired(&mut stale,&proof,Utc::now());
+    assert_eq!(stale["products"].as_array().unwrap().len(),2);
+    assert_eq!(stale["products"][0]["productId"],index.ids[3]);
+    assert_eq!(stale["products"][1]["access"],"bundle");
+    assert!(stale["accessByProductId"].get(&index.ids[2]).is_none());
 }

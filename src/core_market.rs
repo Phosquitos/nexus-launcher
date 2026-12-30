@@ -37,6 +37,14 @@ pub(crate) fn configured(dir: Option<&File>, owner: u32, settings: &Value) -> io
     Ok(settings["market"].as_str().filter(|s| market_code(s)).unwrap_or("neutral").into())
 }
 
+/// A fresh market read is not a library projection or an entitlement check.
+pub(crate) fn current(profile: &Path) -> io::Result<String> {
+    let owner = std::fs::metadata("/proc/self")?.uid();
+    let dir = profile_directory(profile, owner)?;
+    let state = crate::core::read_state(&dir, owner)?;
+    configured(Some(&dir), owner, &state["settings"])
+}
+
 pub(crate) fn save(profile: &Path, expected: &str, new: &str) -> io::Result<()> {
     if normalized(new).as_deref() != Some(new) { return Err(invalid("Invalid Store market")); }
     let owner = std::fs::metadata("/proc/self")?.uid();
@@ -67,6 +75,7 @@ mod tests {
         let original = br#"{ "settings":{"market":"GB"}, "games":[], "untouched": true }"#;
         fs::write(profile.join("launcher-state.json"), original).unwrap();
         assert_eq!(snapshot(&profile).unwrap()["settings"]["market"], "GB");
+        assert_eq!(current(&profile).unwrap(), "GB");
         assert_eq!(normalized(" cz ").as_deref(), Some("CZ"));
         assert!(normalized("../../CZ").is_none());
         assert!(save(&profile, "GB", "CZ/name").is_err());
@@ -76,6 +85,7 @@ mod tests {
         save(&profile, "GB", "CZ").unwrap();
         assert_eq!(save(&profile, "GB", "US").unwrap_err().kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(snapshot(&profile).unwrap()["settings"]["market"], "CZ");
+        assert_eq!(current(&profile).unwrap(), "CZ");
         save(&profile, "CZ", "neutral").unwrap();
         assert_eq!(snapshot(&profile).unwrap()["settings"]["market"], "neutral");
         assert_eq!(fs::read(profile.join("launcher-state.json")).unwrap(), original);
@@ -88,6 +98,7 @@ mod tests {
         let profile = slot.path().join("service"); fs::create_dir(&profile).unwrap();
         let target = slot.path().join("untouched"); fs::write(&target, b"GB").unwrap();
         symlink(&target, profile.join(FILE)).unwrap();
+        assert!(current(&profile).is_err());
         assert!(save(&profile, "GB", "US").is_err());
         assert!(profile.join(FILE).is_symlink()); assert_eq!(fs::read(&target).unwrap(), b"GB");
     }

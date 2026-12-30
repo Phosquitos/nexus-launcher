@@ -310,8 +310,14 @@ fn build_plan(
     let mut members=std::collections::HashMap::new();
     if let Some(member)=member {members.insert(offer.to_owned(),member);}
     else if proof.purchased_roots.contains_key(offer) {
-        let missing:Vec<_>=plan["choices"].as_array().into_iter().flatten().filter_map(|r|r["productId"].as_str()).filter(|id|*id!=offer&&!licensed(proof,id,Utc::now())).take(24).collect();
-        members=crate::core_library::bundles::resolve(proof,&missing,Some(offer),Utc::now(),crate::core_library::catalog_metadata).unwrap_or_default();
+        let missing:std::collections::BTreeSet<_>=plan["choices"].as_array().into_iter().flatten()
+            .filter_map(|r|r["productId"].as_str()).filter(|id|*id!=offer&&!licensed(proof,id,now)).collect();
+        for batch in missing.into_iter().collect::<Vec<_>>().chunks(24) {
+            check_current(false)?;
+            if let Ok(rows)=crate::core_library::bundles::resolve(proof,batch,Some(offer),Utc::now(),crate::core_library::catalog_metadata) {
+                members.extend(rows);
+            }
+        }
     }
     check_current(false)?;
     if select(&mut plan, proof, offer, Utc::now(),&members)? {

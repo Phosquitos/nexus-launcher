@@ -25,6 +25,9 @@ fn public_page(value:&Value,market:&str)->Option<Value> {
         // installProductId, packageFormat, supportNote, price) are never
         // restored from disk; the live feed must supply them before an install
         // control can act on a card.
+        if row["installability"] == "unsupported" || row["skipChartPreview"] == true {
+            card["skipChartPreview"] = true.into();
+        }
         for key in ["publisher","imageUrl","squareUrl","posterUrl","heroUrl","coverUrl","includedWith","releaseDate"] {
             if let Some(s)=row[key].as_str().filter(|s|s.len()<=2048&&!s.chars().any(char::is_control)) {
                 if !key.ends_with("Url") || crate::images::warm_art_url(s) {card[key]=s.into();}
@@ -58,9 +61,69 @@ fn achievements(value:&Value)->Option<Value> {
     Some(json!({"status":"available","items":items,"partial":partial}))
 }
 
+type Apply = Box<dyn FnOnce(&mut Controller) -> bool + Send>;
+type Read = Box<dyn FnOnce() -> Apply + Send>;
+
+// One bounded lane for optional disk hints. Saturation skips a hint, never a
+// live request. Only the UI thread can apply the result, after rebinding it.
+pub(super) struct Reader {
+    work: std::sync::mpsc::SyncSender<Read>,
+    ready: std::sync::mpsc::Receiver<Apply>,
+}
 impl Controller {
+    pub(crate) fn background_cache(&mut self) {
+        let (work, requests) = std::sync::mpsc::sync_channel::<Read>(8);
+        let (results, ready) = std::sync::mpsc::sync_channel(8);
+        if std::thread::Builder::new().name("nexus-ui-cache".into()).spawn(move || {
+            for task in requests { if results.send(task()).is_err() { break; } }
+        }).is_ok() { self.cache_reader = Some(Reader { work, ready }); }
+        self.notifications.background_writes();
+    }
+
+    pub(super) fn cache_hint(&mut self, task: impl FnOnce() -> Apply + Send + 'static) {
+        if let Some(reader) = &self.cache_reader { let _ = reader.work.try_send(Box::new(task)); }
+        else { task()(self); }
+    }
+
+    pub(super) fn apply_cache_reads(&mut self, ui: &App) {
+        let mut changed = false;
+        while let Some(apply) = self.cache_reader.as_ref().and_then(|r| r.ready.try_recv().ok()) {
+            changed |= apply(self);
+        }
+        if changed { self.paint(ui); }
+    }
+
+    pub(super) fn read_cached_activity(&mut self) {
+        let (Some(profile),Some(key),Some(id)) = (self.local_ui_profile.clone(),self.detail.activity_key.clone(),self.detail.activity_request.clone()) else {return};
+        if self.cache_reader.is_none() {return;}
+        self.cache_hint(move || {
+            let cached = Self::load_activity(&profile, &key);
+            Box::new(move |c| {
+                if !c.detail.open || c.detail.activity_request.as_ref() != Some(&id) || c.detail.activity.is_some()
+                    || c.detail_activity_key(&c.snapshot).as_ref() != Some(&key) {return false;}
+                c.detail.activity = cached;
+                c.detail.activity.is_some()
+            })
+        });
+    }
+
+    pub(super) fn read_cached_achievements(&mut self) {
+        let (Some(profile),Some(key),Some(id)) = (self.local_ui_profile.clone(),self.detail.achievements_key.clone(),self.detail.achievements_request.clone()) else {return};
+        self.cache_hint(move || {
+            let cached = Self::load_achievements(&profile, &key);
+            Box::new(move |c| {
+                if !c.detail.open || c.detail.achievements_request.as_ref() != Some(&id) || c.detail.achievements.is_some()
+                    || c.detail_achievements_key(&c.snapshot).as_ref() != Some(&key) {return false;}
+                c.detail.achievements = cached;
+                c.detail.achievements.is_some()
+            })
+        });
+    }
+
     pub(super) fn restore_activity(&self,key:&ActivityKey)->Option<Json> {
-        let profile=self.local_ui_profile.as_deref()?;
+        Self::load_activity(self.local_ui_profile.as_deref()?,key)
+    }
+    fn load_activity(profile:&std::path::Path,key:&ActivityKey)->Option<Json> {
         let bytes=crate::surface_cache::read(profile,"activity",&key.disk_key(),64,1024,TTL)?;
         let mut cached=activity(&serde_json::from_slice(&bytes).ok()?)?;
         cached["cached"]=true.into();
@@ -78,7 +141,9 @@ impl Controller {
     /// sent and replaces it. This is presentation data only, never a claim
     /// that the account currently owns the title.
     pub(super) fn restore_achievements(&self,key:&AchievementsKey)->Option<Json> {
-        let profile=self.local_ui_profile.as_deref()?;
+        Self::load_achievements(self.local_ui_profile.as_deref()?,key)
+    }
+    fn load_achievements(profile:&std::path::Path,key:&AchievementsKey)->Option<Json> {
         let bytes=crate::surface_cache::read(profile,"achievements",&key.disk_key(),ACHIEVEMENTS_SLOTS,ACHIEVEMENTS_CAP,TTL)?;
         let value: Value = serde_json::from_slice(&bytes).ok()?;
         if value["locale"] != key.locale { return None; }
@@ -129,6 +194,8 @@ impl Controller {
             ..StoreState::default()
         };
         self.gamepass = GamepassState::default();
+        self.feed_epoch = self.feed_epoch.wrapping_add(1);
+        self.history_epoch = self.history_epoch.wrapping_add(1);
         self.restore_home_feeds();
         self.restore_warm_home();
         let rebind_metadata = self.detail.open && (self.detail.xbox_auto_read
@@ -146,14 +213,23 @@ impl Controller {
     }
 
     pub(super) fn restore_home_feeds(&mut self) {
-        let (Some(profile),Some(market))=(self.local_ui_profile.as_deref(),self.ui_catalog_market()) else{return;};
-        let load=|method| {
-            let bytes=crate::surface_cache::read(profile,method,&self.feed_key(&market),8,FEED_CAP,FEED_TTL)?;
-            public_page(&serde_json::from_slice(&bytes).ok()?,&market).map(|v|Json::from_value(&v))
-        };
-        let featured=load(FEEDS[0]);let pass=load(FEEDS[1]);
-        if let Some(page)=featured {self.seed_featured(page);}
-        if let Some(page)=pass {self.gamepass.shelf=Some(page);self.gamepass.phase=GamepassPhase::Rows;}
+        let (Some(profile),Some(market))=(self.local_ui_profile.clone(),self.ui_catalog_market()) else{return;};
+        let key = self.feed_key(&market);
+        let epoch = self.feed_epoch;
+        self.cache_hint(move || {
+            let load=|method| {
+                let bytes=crate::surface_cache::read(&profile,method,&key,8,FEED_CAP,FEED_TTL)?;
+                public_page(&serde_json::from_slice(&bytes).ok()?,&market).map(|v|Json::from_value(&v))
+            };
+            let featured=load(FEEDS[0]);let pass=load(FEEDS[1]);
+            Box::new(move |c| {
+                if c.feed_epoch != epoch || c.ui_catalog_market().as_ref() != Some(&market) || c.feed_key(&market) != key {return false;}
+                let mut changed = false;
+                if let Some(page)=featured.filter(|_| c.store.featured.is_none() && (c.home_feed_requests[0].is_some() || c.home_feed_next[0].is_none())) {c.seed_featured(page);changed=true;}
+                if let Some(page)=pass.filter(|_| c.gamepass.shelf.is_none() && (c.home_feed_requests[1].is_some() || c.home_feed_next[1].is_none())) {c.gamepass.shelf=Some(page);c.gamepass.phase=GamepassPhase::Rows;changed=true;}
+                changed
+            })
+        });
     }
     pub(super) fn remember_home_feed(&self,index:usize,market:&str,result:&Value) {
         let Some(profile)=self.local_ui_profile.as_deref() else{return;};
@@ -189,6 +265,10 @@ mod tests {
     use super::*;
 
     fn test_scene() -> App {
+        test_window().0
+    }
+
+    fn test_window() -> (App, std::rc::Rc<slint::platform::software_renderer::MinimalSoftwareWindow>) {
         use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
         use std::rc::Rc;
 
@@ -199,8 +279,8 @@ mod tests {
             }
         }
         let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
-        slint::platform::set_platform(Box::new(TestPlatform(window))).unwrap();
-        App::new().unwrap()
+        slint::platform::set_platform(Box::new(TestPlatform(window.clone()))).unwrap();
+        (App::new().unwrap(), window)
     }
 
     fn reply(c: &mut Controller, ui: &App, wire: &Wire, id: &str, result: Option<Value>) {
@@ -216,6 +296,275 @@ mod tests {
     fn item(id:&str,state:&str)->Value {
         json!({"id":id,"name":"Achievement","description":"Do it","state":state,
             "secret":false,"revoked":false,"gamerscore":5,"progress":null,"unlockedAt":null})
+    }
+
+    #[test]
+    fn store_access_renews_visible_game_before_expiry_without_retargeting_accept() {
+        use slint::Model;
+        let ui = test_scene();
+        let (wire, frames) = Wire::capturing_for_tests();
+        let mut c = Controller::new(Lang::new("en"));
+        c.implemented.extend(["account-library", "store-access", "install-plan", "start-install"].map(str::to_owned));
+        c.page = "store".into();
+        c.pad_mode = true;
+        c.apply_snapshot(&ui, &json!({"auth":{"stored":true,"username":"A"},"settings":{"market":"CZ","firstRunCompleted":true},"credentialStore":{"provider":"portable"}}));
+        let id = "AAA000000001";
+        let other = "AAA000000002";
+        let catalog = |support: &str| Json::from_value(&json!({"products":[{"productId":id,"installability":support}]}));
+        c.store.search = Some(catalog("supported"));
+        c.store_art_rows = (0, 0);
+        c.paint(&ui);
+        let card = || ui.get_store_rows().row_data(0).unwrap().cards.row_data(0).unwrap();
+        let answer = |c: &mut Controller, products: Value, ttl: i64| {
+            let request: Value = serde_json::from_slice(&frames.try_recv().expect("expected Store renewal")[4..]).unwrap();
+            assert_eq!(request["method"], "store-access");
+            reply(c, &ui, &wire, request["id"].as_str().unwrap(), Some(json!({"account":"A","configuredMarket":"CZ",
+                "expiresAtMs":chrono::Utc::now().timestamp_millis()+ttl,"accessByProductId":products})));
+        };
+        assert!(!card().install_action);
+        c.focused = card().action_id;
+        c.advance_store_access(&ui, &wire);
+        answer(&mut c, json!({(id):"owned"}), 10_000);
+        assert!(card().install_action);
+        assert_eq!(c.focused, card().focus_id);
+        c.focused = card().action_id;
+        c.store_access_attempts.clear(); // simulate elapsed request cooldown
+        c.page = "downloads".into();
+        assert!(c.visible_store_products(&ui).is_empty());
+        c.page = "store".into();
+        c.store_art_rows = (5, 6);
+        c.advance_store_access(&ui, &wire);
+        assert!(frames.try_recv().is_err());
+        c.store_art_rows = (0, 0);
+        c.paint(&ui);
+        c.advance_store_access(&ui, &wire);
+        let request: Value = serde_json::from_slice(&frames.try_recv().expect("renew before expiry")[4..]).unwrap();
+        reply(&mut c, &ui, &wire, request["id"].as_str().unwrap(), None);
+        assert!(card().install_action, "an error alone does not revoke a still-valid grant");
+        c.store_access_attempts.clear();
+        c.advance_store_access(&ui, &wire);
+        assert!(card().install_action);
+        let before = ui.get_store_rows().row_data(0).unwrap().cards;
+        answer(&mut c, json!({(id):"owned"}), 60_000);
+        assert!(std::ptr::eq(before.as_any(), ui.get_store_rows().row_data(0).unwrap().cards.as_any()));
+        assert!(card().install_action);
+        assert_eq!(c.focused, card().action_id);
+        c.request_store_access(&ui, &wire, &[other.into()]);
+        answer(&mut c, json!({(other):"gamepass"}), 10_000);
+        assert!(card().install_action);
+        assert!(c.store_access[id].number("expiresAtMs") > c.store_access[other].number("expiresAtMs"));
+        c.store_access.get_mut(other).unwrap().set("expiresAtMs", Some(Json::Number(1.0)));
+        assert!(c.expire_store_access(&ui));
+        assert!(card().install_action && c.product_access(other).is_none());
+        assert_eq!(c.focused, card().action_id);
+        for state in ["unknown", "unsupported"] {
+            c.store.search = Some(catalog(state));
+            c.paint(&ui);
+            assert!(!card().install_action);
+        }
+        c.store.search = Some(catalog("supported"));
+        c.paint(&ui);
+        assert!(card().install_action);
+        c.store_access_batch = vec![id.into()];
+        for base in ["AAA000000003", "AAA000000004"] {
+            c.focused = card().action_id;
+            let before = ui.get_store_rows().row_data(0).unwrap().cards;
+            c.merge_store_access(&json!({"account":"A","configuredMarket":"CZ","expiresAtMs":chrono::Utc::now().timestamp_millis()+60_000,
+                "accessByProductId":{},"subscriptionBaseByOffer":{(id):base}}));
+            c.paint(&ui);
+            assert!(!std::ptr::eq(before.as_any(), ui.get_store_rows().row_data(0).unwrap().cards.as_any()));
+            assert!(card().install_action && card().action_target == base);
+            assert_eq!(c.focused, card().focus_id);
+        }
+        c.focused = card().action_id;
+        c.merge_store_access(&json!({"account":"A","configuredMarket":"CZ","expiresAtMs":chrono::Utc::now().timestamp_millis()+60_000,"accessByProductId":{}}));
+        c.paint(&ui);
+        assert!(!card().install_action);
+        assert_eq!(c.focused, card().focus_id);
+        c.store_access_attempts.clear();
+        c.request_store_access(&ui, &wire, &[id.into()]);
+        for user in ["B", "A"] {
+            c.apply_snapshot(&ui, &json!({"auth":{"stored":true,"username":user},"settings":{"market":"CZ","firstRunCompleted":true},"credentialStore":{"provider":"portable"}}));
+        }
+        answer(&mut c, json!({(id):"owned"}), 60_000);
+        assert!(c.product_access(id).is_none(), "delayed pre-switch reply must not restore access");
+    }
+
+    #[test]
+    fn store_access_recent_collection_renews_on_reentry_and_expires_without_reply() {
+        use slint::Model;
+        let ui = test_scene();
+        let (wire, frames) = Wire::capturing_for_tests();
+        let mut c = Controller::new(Lang::new("en"));
+        c.implemented.extend(["account-library", "store-access", "install-plan", "start-install"].map(str::to_owned));
+        c.apply_snapshot(&ui, &json!({"auth":{"stored":true,"username":"A"},"settings":{"market":"CZ","firstRunCompleted":true},"credentialStore":{"provider":"portable"}}));
+        let id = "AAA000000001";
+        c.gamepass.shelf = Some(Json::from_value(&json!({"products":[{"productId":id,"installability":"supported","includedWith":"Game Pass"}]})));
+        let open = |c: &mut Controller| c.intent(&ui, &wire, "fixture", &crate::domain::connection::Connection::Ready, "home-gamepass-all", "", "");
+        open(&mut c);
+        assert!(c.recent_collection_open);
+        let card = || ui.get_store_rows().row_data(0).unwrap().cards.row_data(0).unwrap();
+        assert!(!card().install_action);
+        let verify = |c: &mut Controller, ttl: i64| {
+            let request: Value = serde_json::from_slice(&frames.try_recv().unwrap()[4..]).unwrap();
+            assert_eq!(request["method"], "store-access");
+            assert_eq!(request["args"], json!([[id]]));
+            reply(c, &ui, &wire, request["id"].as_str().unwrap(), Some(json!({"account":"A","configuredMarket":"CZ",
+                "expiresAtMs":chrono::Utc::now().timestamp_millis()+ttl,"accessByProductId":{(id):"gamepass"}})));
+        };
+        c.store_art_rows = (0, 0);
+        c.advance_store_access(&ui, &wire);
+        verify(&mut c, 10_000);
+        assert!(card().install_action);
+        c.store_access_attempts.clear();
+        c.store_art_rows = (3, 5);
+        c.advance_store_access(&ui, &wire);
+        assert!(frames.try_recv().is_err());
+        c.navigate(&ui, "home");
+        open(&mut c);
+        c.store_art_rows = (0, 0);
+        c.advance_store_access(&ui, &wire);
+        assert!(card().install_action);
+        verify(&mut c, 60_000);
+        assert!(card().install_action && card().product_id == id);
+        c.store_access.get_mut(id).unwrap().set("expiresAtMs", Some(Json::Number(1.0)));
+        assert!(c.expire_store_access(&ui));
+        assert!(!card().install_action && card().action == "Store page");
+    }
+
+    #[test]
+    fn store_access_held_pointer_cannot_switch_install_target() {
+        use slint::{ComponentHandle, LogicalPosition, PhysicalSize, Rgb8Pixel, platform::WindowEvent};
+        use std::{cell::Cell, rc::Rc};
+        let (ui, window) = test_window();
+        window.set_size(PhysicalSize::new(1520, 960));
+        ui.show().unwrap();
+        let position = Rc::new(Cell::new(None));
+        let out = position.clone();
+        ui.global::<crate::generated::Focus>().on_publish(move |_, id, _, x, y, w, h, on| {
+            if on && id == 3400 { out.set(Some(LogicalPosition::new(x+w/2., y+h/2.))); }
+        });
+        let clicks = Rc::new(Cell::new(0));
+        let out = clicks.clone();
+        ui.on_intent(move |action, _, _| if action == "store-action" { out.set(out.get()+1); });
+        let mut c = Controller::new(Lang::new("en"));
+        c.implemented.extend(["account-library", "store-access", "install-plan", "start-install"].map(str::to_owned));
+        c.page = "store".into();
+        c.apply_snapshot(&ui, &json!({"auth":{"stored":true,"username":"A"},"settings":{"market":"CZ","firstRunCompleted":true},"credentialStore":{"provider":"portable"}}));
+        let id = "AAA000000001";
+        c.store.search = Some(Json::from_value(&json!({"products":[{"productId":id,"title":"Test","installability":"supported"}]})));
+        c.store_access_batch = vec![id.into()];
+        let paint = |c: &mut Controller, base: &str| {
+            c.merge_store_access(&json!({"account":"A","configuredMarket":"CZ","expiresAtMs":chrono::Utc::now().timestamp_millis()+60_000,
+                "accessByProductId":{},"subscriptionBaseByOffer":{(id):base}}));
+            c.paint(&ui);
+            let mut pixels = vec![Rgb8Pixel::default(); 1520*960];
+            for _ in 0..3 {
+                slint::platform::update_timers_and_animations();
+                window.draw_if_needed(|r| { r.render(&mut pixels, 1520); });
+            }
+        };
+        paint(&mut c, "AAA000000002");
+        for base in ["AAA000000002", "AAA000000003"] {
+            let position = position.get().unwrap();
+            let button = slint::platform::PointerEventButton::Left;
+            ui.window().dispatch_event(WindowEvent::PointerMoved { position });
+            ui.window().dispatch_event(WindowEvent::PointerPressed { position, button });
+            paint(&mut c, base);
+            ui.window().dispatch_event(WindowEvent::PointerReleased { position, button });
+            assert_eq!(clicks.get(), 1, "only the unchanged target may receive the click");
+        }
+    }
+
+    #[test]
+    fn store_access_expiry_blocks_only_the_expired_click_and_busy_releases_focus() {
+        use slint::Model;
+        let ui = test_scene();
+        let (wire, frames) = Wire::capturing_for_tests();
+        let mut c = Controller::new(Lang::new("en"));
+        c.implemented.extend(["account-library", "store-access", "install-plan", "start-install"].map(str::to_owned));
+        c.page = "store".into();
+        c.pad_mode = true;
+        c.apply_snapshot(&ui, &json!({"auth":{"stored":true,"username":"A"},"settings":{"market":"CZ","firstRunCompleted":true},"credentialStore":{"provider":"portable"}}));
+        let id = "AAA000000001";
+        let other = "AAA000000002";
+        let proof = |product: &str, at: i64| Json::from_value(&json!({"account":"A","configuredMarket":"CZ","expiresAtMs":at,"accessByProductId":{(product):"owned"}}));
+        let current = chrono::Utc::now().timestamp_millis() + 60_000;
+        c.store.browse = Some(Json::from_value(&json!({"products":[{"productId":id,"installability":"supported"}]})));
+        let card = || ui.get_store_rows().row_data(0).unwrap().cards.row_data(0).unwrap();
+        c.store_access.insert(id.into(), proof(id, current));
+        c.paint(&ui);
+        assert!(card().install_action && card().action_enabled);
+        c.focused = card().action_id;
+        c.store_access.insert(id.into(), proof(id, 1));
+        c.store_action(&ui, &wire, id);
+        assert!(!card().install_action && frames.try_recv().is_err());
+        assert_eq!(c.focused, card().focus_id);
+        c.store_access.insert(id.into(), proof(id, current));
+        c.paint(&ui);
+        c.focused = card().action_id;
+        c.store_access.insert(other.into(), proof(other, 1));
+        c.store_action(&ui, &wire, id);
+        let request: Value = serde_json::from_slice(&frames.try_recv().unwrap()[4..]).unwrap();
+        assert_eq!(request["method"], "install-plan");
+        assert!(card().install_action && card().busy);
+        assert_eq!(c.focused, card().focus_id);
+        assert!(frames.try_recv().is_err());
+    }
+
+    #[test]
+    fn batched_scope_reconciles_grants_detail_store_and_queue() {
+        use slint::Model;
+        let ui=test_scene();
+        let mut c=Controller::new(Lang::new("en"));
+        c.implemented.extend(["account-library","install-plan","start-install"].map(str::to_owned));
+        let snapshot=|user:&str|json!({"auth":{"stored":true,"username":user},"settings":{"market":"CZ","firstRunCompleted":true},"credentialStore":{"provider":"portable"}});
+        c.apply_snapshot(&ui,&snapshot("A"));
+        c.library.loaded_identity=c.library_identity();
+        let first=Json::from_value(&json!({"products":[
+            {"productId":"AAA000000001","access":"gamepass","installability":"supported"},
+            {"productId":"AAA000000002","access":"owned","installability":"supported"},
+            {"productId":"AAA000000003","access":"bundle","libraryBundleSources":["gone"],"installability":"supported"},
+            {"productId":"AAA000000004","access":"bundle","libraryBundleSources":["gone"],"installability":"supported"}]}));
+        c.library.page=Some(std::rc::Rc::new(first.clone()));
+        c.detail.open=true;c.detail.kind="catalog".into();c.detail.back_to="library".into();c.detail.product_id="AAA000000001".into();
+        assert!(c.can_install_detail());
+        let mut second=Json::from_value(&json!({"products":[{"productId":"AAA000000003","access":"bundle","libraryBundleSources":["parent"],"installability":"supported"}],
+            "accessByProductId":{"AAA000000001":"gamepass","AAA000000002":"owned","gone":"owned","parent":"owned"}}));
+        append_products(&mut second,Some(first));assert_eq!(second.items("products").len(),4);
+        let mut third=Json::from_value(&json!({"products":[],"accessByProductId":{"AAA000000002":"owned","parent":"owned"}}));
+        append_products(&mut third,Some(second));c.library.page=Some(std::rc::Rc::new(third));
+        assert!(!c.can_install_detail() && c.library_product("AAA000000004").is_none());
+        for id in ["AAA000000002","AAA000000003"] {c.detail.product_id=id.into();assert!(c.can_install_detail());}
+        let mut fourth=Json::from_value(&json!({"products":[],"accessByProductId":{"AAA000000002":"owned"}}));
+        append_products(&mut fourth,c.library.page.take().map(std::rc::Rc::unwrap_or_clone));
+        c.library.page=Some(std::rc::Rc::new(fourth));assert!(!c.can_install_detail());
+        c.detail.product_id="AAA000000002".into();assert!(c.can_install_detail());
+        c.detail.close();c.apply_snapshot_frame(&ui,&snapshot("B"),false);c.apply_snapshot(&ui,&snapshot("A"));
+        assert!(c.library.page.is_none());
+        c.page="store".into();c.store.search=Some(Json::from_value(&json!({"products":[{"productId":"AAA000000001","installability":"supported"}]})));
+        let grant=|at:i64|Json::from_value(&json!({"account":"A","configuredMarket":"CZ","expiresAtMs":at,"accessByProductId":{"AAA000000001":"owned"}}));
+        c.store_access.insert("AAA000000001".into(),grant(chrono::Utc::now().timestamp_millis()+60000));c.paint(&ui);
+        let install=||ui.get_store_rows().row_data(0).unwrap().cards.row_data(0).unwrap().install_action;
+        assert!(install());c.store_access.insert("AAA000000001".into(),grant(1));assert!(c.expire_store_access(&ui));assert!(!install());
+        c.page="downloads".into();let mut data=snapshot("A");data["downloads"]=json!([{"id":"live","title":"Transfer","status":"running","kind":"install"}]);
+        c.apply_snapshot(&ui,&data);assert_eq!(ui.get_queue_rows().row_count(),1);
+        c.queue_visible.insert("d:live".into());c.apply_snapshot(&ui,&snapshot("A"));assert!(c.queue_visible.is_empty());
+    }
+
+    #[test]
+    fn background_feed_restores_only_before_live_result_in_current_epoch() {
+        let ui=test_scene();let (_root,profile)=crate::surface_cache::test_profile();
+        let mut c=Controller::new(Lang::new("en"));c.set_notification_store(&profile);
+        c.apply_snapshot(&ui,&json!({"settings":{"market":"CZ","firstRunCompleted":true}}));
+        let page=json!({"market":"CZ","products":[{"productId":"AAA000000001","title":"cached","installability":"supported"}]});
+        c.remember_home_feed(0,"CZ",&page);c.background_cache();
+        let read=|c:&mut Controller| {c.restore_home_feeds();c.cache_reader.as_ref().unwrap().ready.recv_timeout(Duration::from_secs(3)).unwrap()};
+        let stale=read(&mut c);c.feed_epoch+=1;assert!(!stale(&mut c));
+        assert!(read(&mut c)(&mut c));assert!(c.store.featured.is_some());
+        let late=read(&mut c);c.seed_featured(Json::from_value(&json!({"products":[]})));assert!(!late(&mut c));
+        assert!(c.store.featured.as_ref().unwrap().items("products").is_empty());
+        c.notifications.flush_writes();
     }
 
     #[test]
@@ -508,5 +857,11 @@ mod tests {
         let cached = public_page(&feed,"CZ").unwrap();
         assert_eq!(cached["products"][0], json!({"productId":"AAA000000001","title":"Public title","publisher":"Fixture"}));
         assert!(public_page(&feed,"US").is_none());
+        let mut excluded = feed;
+        excluded["products"][0]["installability"] = json!("unsupported");
+        let warm = public_page(&excluded,"CZ").unwrap();
+        let restored = public_page(&warm,"CZ").unwrap();
+        assert_eq!(restored["products"][0]["skipChartPreview"], true);
+        assert!(restored["products"][0].get("installability").is_none());
     }
 }

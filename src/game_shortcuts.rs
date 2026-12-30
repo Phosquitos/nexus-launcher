@@ -499,11 +499,13 @@ impl Shortcuts {
             "No free shortcut filename could be found for this game.",
         ))
     }
-    pub fn steam_desktop(
-        &self,
-        game: Option<&Value>,
-        png: Option<&[u8]>,
-    ) -> io::Result<(Launch, PathBuf)> {
+    #[cfg(test)]
+    pub(crate) fn fixture_entry(profile: &Path) -> io::Result<Self> {
+        Self::new(profile, &std::env::current_exe()?)
+    }
+    // Matching uses only executable and options. Do not initialize scripts,
+    // publish a desktop file or touch icons while choosing a destination.
+    pub fn steam_launch(&self, game: Option<&Value>) -> io::Result<Launch> {
         let id = match game {
             Some(game) => Some(
                 game["id"]
@@ -513,8 +515,6 @@ impl Shortcuts {
             ),
             None => None,
         };
-        let _lock = self.lock()?;
-        self.initialize()?;
         let entry = self.root.join(if id.is_some() {
             "launch-game"
         } else {
@@ -534,14 +534,26 @@ impl Shortcuts {
                 .transpose()?
                 .unwrap_or_default()
         );
-        let launch = Launch {
+        Ok(Launch {
             title: title.trim().to_owned(),
             executable: steam_argument("/bin/sh")?,
             options,
             directory: self.root.clone(),
             identity: format!("{}:{}", self.profile_id, id.unwrap_or("launcher")),
-            icon: self.icon(id, png)?.to_str().ok_or_else(bad)?.to_owned(),
-        };
+            icon: String::new(),
+        })
+    }
+    pub fn steam_desktop(
+        &self,
+        game: Option<&Value>,
+        png: Option<&[u8]>,
+    ) -> io::Result<(Launch, PathBuf)> {
+        let mut launch = self.steam_launch(game)?;
+        let id = game.and_then(|g| g["id"].as_str());
+        let entry = self.root.join(if id.is_some() { "launch-game" } else { "launch-nexus" });
+        let _lock = self.lock()?;
+        self.initialize()?;
+        launch.icon = self.icon(id, png)?.to_str().ok_or_else(bad)?.to_owned();
         let directory = self.root.join("steam");
         private_directory(&directory, true)?;
         let path = directory.join(format!("{}.desktop", id.unwrap_or("launcher")));
@@ -660,7 +672,11 @@ mod tests {
         assert_eq!(again, target);
         assert_eq!(fs::read_to_string(&wrapper).unwrap(), wrapper_text);
         assert_eq!(fs::read_to_string(&target).unwrap(), entry_text);
+        let preview = shortcuts.steam_launch(Some(&game)).unwrap();
+        assert!(!profile.join("shortcuts/steam").exists());
         let (launch, steam) = shortcuts.steam_desktop(Some(&game), None).unwrap();
+        assert_eq!(preview.executable, launch.executable);
+        assert_eq!(preview.options, launch.options);
         assert_eq!(launch.executable, "\"/bin/sh\"");
         assert!(launch.options.contains("0123456789abcdef"));
         assert!(steam.is_file());

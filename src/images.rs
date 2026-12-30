@@ -171,6 +171,21 @@ impl Artwork {
         }
         self.deferred=false;
     }
+    /// Reclaim pending capacity on a fast scroll. Do not interrupt workers,
+    /// discard results, evict ready textures or touch the priority queue.
+    pub(crate) fn release_waiting_thumbs(&mut self, departed: &std::collections::HashSet<&str>) {
+        if self.outstanding == 0 || departed.is_empty() { return; }
+        let mut state = self.requests.state.lock().unwrap();
+        state.0.retain(|request| {
+            if !request.url.strip_prefix("nexus-thumb:").is_some_and(|url| departed.contains(url)) { return true; }
+            self.entries.remove(&request.url);
+            self.outstanding -= 1;
+            // A sidebar or popup may also need the same URL. Re-evaluate
+            // all consumers on the next completion, including a failure.
+            self.deferred = true;
+            false
+        });
+    }
     pub(crate) fn request_recent(&mut self,url:&str)->Option<Image> {self.request_inner(url,true,false)}
     pub(crate) fn request_shelf(&mut self,url:&str)->Option<Image> {self.request_inner(url,false,true)}
     pub(crate) fn request_gallery(&mut self, url: &str, full: bool) -> Option<Image> {
@@ -218,7 +233,12 @@ impl Artwork {
     pub fn poll(&mut self) -> bool {
         let mut completed = false;
         let mut changed = false;
+        let start = Instant::now();
+        let mut copied = 0u64;
         for _ in 0..16 {
+            // Never strand a single oversized hero. Yield before starting the
+            // next upload after ~1 megapixel or 2 ms of UI work.
+            if completed && (copied >= 1024*1024 || start.elapsed() >= Duration::from_millis(2)) {break;}
             match self.results.try_recv() {
                 Ok((url, outcome)) => {
                     if outcome.is_err() {
@@ -243,11 +263,15 @@ impl Artwork {
                             changed = true;
                             self.order.push((url.clone(), cost));
                             self.total_pixels += cost;
+                            copied += cost;
                             self.entries
                                 .insert(url, State::Ready(Image::from_rgba8(buffer)));
                             self.enforce_lru();
                         }
                         Err(()) => {
+                            // A failed thumbnail can expose a different, usable
+                            // source even when no work was deferred.
+                            changed |= url.starts_with("nexus-thumb:");
                             self.entries
                                 .insert(url, State::Failed { at: Instant::now() });
                             self.prune_failures();
@@ -259,6 +283,10 @@ impl Artwork {
         }
         let freed_slot = completed && std::mem::take(&mut self.deferred);
         changed || freed_slot
+    }
+
+    pub(crate) fn failed(&self, key: &str) -> bool {
+        matches!(self.entries.get(key), Some(State::Failed { .. }))
     }
 
     /// Texture for a URL without queuing a fetch (used by paints that only
@@ -678,15 +706,27 @@ fn load_source(url: &str) -> Result<(u32, u32, Vec<u8>), ()> {
     load_source_with_timeout(url, FETCH_TIMEOUT)
 }
 
+/// Only read the same full-resolution surface the detail view would use.
+/// Do not promote shelf thumbnails or write new entries during export.
+pub(crate) fn cached_shortcut_pixels(profile: &std::path::Path, url: &str) -> Option<Pixels> {
+    if !warm_art_url(url) { return None; }
+    cached_pixels(profile, "art", url, 24, TEXTURE_EDGE, || Err(())).ok().map(Arc::unwrap_or_clone)
+}
+
 /// Explicit shortcut preparation reuses the public-CDN and memory limits.
-pub(crate) fn shortcut_pixels(url: &str) -> Option<(u32, u32, Vec<u8>)> {
-    if url.starts_with("data:image/png;base64,") || url.starts_with("data:image/jpeg;base64,")
-        || (url.len() <= 4096 && is_allowed(url)) {
-        load_source_with_timeout(url, Duration::from_secs(5)).ok()
-    } else { None }
+pub(crate) fn shortcut_pixels(url: &str, deadline: Instant) -> Option<Pixels> {
+    if url.starts_with("data:image/png;base64,") || url.starts_with("data:image/jpeg;base64,") {
+        return decode_data_url(url.strip_prefix("data:")?).ok();
+    }
+    if url.len() > 4096 || !is_allowed(url) { return None; }
+    load_source_until(url, deadline.checked_duration_since(Instant::now())?, Some(deadline)).ok()
 }
 
 fn load_source_with_timeout(url: &str, timeout: Duration) -> Result<(u32, u32, Vec<u8>), ()> {
+    load_source_until(url, timeout, None)
+}
+
+fn load_source_until(url: &str, timeout: Duration, deadline: Option<Instant>) -> Result<Pixels, ()> {
     if let Some(payload) = url.strip_prefix("data:") {
         return decode_data_url(payload);
     }
@@ -718,7 +758,12 @@ fn load_source_with_timeout(url: &str, timeout: Duration) -> Result<(u32, u32, V
         if !is_allowed(current.as_str()) {
             return Err(());
         }
-        response = agent.get(current.as_str()).call().map_err(|_| ())?;
+        let request = agent.get(current.as_str());
+        let request = match deadline {
+            Some(end) => request.config().timeout_global(Some(end.checked_duration_since(Instant::now()).ok_or(())?)).build(),
+            None => request,
+        };
+        response = request.call().map_err(|_| ())?;
     }
     if response.status().as_u16() != 200 {
         return Err(());
@@ -902,6 +947,23 @@ mod tests {
         let result=cached_pixels(full.recent_profile.as_deref().unwrap(),"art",url,24,TEXTURE_EDGE,||Ok(Arc::new((4,1,vec![0;16])))).unwrap();
         assert_eq!(result.0,4);
         assert_eq!(cached_pixels(&profile,"shelf-art",url,64,384,||panic!("must hit disk")).unwrap().0,2);
+    }
+
+    #[test]
+    fn fast_scroll_reclaims_only_waiting_thumbnails() {
+        let requests=Arc::new(PendingArt::default());
+        let (_sender,results)=mpsc::channel();
+        let mut cache=Artwork{entries:HashMap::new(),outstanding:0,deferred:false,priority:Arc::new(PendingArt::default()),profile:None,requests:requests.clone(),results,order:Vec::new(),total_pixels:0,slots:HashMap::new(),slot_order:VecDeque::new()};
+        for i in 0..MAX_PENDING { cache.request_shelf(&format!("nexus-thumb:{i}")); }
+        let active=requests.next().unwrap();
+        cache.request_shelf("nexus-thumb:next");
+        assert!(!cache.entries.contains_key("nexus-thumb:next"));
+        cache.release_waiting_thumbs(&["0", "1", "2"].into_iter().collect());
+        cache.request_shelf("nexus-thumb:next");
+        assert!(cache.entries.contains_key(&active.url));
+        assert!(cache.entries.contains_key("nexus-thumb:next"));
+        assert_eq!(requests.next().unwrap().url,"nexus-thumb:3");
+        assert_eq!(cache.outstanding,MAX_PENDING-1);
     }
 
     #[test]

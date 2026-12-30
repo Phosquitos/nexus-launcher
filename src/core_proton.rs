@@ -237,6 +237,13 @@ fn has_existing_location(context: &Context) -> io::Result<bool> {
     Ok(false)
 }
 
+pub(crate) fn launch_title_prefix(profile:&Path,context:&Context,game:&Value,view:&Value)->io::Result<Option<Context>> {
+    if context.identity != Identity::Game || has_existing_location(context)? {return Ok(None);}
+    // Only first-time name allocation needs the whole collision namespace.
+    if view.get("downloads").is_some() {return title_prefix(context,game,view);}
+    title_prefix(context,game,&crate::core::snapshot(profile)?)
+}
+
 pub(crate) fn title_prefix(context: &Context, game: &Value, snapshot: &Value) -> io::Result<Option<Context>> {
     if context.identity != Identity::Game || has_existing_location(context)? { return Ok(None); }
     let Some(title) = game["title"].as_str().filter(|title| !title.trim().is_empty()) else { return Ok(None); };
@@ -352,7 +359,11 @@ fn bind(context: &Context, compat: &File) -> io::Result<()> {
     file.sync_all()?;
     compat.sync_all()
 }
+#[cfg(test)]
+thread_local! {static REBASE_COUNT:std::cell::Cell<usize>=const {std::cell::Cell::new(0)};}
 fn rebase(prefix: &File, runtime: &crate::core_runtime::Resolved, compat: &File) -> io::Result<()> {
+    #[cfg(test)]
+    REBASE_COUNT.with(|count|count.set(count.get()+1));
     let uid=prefix.metadata()?.uid();
     let mount=crate::core_install_state::evidence::mount_id(prefix)?;
     fn walk(
@@ -501,9 +512,16 @@ fn stage(context: &Context, prefix: &File, metadata: &Value) -> io::Result<()> {
     let components = metadata["componentsByArch"]
         .get("x86_64-windows")
         .unwrap_or(&metadata["components"]);
+    if names.is_empty() {return Ok(());}
+    let owner = fs::metadata("/proc/self")?.uid();
+    let prefix_meta = prefix.metadata()?;
+    if prefix_meta.uid() != owner || prefix_meta.mode() & 0o077 != 0 {
+        return Err(fail());
+    }
+    let system = descend_game_data(prefix.try_clone()?, Path::new("drive_c/windows/system32"), owner)?;
     let mut verified = Vec::new();
     let mut total = 0;
-    // Validate the complete declared set before replacing any prefix entry.
+    // Validate every replacement before writing the first changed module.
     for (name, library) in names {
         let bytes = read(
             &root
@@ -514,34 +532,17 @@ fn stage(context: &Context, prefix: &File, metadata: &Value) -> io::Result<()> {
             128 * 1024 * 1024,
         )?;
         total += bytes.len();
-        if total > 512 * 1024 * 1024
-            || components[name].as_str() != Some(format!("{:x}", Sha256::digest(&bytes)).as_str())
+        if total > 512 * 1024 * 1024 {return Err(fail());}
+        if read(&beneath(&system).join(name), 128 * 1024 * 1024).ok().as_deref()==Some(bytes.as_slice()) {
+            continue;
+        }
+        if components[name].as_str() != Some(format!("{:x}", Sha256::digest(&bytes)).as_str())
         {
             return Err(invalid("A shared runtime prerequisite failed its component checksum. Prefix modules were not replaced."));
         }
         verified.push((name, bytes));
     }
-    if verified.is_empty() {
-        return Ok(());
-    }
-    let owner = fs::metadata("/proc/self")?.uid();
-    let prefix_meta = prefix.metadata()?;
-    if prefix_meta.uid() != owner || prefix_meta.mode() & 0o077 != 0 {
-        return Err(fail());
-    }
-    let system = descend_game_data(
-        prefix.try_clone()?,
-        Path::new("drive_c/windows/system32"),
-        owner,
-    )?;
     for (name, bytes) in verified {
-        if read(&beneath(&system).join(name), 128 * 1024 * 1024)
-            .ok()
-            .as_deref()
-            == Some(bytes.as_slice())
-        {
-            continue;
-        }
         let mut temporary = tempfile::NamedTempFile::new_in(beneath(&system))?;
         temporary
             .as_file()
@@ -792,7 +793,8 @@ pub(crate) fn prepare(
     private(&prefix, owner)?;
 
     rebase(&prefix, &context.runtime, &compat)?;
-    if missing(&context.paths.compatibility.join("pfx")) {
+    let bootstrap=missing(&context.paths.compatibility.join("pfx"));
+    if bootstrap {
         let mut command = Command::new(context.runtime.root.join("proton"));
         command
             .env_clear()
@@ -844,7 +846,8 @@ pub(crate) fn prepare(
     }
     private(&compat, owner)?;
     private(&prefix, owner)?;
-    rebase(&prefix, &context.runtime, &compat)?;
+    // Only bootstrap can have generated additional links since the first pass.
+    if bootstrap {rebase(&prefix, &context.runtime, &compat)?;}
     cancelled(cancel)?;
     stage(context, &prefix, &metadata)?;
     Ok(Prepared {
@@ -1018,7 +1021,9 @@ mod tests {
         .unwrap();
         drop(guard);
         fs::set_permissions(&data, Permissions::from_mode(0o775)).unwrap();
+        REBASE_COUNT.with(|count|count.set(0));
         drop(prepare(&context, test.path(), &[], &std::sync::atomic::AtomicBool::new(false), None).unwrap());
+        REBASE_COUNT.with(|count|assert_eq!(count.get(),1));
         assert_eq!(fs::metadata(&data).unwrap().mode() & 0o777, 0o775);
         assert_eq!(fs::read(&save).unwrap(), saved);
         assert_eq!(fs::read(system.join("libnghttp2.dll")).unwrap(), component);

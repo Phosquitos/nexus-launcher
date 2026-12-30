@@ -8,6 +8,53 @@ const CID: &str = "74191251-9159-496a-a091-474de4b86c27";
 const MARKER: &str = ".nexus-update-incomplete-v1";
 const INSTALL_ACCOUNT: &str = "original-installer@example.invalid";
 
+#[test]
+fn update_admission_checks_visibility_and_hidden_overlaps() {
+    let f = Fixture::with_receipt(true, false);
+    let id = f.game["id"].as_str().unwrap();
+    let capture = || capture_target(&f.profile, id, ID, None);
+    assert_eq!(capture().unwrap()["destination"], f.game["path"]);
+    crate::core_game_visibility::hide_deleted_import(&f.dir, f.uid, &f.game, id).unwrap();
+    assert!(capture().is_err());
+
+    let f = Fixture::with_receipt(false, false);
+    let child = f.path.join("other");
+    fs::create_dir(&child).unwrap();
+    fs::write(child.join("MicrosoftGame.config"), manifest("1.0.0.0")).unwrap();
+    fs::write(child.join("Game.exe"), b"MZ inert child").unwrap();
+    let other = crate::core_import::inspect(&child).unwrap();
+    crate::core_import::save(&f.dir, &json!({"games":[other]})).unwrap();
+    crate::core_game_visibility::hide_deleted_import(&f.dir, f.uid, &other, other["id"].as_str().unwrap()).unwrap();
+    assert_eq!(crate::core::snapshot(&f.profile).unwrap()["games"].as_array().unwrap().len(), 1);
+    let err = capture_target(&f.profile, f.game["id"].as_str().unwrap(), ID, None).unwrap_err();
+    assert!(err.to_string().contains("overlaps"), "{err}");
+}
+
+#[test]
+#[ignore = "synthetic preflight timing; no account or backend"]
+fn update_admission_benchmark() {
+    let f = Fixture::with_receipt(true, false);
+    let mut games = vec![f.game.clone()];
+    for i in 0..63 {
+        let path = f.path.with_file_name(format!("sibling-{i}"));
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("MicrosoftGame.config"), manifest("1.0.0.0")).unwrap();
+        fs::write(path.join("Game.exe"), b"MZ inert sibling").unwrap();
+        games.push(crate::core_import::inspect(&path).unwrap());
+    }
+    crate::core_import::save(&f.dir, &json!({"games":games})).unwrap();
+    assert_eq!(crate::core::snapshot(&f.profile).unwrap()["games"].as_array().unwrap().len(), 64);
+    let mut times = Vec::new();
+    for _ in 0..13 {
+        let start = std::time::Instant::now();
+        let binding = capture_target(&f.profile, f.game["id"].as_str().unwrap(), ID, None).unwrap();
+        times.push(start.elapsed().as_micros());
+        assert_eq!(binding["destination"], f.game["path"]);
+    }
+    times.sort_unstable();
+    eprintln!("admission 64 games median={} us samples={times:?}", times[6]);
+}
+
 fn manifest(version: &str) -> String {
     format!(
         r#"<Game><Identity Name="Fixture.Package" Version="{version}"/><StoreId>{BASE}</StoreId><ExecutableList><Executable Name="Game.exe" TargetDeviceFamily="PC"/></ExecutableList></Game>"#
@@ -251,6 +298,8 @@ fn waiting_update_restores_cancels_and_refuses_a_replaced_installation() {
     let mut queue=waiting::Waiting::restore(&f.profile);
     rows.clear();queue.project(&mut rows);
     assert_eq!(rows.len(),1);assert_eq!(rows[0]["id"],id);assert_eq!(rows[0]["status"],"cancelled");
+    assert_eq!(queue.dismiss(None).unwrap(),0,"Downloads clear must keep cancelled updates");
+    assert_eq!(queue.dismiss(Some(id)).unwrap(),1,"Legacy updates retain explicit dismissal");
     let row=queue.enqueue_update(&f.profile,game,"US","original",None,&[]).unwrap();
     let id=row["id"].as_str().unwrap();
     // Keep the previously bound, inert installation at a known sibling path.
@@ -367,4 +416,130 @@ fn update_during_play_rejects_aliased_scratch_files_and_interrupted_sdk_updates(
     fs::write(f.path.join(MARKER),b"{}").unwrap();
     assert!(requires_recovery(&f.path).unwrap());
     assert!(check_play_update_outputs(&f.path,&target,f.uid).is_err());
+}
+
+fn history_review(rows: &[Value], target: Option<&str>) -> String {
+    use crate::{core_queue_history as history, domain::json::Json};
+    let rows: Vec<_> = rows.iter().map(Json::from_value).collect();
+    history::review(&history::updates(rows.iter(), INSTALL_ACCOUNT, target))
+}
+
+#[test]
+fn update_history_revalidates_epochs_accounts_and_retains_pending_and_other_tabs() {
+    use crate::core_queue_history as history;
+    use sha2::Digest;
+    let f = Fixture::new(true); // Pending recovery, never a history target.
+    let mut row = f.binding.clone();
+    row["status"] = json!("completed");
+    let key = format!("{:x}", sha2::Sha256::digest(INSTALL_ACCOUNT.as_bytes()));
+    let foreign = format!("update-{:032x}", 0);
+    for i in 0..18 {
+        let id = format!("update-{i:032x}");
+        row["id"] = json!(id);
+        if i != 0 {
+            row["accountKey"] = json!(key);
+        }
+        save(&f.dir, &id, &row, true).unwrap();
+    }
+    let mut rows = projection(&f.dir, f.uid).unwrap();
+    assert!(!json!(rows).to_string().contains(&key));
+    let download = json!({"kind":"install","id":"unrelated","status":"completed"});
+    rows.push(download.clone());
+    let (other, count) = history::change(&f.profile, &rows, None).unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(other.len(), 19);
+    let legacy = json!({"kind":"update","id":"legacy","status":"cancelled","preTransferHistory":true});
+    rows.push(legacy.clone());
+    let expected = history_review(&rows, None);
+    let clear = |account: &str| history::change_updates(&f.profile, &rows, account, None, &expected);
+    assert!(clear("another").is_err());
+    let storage = f.profile.join("rust-queue-history-v1.json");
+    assert!(!storage.exists());
+    f.dir.try_lock().unwrap();
+    assert!(clear(INSTALL_ACCOUNT).is_err());
+    f.dir.unlock().unwrap();
+    let id = row["id"].as_str().unwrap();
+    save(&f.dir, id, &row, false).unwrap();
+    assert!(clear(INSTALL_ACCOUNT).is_err(), "same bytes, replaced receipt");
+    assert!(!storage.exists());
+    let mut current = projection(&f.dir, f.uid).unwrap();
+    current.extend([download.clone(), legacy.clone()]);
+    assert!(history::change_updates(&f.profile, &current, INSTALL_ACCOUNT, None, &expected).is_err());
+    let current_token = history_review(&current, None);
+    let clear = || history::change_updates(&f.profile, &current, INSTALL_ACCOUNT, None, &current_token);
+    let before = fs::read(f.profile.join(name(id).unwrap())).unwrap();
+    let (kept, count) = clear().unwrap();
+    assert_eq!(count, 17);
+    assert_eq!(kept.len(), 4);
+    assert!(kept.contains(&download) && kept.contains(&legacy));
+    assert!(clear().is_err(), "stale replay is not success");
+    let reopened = crate::core::snapshot(&f.profile).unwrap();
+    let remaining = reopened["downloads"].as_array().unwrap();
+    assert_eq!(remaining.len(), 2);
+    assert!(remaining
+        .iter()
+        .any(|r| r["id"] == foreign && r["status"] == "completed"));
+    assert!(remaining
+        .iter()
+        .any(|r| r["id"] == ID && r["canResumeRecovered"] == true));
+    assert_eq!(before, fs::read(f.profile.join(name(id).unwrap())).unwrap());
+    assert_eq!(fs::read(f.path.join("local.sav")).unwrap(), b"file save");
+    assert_eq!(fs::read(f.path.join("Game.exe")).unwrap(), b"MZ inert old game");
+    // Never replace an unrelated file on a failed history edit.
+    let f = Fixture::with_receipt(true, false);
+    save(&f.dir, id, &row, true).unwrap();
+    let current = projection(&f.dir, f.uid).unwrap();
+    let token = history_review(&current, Some(id));
+    let storage = f.profile.join("rust-queue-history-v1.json");
+    fs::write(&storage, b"unrelated").unwrap();
+    assert!(history::change_updates(&f.profile, &current, INSTALL_ACCOUNT, Some(id), &token).is_err());
+    assert_eq!(fs::read(storage).unwrap(), b"unrelated");
+    assert_eq!(crate::core::snapshot(&f.profile).unwrap()["downloads"], json!(current));
+}
+
+#[test]
+#[ignore = "synthetic preflight timing; no account or backend"]
+fn update_history_benchmark() {
+    let f = Fixture::with_receipt(true, false);
+    let mut games = vec![f.game.clone()];
+    for i in 0..63 {
+        let path = f.path.with_file_name(format!("sibling-{i}"));
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("MicrosoftGame.config"), manifest("1.0.0.0")).unwrap();
+        fs::write(path.join("Game.exe"), b"MZ inert sibling").unwrap();
+        games.push(crate::core_import::inspect(&path).unwrap());
+    }
+    crate::core_import::save(&f.dir, &json!({"games":games})).unwrap();
+    assert_eq!(
+        crate::core::snapshot(&f.profile).unwrap()["games"]
+            .as_array()
+            .unwrap()
+            .len(),
+        64
+    );
+    use sha2::Digest;
+    for i in 0..40 {
+        let mut row = f.binding.clone();
+        let id = format!("update-{i:032x}");
+        row["id"] = json!(id);
+        row["status"] = json!("completed");
+        row["accountKey"] = json!(format!("{:x}", sha2::Sha256::digest(INSTALL_ACCOUNT.as_bytes())));
+        save(&f.dir, &id, &row, true).unwrap();
+    }
+    let mut times = Vec::new();
+    for i in 0..13 {
+        let id = format!("update-{i:032x}");
+        let view = crate::core::snapshot(&f.profile).unwrap();
+        let rows = view["downloads"].as_array().unwrap();
+        assert_eq!(rows.len(), 40 - i);
+        let token = history_review(rows, Some(&id));
+        let start = std::time::Instant::now();
+        let (after, count) =
+            crate::core_queue_history::change_updates(&f.profile, rows, INSTALL_ACCOUNT, Some(&id), &token).unwrap();
+        times.push(start.elapsed().as_micros());
+        assert_eq!(count, 1);
+        assert_eq!(after.len(), 39 - i);
+    }
+    times.sort_unstable();
+    eprintln!("history 64 games 40 updates median={} us samples={times:?}", times[6]);
 }

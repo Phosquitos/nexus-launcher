@@ -529,7 +529,9 @@ impl Waiting {
 
     pub(crate) fn dismiss(&mut self, target: Option<&str>) -> io::Result<usize> {
         let mut next=self.terminal.clone();
-        next.retain(|entry|target.is_some_and(|id|entry.id!=id));
+        // A bulk Downloads edit never touches the Updates tab. Legacy
+        // pre-transfer rows lack an owner, so retain explicit dismissal only.
+        next.retain(|entry|target.map_or(entry.kind=="update", |id|entry.id!=id));
         let count=self.terminal.len()-next.len();
         if count>0 {
             if self.unavailable {return Err(invalid("The saved install queue could not be opened"));}

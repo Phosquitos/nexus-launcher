@@ -27,6 +27,42 @@ export component GameArt inherits Rectangle {
     }
 }
 
+// Slint 1.18 software only supports rectangular clips. Cut the first and
+// last seven rows to a 10px arc, leaving the actual page backdrop visible.
+// Each strip samples the same full-size image without rescaling its crop.
+export component GridCover inherits Rectangle {
+    in property <image> source;
+    in property <bool> loaded;
+    in property <bool> fit;
+    in property <bool> highlighted;
+    private property <length> radius: 10px;
+    x: 0px; y: 0px; height: self.width;
+    background: Tokens.placeholder-background; border-radius: radius;
+    if !loaded: GameArt { border-radius: root.radius; }
+    if loaded: Rectangle {
+        for inset[i] in [7, 5, 3, 2, 1, 0, 1, 2, 3, 5, 7]: Rectangle {
+            private property <length> offset: inset == 1 ? 5px : min(i, 10 - i) * 1px;
+            x: inset * 1px; width: root.width - 2 * self.x; clip: true;
+            height: i == 5 ? max(0px, root.height - 14px) : inset <= 2 ? 2px : 1px;
+            y: i == 5 ? 7px : i < 5 ? offset : root.height - self.height - offset;
+            Image {
+                x: -parent.x; y: -parent.y; width: root.width; height: root.height;
+                source: root.source; image-fit: root.fit ? ImageFit.contain : ImageFit.cover;
+            }
+        }
+    }
+    // Software has no box shadow. Non-overlapping bands form one outward fade.
+    if highlighted: Rectangle {
+        x: -2px; y: self.x; width: root.width - 2 * self.x; height: self.width;
+        border-radius: root.radius - self.x; border-width: 2px; border-color: white;
+        for alpha[i] in [0.34, 0.23, 0.14, 0.07, 0.03]: Rectangle {
+            x: -(i + 1) * 1px; y: self.x; width: parent.width - 2 * self.x; height: self.width;
+            border-radius: parent.border-radius - self.x; border-width: 1px;
+            border-color: rgba(255, 255, 255, alpha);
+        }
+    }
+}
+
 // `.account-avatar`: 36px circle (54px large), image or CircleUserRound.
 export component AccountAvatar inherits Rectangle {
     in property <image> picture;

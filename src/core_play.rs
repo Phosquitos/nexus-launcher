@@ -176,7 +176,9 @@ fn preferences_ready(game: &Value) -> io::Result<()> {
     crate::game_tools::Options::parse(&game["launchTools"])?;
     Ok(())
 }
-pub(crate) fn shared_readiness(profile: &Path, game: &Value, settings: &Value) -> Result<(), &'static str> {
+pub(crate) fn shared_readiness(profile: &Path, game: &Value, snapshot: &Value,
+    captured: &mut Option<io::Result<crate::core_runtime::Context>>) -> Result<(), &'static str> {
+    let settings = &snapshot["settings"];
     if !SHARED_FINALIZATION_READY {
         return Err("Game launch is not available in this launcher build.");
     }
@@ -195,17 +197,16 @@ pub(crate) fn shared_readiness(profile: &Path, game: &Value, settings: &Value) -
             return Err("Sign in to the Store account in Settings before playing.");
         }
     }
-    let snapshot = crate::core::snapshot(profile).map_err(|_| "The launcher could not read the saved game configuration.")?;
-    let root = crate::core_runtime::root_for_game(&snapshot,game).map_err(|_| "Choose the runtime folder in Settings.")?;
+    let root = crate::core_runtime::root_for_game(snapshot,game).map_err(|_| "Choose the runtime folder in Settings.")?;
     let data = crate::core_game_settings::prefix_root(game, &root).map_err(|_| "The game’s saved Proton prefix folder could not be verified.")?;
-    let context = crate::core_runtime::capture(&root, Some(&data), game).map_err(|e| {
+    let context = captured.insert(crate::core_runtime::capture_installed(&root, Some(&data), game)).as_ref().map_err(|e| {
         if e.to_string()=="Install Standard in Settings. CachyOS is not the default runtime." {
             "Install Standard in Settings. CachyOS is not the default runtime."
         } else {
             "The selected runtime or its Proton prefix could not be verified. Check Game runtimes and the game’s runtime selection."
         }
     })?;
-    crate::core_vc_runtime::automatic_prerequisite(&game_root, &context, false).map_err(|_| "The game’s Microsoft VC++ prerequisite could not be verified. Review the game’s launch settings.")?;
+    crate::core_vc_runtime::automatic_prerequisite(&game_root, context, false).map_err(|_| "The game’s Microsoft VC++ prerequisite could not be verified. Review the game’s launch settings.")?;
     let home = game["importedRuntimeContext"]["home"]
         .as_str()
         .map(PathBuf::from)
@@ -225,8 +226,8 @@ pub(crate) fn shared_readiness(profile: &Path, game: &Value, settings: &Value) -
 #[test]
 fn readiness_explains_bad_preferences_and_missing_game_without_starting() {
     let profile = tempfile::tempdir().unwrap();
-    assert_eq!(shared_readiness(profile.path(), &json!({"locale":false}), &Value::Null), Err("Review the saved game language and launch options."));
-    assert_eq!(shared_readiness(profile.path(), &json!({"id":"missing-game"}), &Value::Null), Err("The game installation folder could not be verified."));
+    assert_eq!(shared_readiness(profile.path(), &json!({"locale":false}), &Value::Null, &mut None), Err("Review the saved game language and launch options."));
+    assert_eq!(shared_readiness(profile.path(), &json!({"id":"missing-game"}), &Value::Null, &mut None), Err("The game installation folder could not be verified."));
 }
 #[cfg(test)]
 #[test]
@@ -326,6 +327,7 @@ pub(crate) struct Session {
     _prefix: Option<crate::core_proton::Prepared>,
     _runtime_lease: Option<File>,
     next_exit_check: Instant,
+    exit_probe: Option<std::thread::JoinHandle<io::Result<bool>>>,
     settled: bool,
     cloud: Option<crate::core_game_service::GameService>,
     cloud_session: bool,
@@ -345,6 +347,24 @@ pub(crate) enum InviteOutcomeState {
     Waiting,
     Finished(InviteOutcome),
     Closed,
+}
+
+pub(crate) fn matches_launch_row(lease: &File, owner: u32, game: &Value, row: &Value) -> bool {
+    if row == game {
+        return true;
+    }
+    // A single-game projection does not enumerate separate content, so it
+    // cannot offer removal. Check the original receipt epoch independently
+    // without adding deletion authority to that projection.
+    if row["id"] != game["id"] || game["origin"] == "import" || row.get("removalIdentity").is_some() {
+        return false;
+    }
+    let (Some(id), Some(epoch)) = (game["id"].as_str(), game["removalIdentity"].as_str()) else {
+        return false;
+    };
+    let mut expected = game.clone();
+    expected.as_object_mut().unwrap().remove("removalIdentity");
+    row == &expected && crate::core_install_state::receipt_version(lease, owner, id).is_ok_and(|v| v == epoch)
 }
 
 impl Session {
@@ -435,10 +455,10 @@ impl Session {
         if lease.metadata()?.mode() & 0o077 != 0 {
             return Err(unavailable());
         }
-        let fresh = crate::core::snapshot(profile)?;
+        let fresh = crate::core::launch_view(profile,game["id"].as_str().ok_or_else(unavailable)?)?;
         if !fresh["games"]
             .as_array()
-            .is_some_and(|rows| rows.iter().any(|g| g == game))
+            .is_some_and(|rows| rows.iter().any(|g| matches_launch_row(&lease, owner, game, g)))
         {
             return Err(invalid(
                 "The game changed before launch. Open its detail again.",
@@ -511,8 +531,8 @@ impl Session {
             let root = crate::core_runtime::root_for_game(&fresh,game)?;
             runtime_lease=crate::core_runtime_import::hold_runtime(&root)?;
             let data_root = crate::core_game_settings::prefix_root(game, &root)?;
-            let original = crate::core_runtime::capture(&root, Some(&data_root), game)?;
-            let title_prefix = crate::core_proton::title_prefix(&original, game,&fresh)?;
+            let original = crate::core_runtime::capture_installed(&root, Some(&data_root), game)?;
+            let title_prefix = crate::core_proton::launch_title_prefix(profile,&original,game,&fresh)?;
             let context = title_prefix.as_ref().unwrap_or(&original);
             // Fail before any prefix preparation: an unavailable disable must
             // never change the prefix or start a half-configured session.
@@ -539,7 +559,8 @@ impl Session {
             let vc_required=crate::core_vc_runtime::automatic_prerequisite(&path,&original,download.is_some())?;
             let elytra=crate::core_elytra::for_play(&path,context,download.is_some())?;
             access=if download.is_some() {crate::core_offline_launch::Access::default()}else{
-                crate::core_offline_launch::Access::prepare(network,context.runtime.supports_offline_identity(),&auth,profile,&lease,&backend,cancel)?
+                let identity=network!=crate::core_connectivity::LaunchNetwork::Unknown && context.runtime.supports_offline_identity();
+                crate::core_offline_launch::Access::prepare(network,identity,&auth,profile,&lease,&backend,cancel)?
             };
             check()?;
             runner_dir=crate::play_context::create_runner_directory(profile)?;
@@ -832,6 +853,7 @@ impl Session {
             _prefix: prepared,
             _runtime_lease: runtime_lease,
             next_exit_check: Instant::now(),
+            exit_probe: None,
             settled: false,
             cloud_session: cloud.is_some() && !cloud_saves_disabled,
             cloud,
@@ -1027,7 +1049,10 @@ impl Session {
         if !self.compat.join("pfx").exists() {
             return Ok(true);
         }
-        let mut helper = self.server_command(wait)?.spawn()?;
+        Self::run_server_command(self.server_command(wait)?, wait)
+    }
+    fn run_server_command(mut command: Command, wait: bool) -> io::Result<bool> {
+        let mut helper = command.spawn()?;
         let end = Instant::now() + Duration::from_millis(if wait { 250 } else { 2000 });
         loop {
             if let Some(status) = helper.try_wait()? {
@@ -1044,6 +1069,24 @@ impl Session {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+    // The session keeps the exact runner descriptors, prefix and cloud service
+    // alive. Never detach this job or let a subsequent session consume it.
+    fn prefix_exited(&mut self) -> io::Result<bool> {
+        if let Some(job) = &self.exit_probe {
+            if !job.is_finished() { return Ok(false); }
+            return self.exit_probe.take().unwrap().join().map_err(|_| unavailable())?;
+        }
+        if Instant::now() < self.next_exit_check { return Ok(false); }
+        self.next_exit_check = Instant::now() + Duration::from_millis(750);
+        if !self.compat.join("pfx").exists() { return Ok(true); }
+        let command = self.server_command(true)?;
+        match std::thread::Builder::new().name("prefix-exit".into())
+            .spawn(move || Self::run_server_command(command, true)) {
+            Ok(job) => self.exit_probe = Some(job),
+            Err(_) => return self.server_operation(true),
+        }
+        Ok(false)
     }
     fn begin_finalization(&mut self) {
         if self.finalizing {
@@ -1075,11 +1118,7 @@ impl Session {
             self.close_invitations();
         }
         if !self.finalizing {
-            if Instant::now() < self.next_exit_check {
-                return Ok(None);
-            }
-            self.next_exit_check = Instant::now() + Duration::from_millis(750);
-            if !self.server_operation(true)? {
+            if !self.prefix_exited()? {
                 return Ok(None);
             }
             self.begin_finalization();
@@ -1130,6 +1169,9 @@ impl Session {
         }
     }
     pub(crate) fn stop(&mut self) -> io::Result<ExitStatus> {
+        // Explicit Stop, shutdown and Drop share this path. Drain the bounded
+        // passive waiter before any -k, then verify and stop afresh as before.
+        if let Some(job) = self.exit_probe.take() { let _ = job.join(); }
         if self.settled {
             return self.child.try_wait()?.ok_or_else(unavailable);
         }
@@ -1198,6 +1240,7 @@ impl Drop for Session {
                 std::thread::sleep(Duration::from_millis(100));
             }
         }
+        if let Some(job) = self.exit_probe.take() { let _ = job.join(); }
     }
 }
 
@@ -1256,7 +1299,7 @@ pub(crate) mod session_tests {
             compat:slot.path().join("no-prefix"),runner_exe:File::open("/proc/self/exe").unwrap(),
             _runner_dir:runner,_lease:File::open(slot.path()).unwrap(),transfer_scope:None,_prefix:None,_runtime_lease:None,next_exit_check:Instant::now(),
             settled:false,cloud:None,cloud_session:false,display_inhibit:None,diagnostics:crate::core_cloud_diagnostics::Log::new(File::open(&log_path).unwrap()),
-            finalizing:false,last_log_scan:Instant::now(),request_id:Some("fixture-request".into()),language_warnings:vec![],
+            exit_probe:None,finalizing:false,last_log_scan:Instant::now(),request_id:Some("fixture-request".into()),language_warnings:vec![],
             invitation:None,achievements:None,invite_unavailable:"unsupported-runtime",offline:false,
         };
         let deadline=Instant::now()+Duration::from_secs(5);
@@ -1284,7 +1327,7 @@ pub(crate) mod session_tests {
             compat:slot.path().join("no-prefix"),runner_exe:File::open("/proc/self/exe").unwrap(),
             _runner_dir:runner,_lease:File::open(slot.path()).unwrap(),transfer_scope:None,_prefix:None,_runtime_lease:None,next_exit_check:Instant::now(),
             settled:false,cloud:None,cloud_session:false,display_inhibit:None,diagnostics:crate::core_cloud_diagnostics::Log::new(log),
-            finalizing:false,last_log_scan:Instant::now(),request_id:None,language_warnings:vec![],
+            exit_probe:None,finalizing:false,last_log_scan:Instant::now(),request_id:None,language_warnings:vec![],
             invitation:None,achievements:Some((42,InviteOwner::from_auth(&auth).unwrap())),invite_unavailable:"unsupported-runtime",offline:false,
         };
         let id=session.operation_id().unwrap().to_owned();
@@ -1317,7 +1360,7 @@ pub(crate) mod session_tests {
             compat:slot.path().join("no-prefix"),runner_exe:File::open("/proc/self/exe").unwrap(),
             _runner_dir:runner,_lease:File::open(slot.path()).unwrap(),transfer_scope:None,_prefix:None,_runtime_lease:None,next_exit_check:Instant::now(),
             settled:false,cloud:None,cloud_session:false,display_inhibit:None,diagnostics:crate::core_cloud_diagnostics::Log::new(File::open(&log_path).unwrap()),
-            finalizing:false,last_log_scan:Instant::now(),request_id:None,language_warnings:vec![],
+            exit_probe:None,finalizing:false,last_log_scan:Instant::now(),request_id:None,language_warnings:vec![],
             invitation:None,achievements:None,invite_unavailable:"unsupported-runtime",offline:false,
         };
         assert!(session.display_inhibit.is_none());
@@ -1354,13 +1397,7 @@ pub(crate) mod session_tests {
         assert!(fixture_license_terminal(0,limit)["error"].is_null());
     }
 
-    #[test]
-    fn stop_cancels_the_owned_sdk_group_before_it_can_launch_late() {
-        let slot = tempfile::Builder::new()
-            .prefix("owned-sdk-check-")
-            .tempdir_in(crate::core::profiles_root())
-            .unwrap();
-        let root = slot.path();
+    fn prefix_fixture(root: &Path, server: &str, script: &str) -> Session {
         let runtime = root.join("runtime");
         let compat = root.join("compat");
         let home = root.join("desktop-home");
@@ -1373,7 +1410,7 @@ pub(crate) mod session_tests {
         }
         for name in ["proton", "files/bin/wineserver"] {
             let path = runtime.join(name);
-            fs::write(&path, b"#!/bin/sh\nexit 0\n").unwrap();
+            fs::write(&path, if name == "proton" { "#!/bin/sh\nexit 0\n" } else { server }).unwrap();
             fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
         }
         let plan =
@@ -1384,7 +1421,7 @@ pub(crate) mod session_tests {
         command
             .args([
                 "-c",
-                "/bin/sleep 10; printf late > \"$1\"",
+                script,
                 "owned-sdk-fixture",
             ])
             .arg(&marker)
@@ -1399,7 +1436,7 @@ pub(crate) mod session_tests {
             .unwrap();
         let fixture_log = runner_dir.path().join("sdk.log");
         fs::write(&fixture_log, b"").unwrap();
-        let mut session = Session {
+        Session {
             id: "fixture".into(),
             child,
             guide_process: None,
@@ -1416,6 +1453,7 @@ pub(crate) mod session_tests {
             _prefix: None,
             _runtime_lease: None,
             next_exit_check: Instant::now(),
+            exit_probe: None,
             settled: false,
             cloud: None,
             cloud_session: false,
@@ -1429,7 +1467,70 @@ pub(crate) mod session_tests {
             achievements: None,
             invite_unavailable: "unsupported-runtime",
             offline:false,
-        };
+        }
+    }
+
+    #[test]
+    fn prefix_probe_owned_through_natural_exit_stop_and_drop() {
+        let server = r#"#!/bin/sh
+trace="${0%/*}/probe-trace"
+echo "$1" >> "$trace"
+if [ "$1" = -w ]; then /bin/sleep 0.12; echo done >> "$trace"; fi
+exit 0
+"#;
+        for action in ["natural", "stop", "drop"] {
+            let slot = tempfile::Builder::new().prefix("probe-").tempdir_in(crate::core::profiles_root()).unwrap();
+            let mut session = prefix_fixture(slot.path(), server, "exit 0");
+            let trace = slot.path().join("runtime/files/bin/probe-trace");
+            session.cloud=Some(crate::core_game_service::GameService::fixture_finish(slot.path(), &trace));
+            session.cloud_session=true;
+            let lease=File::open(slot.path()).unwrap();
+            lease.try_lock().unwrap();
+            session._runtime_lease=Some(lease);
+            let contender=File::open(slot.path()).unwrap();
+            assert!(session.child.wait().unwrap().success());
+            let start = Instant::now();
+            assert!(session.poll().unwrap().is_none());
+            assert!(!session.exit_probe.as_ref().unwrap().is_finished());
+            assert!(!session.finalizing && !session.settled && session._runner_dir.path().exists());
+            assert!(contender.try_lock().is_err() && session.cloud.is_some());
+            eprintln!("prefix probe first poll {action}: {:?}", start.elapsed());
+            if action == "natural" {
+                assert!(session.await_finalization().unwrap().success());
+                assert!(session.finalizing && session.settled && session.exit_probe.is_none());
+                assert!(session.stop().unwrap().success());
+                drop(session);
+                assert_eq!(fs::read_to_string(trace).unwrap(), "-w\ndone\nsync\n");
+            } else {
+                if action == "stop" { assert!(session.stop().unwrap().success()); assert!(session.settled); }
+                drop(session);
+                assert_eq!(fs::read_to_string(trace).unwrap(), "-w\ndone\n-k\n-w\ndone\nsync\n");
+            }
+            contender.try_lock().unwrap();
+        }
+    }
+
+    #[test]
+    fn prefix_probe_timeout_is_not_finalization() {
+        let slot = tempfile::Builder::new().prefix("probe-timeout-").tempdir_in(crate::core::profiles_root()).unwrap();
+        let mut session = prefix_fixture(slot.path(), "#!/bin/sh\nif [ ! -f \"$0.once\" ]; then : > \"$0.once\"; exec /bin/sleep 5; fi\nexit 0\n", "exit 0");
+        session.child.wait().unwrap();
+        assert!(session.poll().unwrap().is_none());
+        let start=Instant::now();
+        while session.exit_probe.is_some() {
+            assert!(session.poll().unwrap().is_none());
+            assert!(start.elapsed()<Duration::from_secs(3));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!session.finalizing && !session.settled && session._runner_dir.path().exists());
+        assert!(session.await_finalization().unwrap().success());
+    }
+
+    #[test]
+    fn stop_cancels_the_owned_sdk_group_before_it_can_launch_late() {
+        let slot = tempfile::Builder::new().prefix("owned-sdk-check-").tempdir_in(crate::core::profiles_root()).unwrap();
+        let marker = slot.path().join("must-not-launch");
+        let mut session = prefix_fixture(slot.path(), "#!/bin/sh\nexit 0\n", "/bin/sleep 10; printf late > \"$1\"");
         let auth = json!({"stored":true,"username":"store-fixture","player":"xbox-fixture"});
         let bridge = InviteBridge::start(123, None).unwrap();
         let address = bridge.fixture_address();

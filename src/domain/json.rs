@@ -7,6 +7,7 @@
 //! helpers and keeps real absence (unset vs false vs missing) distinguishable.
 
 use serde_json::Value;
+use std::{collections::HashMap, sync::Arc};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Json {
@@ -15,7 +16,9 @@ pub enum Json {
     Number(f64),
     Text(String),
     List(Vec<Json>),
-    Object(Vec<(String, Json)>),
+    // Snapshots and catalog pages are immutable while projected. Mutate only
+    // through copy-on-write; large ID maps and small objects use the same lookup.
+    Object(Arc<HashMap<String, Json>>),
 }
 
 impl Json {
@@ -26,14 +29,14 @@ impl Json {
             Value::Number(number) => Json::Number(number.as_f64().unwrap_or(0.0)),
             Value::String(text) => Json::Text(text.clone()),
             Value::Array(items) => Json::List(items.iter().map(Json::from_value).collect()),
-            Value::Object(map) => Json::Object(map.iter().map(|(key, value)| (key.clone(), Json::from_value(value))).collect()),
+            Value::Object(map) => Json::Object(Arc::new(map.iter().map(|(key, value)| (key.clone(), Json::from_value(value))).collect())),
         }
     }
 
     pub fn get(&self, key: &str) -> Option<&Json> {
         match self {
             Json::List(_) if key.is_empty()=>Some(self),
-            Json::Object(entries) => entries.iter().find(|(name, _)| name == key).map(|(_, value)| value),
+            Json::Object(entries) => entries.get(key),
             _ => None,
         }
     }
@@ -83,16 +86,19 @@ impl Json {
     pub fn set(&mut self, key: &str, value: Option<Json>) {
         let Json::Object(entries) = self else { return };
         if let Some(value) = value {
-            if let Some(slot) = entries.iter_mut().find(|(name, _)| name == key) {
-                slot.1 = value;
-            } else {
-                entries.push((key.to_string(), value));
-            }
+            Arc::make_mut(entries).insert(key.to_owned(), value);
         }
     }
 
     pub fn object() -> Json {
-        Json::Object(Vec::new())
+        Json::Object(Default::default())
+    }
+
+    pub fn take_list(&mut self, key: &str) -> Vec<Json> {
+        if let Json::Object(map) = self {
+            if let Some(Json::List(rows)) = Arc::make_mut(map).remove(key) { return rows; }
+        }
+        Vec::new()
     }
 }
 

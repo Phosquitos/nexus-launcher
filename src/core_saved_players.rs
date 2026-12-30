@@ -8,7 +8,7 @@ pub(crate) const USE: &str = "use-player";
 pub(crate) const FORGET: &str = "forget-player";
 pub(crate) const METHODS: &[&str] = &[READ, USE, FORGET];
 
-pub(crate) fn available(profile: &Path) -> bool {
+fn available(profile: &Path) -> bool {
     // Both the account worker and the player browser sign-in must use the
     // same vault-aware binary. Never opt in on legacy split packages.
     (|| -> io::Result<bool> {
@@ -16,6 +16,31 @@ pub(crate) fn available(profile: &Path) -> bool {
         let Some(backend)=core_account::saved_players_cli(owner)? else {return Ok(false);};
         Ok(supports(profile,&backend))
     })().unwrap_or(false)
+}
+
+/// Only the Settings list worker probes support. A missing capability is
+/// not an account error. The subsequent list read reopens the pinned CLI.
+pub(crate) fn read(profile: &Path, expected: &Roles) -> io::Result<Option<Value>> {
+    if !available(profile) { return Ok(None); }
+    Ok(run(profile, Mode::Read, expected, None, None)?.status)
+}
+
+pub(crate) fn management_open(data: &Value) -> bool {
+    data["settings"][crate::core_saved_accounts::KEY] == true
+        && data["auth"]["savedAccountsEnabled"] == true
+        && data["settings"]["firstRunCompleted"] == true
+}
+
+pub(crate) fn publish_read(data: &mut Value, expected: &Roles, list: Option<&Value>) -> bool {
+    // A read may overlap the launch worker changing Store roles. Never
+    // clear that worker's running flag or attach a list to its new account.
+    if !management_open(data) || Roles::observed(&data["auth"]).as_ref() != Some(expected)
+        || list.is_some_and(|row| !matches_roles(row, expected)) {
+        return false;
+    }
+    data["savedPlayersSupported"] = list.is_some().into();
+    data["auth"]["savedPlayers"] = list.cloned().unwrap_or(Value::Null);
+    true
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -204,6 +229,26 @@ fn empty_list(roles:&Roles)->Value {json!({"enabled":false,"accounts":[],"active
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn deferred_player_support_rejects_late_lists_and_clears_failed_reads() {
+        let mut data = json!({"settings":{"firstRunCompleted":true,"multiAccountEnabled":true},
+            "auth":{"stored":true,"username":"one","player":"a","savedAccountsEnabled":true}});
+        let expected = Roles::observed(&data["auth"]).unwrap();
+        let list = json!({"store":"one","active":"a"});
+        for (key, value) in [("username",json!("two")), ("player",json!("b")),
+            ("running",json!(true)), ("savedAccountsEnabled",json!(false))] {
+            let mut changed = data.clone();
+            changed["auth"][key] = value;
+            let before = changed.clone();
+            assert!(!publish_read(&mut changed, &expected, Some(&list)));
+            assert_eq!(changed, before);
+        }
+        assert!(publish_read(&mut data, &expected, Some(&list)));
+        assert!(data["savedPlayersSupported"]==true && data["auth"]["savedPlayers"]==list);
+        assert!(publish_read(&mut data, &expected, None));
+        assert!(data["savedPlayersSupported"]==false && data["auth"]["savedPlayers"].is_null());
+    }
+
     use super::*;
 
     const STORE:&str="22222222-2222-2222-2222-222222222222";

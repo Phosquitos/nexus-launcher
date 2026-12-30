@@ -175,9 +175,17 @@ impl Drop for Stage {
         }
     }
 }
+#[derive(Clone,Default)]
+pub(crate) struct InstallPhase {
+    pub(crate) text:String,
+    pub(crate) cleanup:bool,
+}
+impl From<&str> for InstallPhase {
+    fn from(text:&str)->Self {Self{text:text.into(),cleanup:false}}
+}
 struct Work {
     cancel: Arc<AtomicBool>,
-    phase: Arc<Mutex<String>>,
+    phase: Arc<Mutex<InstallPhase>>,
     deadline: Instant,
 }
 impl Work {
@@ -197,6 +205,9 @@ impl Work {
         if let Ok(mut p) = self.phase.lock() {
             *p = s.into();
         }
+    }
+    fn cleanup_phase(&self, text:&str) {
+        if let Ok(mut p)=self.phase.lock() {*p=InstallPhase{text:text.into(),cleanup:true};}
     }
 }
 fn copy_asset(
@@ -724,7 +735,7 @@ struct Job {
     request: String,
     family: String,
     cancel: Arc<AtomicBool>,
-    phase: Arc<Mutex<String>>,
+    phase: Arc<Mutex<InstallPhase>>,
     worker: Option<JoinHandle<Value>>,
 }
 impl Drop for Job {
@@ -760,7 +771,8 @@ impl Service {
     pub fn view(&self) -> Value {
         match &self.job {
             Some(j) => {
-                json!({"running":true,"requestId":j.request,"family":j.family,"phase":j.phase.lock().map(|p|p.clone()).unwrap_or_default(),"stopping":j.cancel.load(Ordering::Acquire)})
+                let phase=j.phase.lock().map(|p|p.clone()).unwrap_or_default();
+                json!({"running":true,"requestId":j.request,"family":j.family,"phase":phase.text,"cleanup":phase.cleanup,"stopping":j.cancel.load(Ordering::Acquire)})
             }
             None => json!({"running":false}),
         }
@@ -859,9 +871,9 @@ impl Service {
         Some((job.request.clone(), result))
     }
 }
-pub(crate) fn apply_component_runtime(profile:&Path,approval:&crate::core_components::ApprovedRelease,cancel:Arc<AtomicBool>,transfer:&crate::core_components::transfer::Meter)
+pub(crate) fn apply_component_runtime(profile:&Path,approval:&crate::core_components::ApprovedRelease,cancel:Arc<AtomicBool>,transfer:&crate::core_components::transfer::Meter,phase:Arc<Mutex<InstallPhase>>)
     ->(io::Result<()>,bool,bool,Option<String>,Option<&'static str>) {
-    let work=Work{cancel,phase:Arc::new(Mutex::new(String::new())),deadline:Instant::now()+Duration::from_secs(1800)};
+    let work=Work{cancel,phase,deadline:Instant::now()+Duration::from_secs(1800)};
     let mut state=Publication::default();
     let result=published::install(profile,approval,&work,&mut state,Some(transfer));
     (result,state.committed,state.durability=="confirmed",state.build,state.old_runtime_cleanup)

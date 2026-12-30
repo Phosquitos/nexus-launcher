@@ -77,7 +77,7 @@ impl ReleaseFixture {
     }
 }
 
-fn work()->Work {Work {cancel:Arc::new(AtomicBool::new(false)),phase:Arc::new(Mutex::new(String::new())),deadline:Instant::now()+Duration::from_secs(60)}}
+fn work()->Work {Work {cancel:Arc::new(AtomicBool::new(false)),phase:Default::default(),deadline:Instant::now()+Duration::from_secs(60)}}
 
 #[test]
 fn published_stage_verifies_inert_archive_and_holds_leases_without_publication() {
@@ -445,7 +445,9 @@ fn published_update_automatically_reclaims_old_runtime_unless_a_prefix_still_ref
         if keep_dependency {symlink(alias.join(relative_cache),cache.join("aec3.msi")).unwrap();}
         else {fs::write(cache.join("aec3.msi"),b"local copy, not a dependency").unwrap();}
 
+        super::super::retention::cleanup::OLD_VERIFICATIONS.with(|n|n.set(0));
         let (active,notice)=publish(&next);
+        super::super::retention::cleanup::OLD_VERIFICATIONS.with(|n|assert_eq!(n.get(),1,"check shared aliases only after planning"));
         assert_ne!(active.root,old.root);
         assert!(active.root.join("files/share/default_pfx/drive_c/windows/Installer/6f0.msi").is_file());
         assert!(!active.root.join("files").join(relative_cache).exists());

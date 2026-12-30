@@ -257,7 +257,9 @@ fn family(root:&Path,id:&'static str,cancel:&AtomicBool,backend:Option<&str>,
     let result = (|| -> io::Result<Option<ApprovedRelease>> {
         check(cancel)?;
         let (before, pointer) = crate::core_runtime::update_pointer(root, id)?;
-        let installed = crate::core_runtime::managed(root, id)?;
+        // Discovery only compares the installed identity. Installation checks
+        // the approved payload separately, under the publication guards.
+        let installed = crate::core_runtime::verify_managed_build(root,id,&pointer,false)?;
         if crate::core_runtime::update_pointer(root, id)?.0 != before {
             return Err(invalid("The installed runtime changed while checking"));
         }

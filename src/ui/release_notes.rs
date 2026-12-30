@@ -10,7 +10,7 @@ use crate::{
 fn component(lang: &Lang, source: Source) -> String {
     match source {
         Source::Launcher => "Nexus Launcher".into(),
-        Source::Backend => "Nexus Backend".into(),
+        Source::Backend => lang.t("native.nexus_backend_f1ea5b26bb"),
         Source::Standard => lang.t("native.standard_runtime_f315959711"),
         Source::Cachy => lang.t("native.cachyos_runtime_81a5eb9b26"),
     }
@@ -63,14 +63,14 @@ pub(crate) fn paint(ctrl: &Controller, ui: &App) {
     let root = ctrl.runtime_import_root();
     let plan = crate::domain::snapshot::pending_component_plan(ctrl.snapshot())
         .or_else(|| ctrl.pending_backend_update());
-    let badge = |entry: &Release| -> (String, bool) {
+    let badge = |entry: &Release| -> (String, bool, bool) {
         if installed(
             entry,
             ctrl.snapshot(),
             root.as_deref(),
             env!("CARGO_PKG_VERSION"),
         ) {
-            (lang.t("ui.installed_f8b32f4"), true)
+            (lang.t("ui.installed_f8b32f4"), true, true)
         } else if plan.as_ref().is_some_and(|plan| {
             plan.items("items").iter().any(|row| {
                 let target = match entry.source {
@@ -83,16 +83,17 @@ pub(crate) fn paint(ctrl: &Controller, ui: &App) {
                     && (!entry.prerelease || row.text("channel") == Some("prerelease"))
             })
         }) {
-            (lang.t("native.available_e674447337"), true)
+            (lang.t("native.available_e674447337"), true, false)
         } else if entry.prerelease {
-            (lang.t("native.pre_release_a90d2f735a"), false)
+            (lang.t("native.pre_release_a90d2f735a"), false, false)
         } else {
-            (String::new(), false)
+            (String::new(), false, false)
         }
     };
     let date = |entry: &Release| lang.release_date(entry.date.date_naive());
     let title = |entry: &Release| format!("{} {}", component(lang, entry.source), entry.version);
     let previous = ui.get_release_notes();
+    let mut selected_index = 0;
     let rows = sync_control_rows(
         previous.rows,
         history
@@ -100,8 +101,13 @@ pub(crate) fn paint(ctrl: &Controller, ui: &App) {
             .enumerate()
             .map(|(i, entry)| {
                 let runtime = matches!(entry.source, Source::Standard | Source::Cachy);
+                let row_key = entry.key();
+                if row_key == key {
+                    selected_index = i as i32;
+                }
                 NotesRow {
-                    key: entry.key().into(),
+                    key: row_key.into(),
+                    source: entry.source.component().into(),
                     title: if runtime {
                         component(lang, entry.source)
                     } else {
@@ -130,7 +136,7 @@ pub(crate) fn paint(ctrl: &Controller, ui: &App) {
                 label: match source {
                     None => lang.t("native.all_a52ace420f"),
                     Some(Source::Launcher) => lang.t("native.launcher_22614ace1a"),
-                    Some(Source::Backend) => "Backend".into(),
+                    Some(Source::Backend) => lang.t("settings.index_backend"),
                     Some(source) => component(lang, source),
                 }
                 .into(),
@@ -140,17 +146,57 @@ pub(crate) fn paint(ctrl: &Controller, ui: &App) {
             .collect(),
     );
     // Keep an unchanged markdown model mounted during snapshot paints and scrolling.
+    let entry_title = selected.map(title).unwrap_or_default();
+    let mut body = selected
+        .map(|entry| entry.blocks.as_slice())
+        .unwrap_or_default();
+    // A feed may repeat the exact release title as its first Markdown heading.
+    if body.len() > 1 && body[0].kind == BlockKind::Heading && body[0].text == entry_title {
+        body = &body[1..];
+    }
+    // Keep lists together rather than promoting their first bullet to a summary.
+    let mut body = body.iter().peekable();
+    let intro = body.next_if(|b| {
+        b.kind == BlockKind::Text
+            && !b.text.starts_with('•')
+            && !b
+                .text
+                .split_once(". ")
+                .is_some_and(|(n, _)| n.parse::<u64>().is_ok())
+    });
+    let mut in_section = false;
     let blocks = sync_model(
         previous.blocks,
-        selected
-            .into_iter()
-            .flat_map(|entry| &entry.blocks)
-            .map(|block| NotesBlock {
+        body.map(|block| {
+            in_section |= block.kind == BlockKind::Heading;
+            NotesBlock {
+                in_section,
                 text: block.text.as_str().into(),
+                // Decorations only. Unknown or localized upstream headings remain verbatim.
+                symbol: if block.kind == BlockKind::Heading {
+                    match block
+                        .text
+                        .split(|c: char| !c.is_alphabetic())
+                        .next()
+                        .unwrap_or_default()
+                        .to_ascii_lowercase()
+                        .as_str()
+                    {
+                        "library" | "search" => "library",
+                        "download" | "downloads" | "installation" => "download",
+                        "friends" | "social" | "party" => "social",
+                        "controller" | "gamepad" => "pad",
+                        _ => "notes",
+                    }
+                } else {
+                    ""
+                }
+                .into(),
                 heading: block.kind == BlockKind::Heading,
                 code: block.kind == BlockKind::Code,
-            })
-            .collect(),
+            }
+        })
+        .collect(),
     );
     let failed = Source::ALL
         .into_iter()
@@ -175,7 +221,7 @@ pub(crate) fn paint(ctrl: &Controller, ui: &App) {
     } else {
         lang.t("native.no_releases_found_d8feb500a5")
     };
-    let (badge_label, highlight_badge) = selected.map(badge).unwrap_or_default();
+    let (badge_label, highlight_badge, installed) = selected.map(badge).unwrap_or_default();
     ui.set_release_notes(NotesView {
         title: lang.t("native.what_s_new_135e912e89").into(),
         subtitle: lang
@@ -202,13 +248,12 @@ pub(crate) fn paint(ctrl: &Controller, ui: &App) {
         blocks,
         selected: key.into(),
         compact_detail: history.compact_detail,
-        entry_title: selected.map(title).unwrap_or_default().into(),
-        entry_component: selected
-            .map(|entry| component(lang, entry.source))
-            .unwrap_or_default()
-            .into(),
+        entry_title: entry_title.into(),
+        intro: intro.map(|b| b.text.as_str()).unwrap_or_default().into(),
+        selected_index,
         entry_date: selected.map(date).unwrap_or_default().into(),
         badge: badge_label.into(),
         highlight_badge,
+        installed,
     });
 }

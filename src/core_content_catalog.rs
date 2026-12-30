@@ -323,6 +323,9 @@ impl Catalog {
         Ok(result)
     }
     fn load(&mut self, ids: impl IntoIterator<Item = String>) -> io::Result<()> {
+        self.load_observed(ids, |_| {})
+    }
+    fn load_observed(&mut self, ids: impl IntoIterator<Item = String>, mut observe: impl FnMut(&[&Product])) -> io::Result<()> {
         let ids: BTreeSet<_> = ids.into_iter().collect();
         if ids.iter().any(|s| !product_id(s)) || self.seen.union(&ids).count() > MAX_PRODUCTS {
             return Err(invalid(
@@ -354,6 +357,9 @@ impl Catalog {
                 }
             }
         }
+        if !needed.is_empty() && !self.products.is_empty() {
+            observe(&self.products.values().collect::<Vec<_>>());
+        }
         let batches: Vec<_> = needed.chunks(20).collect();
         for group in batches.chunks(4) {
             let catalog: &Catalog = self;
@@ -375,6 +381,7 @@ impl Catalog {
                     })
                     .collect::<io::Result<Vec<_>>>()
             })?;
+            observe(&fetched.iter().flat_map(|(_, products)| products).collect::<Vec<_>>());
             for (batch, products) in fetched {
                 for product in products {
                     self.products.insert(product.id.clone(), product);
@@ -578,7 +585,7 @@ pub(crate) fn selected(
 }
 
 /// Sealed public discovery result. It contains no entitlement grant; projection
-/// requires a second fresh proof for the same account and market.
+/// requires a fresh proof for the same account and market.
 pub(crate) struct ContentDiscovery {
     products: BTreeMap<String, Product>,
     related: BTreeSet<String>,
@@ -609,6 +616,16 @@ pub(crate) fn discover_content(
     installed: &[String],
     proof: &LibraryProof,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> io::Result<ContentDiscovery> {
+    discover_with_titles(base, offer, installed, proof, cancel, |_| {})
+}
+pub(crate) fn discover_with_titles(
+    base: &Value,
+    offer: Option<&str>,
+    installed: &[String],
+    proof: &LibraryProof,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    preview: impl FnOnce(Vec<Value>),
 ) -> io::Result<ContentDiscovery> {
     let id = base["storeId"]
         .as_str()
@@ -642,12 +659,25 @@ pub(crate) fn discover_content(
     catalog.cancel = cancel;
     catalog.bundle_base = Some(id.to_owned());
     let offer = offer.filter(|s| product_id(s));
-    catalog.load(
+    // Only direct links are conclusive before the graph is complete. A single
+    // partial preview must not authorize anything or initiate extra requests.
+    let mut preview = Some(preview);
+    catalog.load_observed(
         std::iter::once(id.to_owned())
             .chain(declared.iter().cloned())
             .chain(installed.iter().cloned())
             .chain(offer.map(str::to_owned))
             .chain(proof.entries.keys().cloned()),
+        |products| {
+            if preview.is_none() { return; }
+            let titles: Vec<_> = products.iter().filter(|p| p.id != id && (declared.contains(&p.id)
+                || installed.contains(&p.id) || (matches!(p.kind.as_str(), "Durable" | "GameAddOn")
+                    && p.parents.iter().any(|parent| parent == id))))
+                .take(128).map(|p| json!({"productId":p.id,"title":p.title})).collect();
+            if !titles.is_empty() {
+                if let Some(send) = preview.take() { send(titles); }
+            }
+        },
     )?;
     let families = catalog
         .products
@@ -721,21 +751,20 @@ pub(crate) fn discover_content(
         name: name.into(),
     })
 }
-impl ContentDiscovery {
-    // Supplement the account feed only for the installed game's add-on browser.
-    // A public lookup is neither a grant nor sufficient evidence of a package binding.
-    pub(crate) fn include_downloads(&mut self, cancel: std::sync::Arc<std::sync::atomic::AtomicBool>) -> io::Result<()> {
-        let mut catalog = Catalog::new(&self.market);
+// Only the public ID lookup is independent of the catalog graph. Defer
+// metadata until after the graph so overlapping IDs are never fetched twice.
+pub(crate) fn download_ids(base: &str, market: &str, cancel: std::sync::Arc<std::sync::atomic::AtomicBool>) -> io::Result<BTreeSet<String>> {
+        let mut catalog = Catalog::new(market);
         catalog.cancel = cancel;
         let deadline = Instant::now() + Duration::from_secs(8);
-        let ids = sellable_ids(|skip| {
+        sellable_ids(|skip| {
             if catalog.cancel.load(Ordering::Acquire) {
                 return Err(io::Error::new(io::ErrorKind::Interrupted, "Content discovery cancelled"));
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() { return Err(invalid("Related Store lookup timed out")); }
             let mut url = url::Url::parse("https://displaycatalog.mp.microsoft.com/v7/products/lookup").unwrap();
-            url.query_pairs_mut().append_pair("value", &self.base).append_pair("market", &self.market)
+            url.query_pairs_mut().append_pair("value", base).append_pair("market", market)
                 .append_pair("languages", "en-US").append_pair("$top", &SELLABLE_PAGE.to_string())
                 .append_pair("$skip", &skip.to_string()).append_pair("fieldsTemplate", "StoreSDK")
                 .append_pair("actionFilter", "Purchase").append_pair("alternateId", "SellableBy");
@@ -744,7 +773,17 @@ impl ContentDiscovery {
             let raw = reply.body_mut().with_config().limit(65536).read_to_vec()
                 .map_err(|_| invalid("Invalid related Store response"))?;
             serde_json::from_slice(&raw).map_err(|_| invalid("Invalid related Store JSON"))
-        })?;
+        })
+}
+impl ContentDiscovery {
+    // Never project licenses, package identities or install actions before revalidation.
+    pub(crate) fn titles(&self) -> Vec<Value> {
+        self.related.iter().filter_map(|id| self.products.get(id))
+            .map(|p| json!({"productId":p.id,"title":p.title})).collect()
+    }
+    pub(crate) fn include_downloads(&mut self, ids: BTreeSet<String>, cancel: std::sync::Arc<std::sync::atomic::AtomicBool>) -> io::Result<()> {
+        let mut catalog = Catalog::new(&self.market);
+        catalog.cancel = cancel;
         catalog.load(ids.into_iter().filter(|id| id != &self.base && !self.products.contains_key(id)))?;
         for (id, product) in catalog.products {
             if self.related.len() >= 128 { break; }
@@ -850,7 +889,7 @@ impl ContentDiscovery {
     (None,_,_,_,_)=>("unlicensed","No active account license was verified."),
     (Some(_),_,true,_,_)=>("bundle","Content bundle. Its related add-ons are listed separately."),
     (Some(_),_,_,true,_)=>("license-only","No download required. The game must verify this license through the runtime."),
-    (Some(_),_,_,_,true)=>("available","A related PC package and current license were verified. Standalone add-on installation is not available yet."),
+    (Some(_),_,_,_,true)=>("available","The PC package and license for this add-on were verified. Installation also requires a verified base game and content location."),
     _=>("unsupported","No unambiguous related PC MSIXVC content package was verified."),
    };
             if installed.iter().any(|p| p == id) {
@@ -1064,6 +1103,7 @@ mod discovery_tests {
             download: None, installed: None,
         });
         assert_eq!(d.download_checks(&proof), ["AAA000000001", addon]);
+        assert_eq!(d.titles(), [json!({"productId":addon,"title":addon})]);
         let template = d.products[addon].clone();
         for i in 0..31 {
             let mut product = template.clone();

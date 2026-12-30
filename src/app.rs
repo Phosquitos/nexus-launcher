@@ -155,9 +155,9 @@ impl InstallProbe {
         let groups = ui.get_library_rows();
         if let Some(card) = groups.iter().find_map(|group| group.cards.iter()
             .find(|card| card.key.as_str() == self.product && card.product)) {
-            let bounds = rect(card.action_id);
+            let bounds = rect(card.focus_id);
             if bounds.is_some() || self.last_card.is_none() {
-                let value = serde_json::json!({"kind":"card","enabled":card.action_enabled,"bounds":bounds});
+                let value = serde_json::json!({"kind":"card","enabled":bounds.as_ref().and_then(|b|b["enabled"].as_bool()).unwrap_or(false),"bounds":bounds});
                 if self.last_card.as_ref() != Some(&value) {
                     eprintln!("NX-INSTALL-PROBE {value}");
                     self.last_card = Some(value);
@@ -243,6 +243,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             return Err(Box::new(error));
         }
     };
+    ui.on_panorama_outline(crate::ui::panorama::outline);
     // Opt out of route motion without a new setting or a platform dependency.
     ui.set_reduce_motion(shortcut_only || std::env::var("NEXUS_REDUCE_MOTION").as_deref() == Ok("1"));
     // App::new selects a backend; the Wayland/X11 identity is applied on show.
@@ -305,6 +306,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         let recording_host = recording_host.clone();
         let modifiers = std::cell::Cell::new(winit::keyboard::ModifiersState::empty());
         let touch_start = std::cell::Cell::new(None);
+        // The handoff anchor deliberately ignores small motion. Hit testing must not.
+        let cursor = std::cell::Cell::new(None);
         let cursor_anchor: std::cell::Cell<Option<(f64,f64)>>=std::cell::Cell::new(None);
         ui.window().on_winit_window_event(move |_window, event| {
             // Slint 1.18 turns even a stationary cancellation into a release.
@@ -316,6 +319,20 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             if let winit::event::WindowEvent::ModifiersChanged(value) = event { modifiers.set(value.state()); }
             if let (Some(host), Some(ui)) = (recording_host.borrow().upgrade(), input_ui.upgrade()) {
+                // Observe before Slint dispatch, never grab or replay the click. A field
+                // or button underneath can then take focus on the very same press.
+                use winit::event::{WindowEvent, TouchPhase};
+                let press = match event {
+                    WindowEvent::CursorMoved { position, .. } => { cursor.set(Some(*position)); None }
+                    WindowEvent::CursorLeft { .. } | WindowEvent::Focused(false) => { cursor.set(None); None }
+                    WindowEvent::MouseInput { state, .. } if state.is_pressed() => cursor.get(),
+                    WindowEvent::Touch(touch) if touch.phase == TouchPhase::Started => Some(touch.location),
+                    _ => None,
+                };
+                if let Some(position) = press {
+                    let p = position.to_logical::<f32>(ui.window().scale_factor() as f64);
+                    host.controller.borrow_mut().notification_pointer_down(&ui, &host.wire, p.x, p.y);
+                }
                 let recording = host.controller.borrow().guide_shortcut.recording;
                 if recording {
                     match event {
@@ -412,6 +429,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     });
     recording_host.replace(Rc::downgrade(&host));
     host.controller.borrow_mut().set_notification_store(&options.profile);
+    host.controller.borrow_mut().background_cache();
     if instance.is_some() { host.controller.borrow_mut().guide_shortcut.set_primary_profile(&options.profile); }
     host.controller.borrow_mut().set_steam_launch_context(steam.clone());
     host.controller.borrow_mut().boot(&ui);
@@ -469,8 +487,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let pending_open_product = RefCell::new(options.open_product.clone());
     let instance_for_tick=instance.clone();
     let activations=RefCell::new(Vec::<ActivationLease>::new());
-    let tick = Timer::default();
-    tick.start(TimerMode::Repeated, Duration::from_millis(50), move || {
+    let hidden = Rc::new(std::cell::Cell::new(false));
+    let hidden_for_tick = hidden.clone();
+    let tick = Rc::new(move || {
         let Some(ui) = weak.upgrade() else { return };
         if crate::process_signals::take_close_request(){host_for_tick.request_close(&ui);}
         host_for_tick.tick(&ui);
@@ -670,6 +689,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             controller.expire_friend_invites(&ui,chrono::Utc::now().timestamp_millis());
             controller.advance_guide(&ui, &host_for_tick.wire, connected);
             let (launcher_visible, launcher_foreground) = notification_window_state(&ui);
+            hidden_for_tick.set(!launcher_visible);
             controller.advance_game_notices(connected, launcher_foreground);
             if connected && !launcher_foreground { controller.open_released_invitation(&ui); }
             if connected {
@@ -686,7 +706,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 controller.advance_installed_art_retry(&ui, &host_for_tick.wire);
                 controller.advance_global_search(&ui,&host_for_tick.wire);
                 controller.note_party_foreground(&ui, &host_for_tick.wire, launcher_foreground);
-                controller.advance_social_search(&ui,&host_for_tick.wire);
+                controller.advance_social_for_window(&ui,&host_for_tick.wire,launcher_visible);
                 controller.advance_party_invite_poll(&ui,&host_for_tick.wire,launcher_visible);
                 controller.advance_notifications(&ui,&host_for_tick.wire,launcher_visible,launcher_foreground);
             }
@@ -695,13 +715,30 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         if show_profile {host_for_tick.show_launcher(&ui);}
         if finish_shortcut&&!host_for_tick.close_requested.get(){host_for_tick.request_close(&ui);}
     });
-    std::mem::forget(tick);
 
-    // Frame-paced timers the controller owns (animation clocks, polling).
+    // Keep the original interactive timer. Only while hidden, share the pad
+    // wakeup and preserve elapsed deadlines without replaying missed ticks.
+    let interval = Duration::from_millis(50);
+    let interactive = Timer::default();
+    let visible_tick = tick.clone();
+    interactive.start(TimerMode::Repeated, interval, move || visible_tick());
+    let next_tick = std::cell::Cell::new(Instant::now() + interval);
     let weak = ui.as_weak();
     let host_for_frame = host.clone();
     let frame = Timer::default();
     frame.start(TimerMode::Repeated, Duration::from_millis(16), move || {
+        if hidden.get() {
+            let now = Instant::now();
+            if interactive.running() {
+                interactive.stop();
+                next_tick.set(now + interval);
+            } else if now + Duration::from_millis(8) >= next_tick.get() {
+                let next = next_tick.get() + interval;
+                next_tick.set(if next <= now { now + interval } else { next });
+                tick();
+                if !hidden.get() { interactive.restart(); }
+            }
+        }
         let Some(ui) = weak.upgrade() else { return };
         host_for_frame.frame(&ui);
     });
@@ -885,6 +922,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     show_startup_window(&ui,shortcut_only)?;
     let result = slint::run_event_loop_until_quit().map(|()| ());
     host.keyboard.borrow_mut().finish();
+    host.controller.borrow_mut().notifications.flush_writes();
     // Any remaining companion must settle after the event loop returns.
     // Neither a closed pipe nor a timer counts as process settlement.
     host.close_and_wait();
@@ -966,7 +1004,7 @@ fn wire_host_callbacks(ui: &App, host: &Rc<Host>) {
                 #[cfg(debug_assertions)]
                 INSTALL_PROBE.with(|slot| {
                     if let Some(probe) = slot.borrow_mut().as_mut() {
-                        if (action == "library-install" && target.as_str() == probe.product) || action == "dialog-confirm" {
+                        if (action == "library-product" && target.as_str() == probe.product) || action == "dialog-confirm" {
                             eprintln!("NX-INSTALL-PROBE {}", serde_json::json!({"kind":"intent","action":action.as_str(),"dialog":ui.get_dialog_open()}));
                         }
                     }
@@ -1260,7 +1298,8 @@ impl Host {
                 let _ = slint::quit_event_loop();
             }
         }
-        for message in self.wire.poll(64) {
+        let mut messages = self.wire.poll(64).into_iter().peekable();
+        while let Some(message) = messages.next() {
             match message {
                 WireMessage::Ready(ready) => {
                     let check = connection::verify_handshake(
@@ -1325,7 +1364,12 @@ impl Host {
                                 let _=crate::platform::notify_desktop(&title,&body);
                             }
                         } else {
-                            self.controller.borrow_mut().event(ui, &name, &data, seq);
+                            if name == "snapshot" {
+                                let more = matches!(messages.peek(), Some(WireMessage::Event { target, name, .. }) if target == "main" && name == "snapshot");
+                                self.controller.borrow_mut().apply_snapshot_frame(ui, &data, !more);
+                            } else {
+                                self.controller.borrow_mut().event(ui, &name, &data, seq);
+                            }
                             // A terminal snapshot and EOF can arrive together on Quit.
                             // Queue the best-effort notice before processing EOF.
                             if name=="snapshot" {self.publish_cloud_notice();}
@@ -1559,8 +1603,8 @@ impl Host {
         Some(UiInput::Activate(id,generation))=>{let rect=self.controller.borrow().activation_rect(id,generation,ui);if let Some(rect)=rect{activate_scene_control(ui,id,rect);
             if pad {self.probe_keyboard(ui,crate::platform::steam_keyboard::Gesture{id:Some(id),x:(rect.left+rect.right)/2.,y:(rect.top+rect.bottom)/2.});}
         }},
-        Some(UiInput::Reveal(from,to))=>{let size=ui.window().size().to_logical(ui.window().scale_factor());let margin=if ui.get_pad(){ui.get_pad_bottom_inset()+10.}else{20.};let edge=if ui.get_narrow_sidebar(){82.}else{242.};let overlay=ui.get_dialog_open()||ui.get_menu_open()||ui.get_content_open()||ui.get_gallery_open();let sidebar=!overlay&&to.right<=edge;let left=if overlay||sidebar{0.}else{edge};let right=if sidebar{edge}else{size.width};let dx=if to.left<left+8.{left+8.-to.left}else if to.right>right-8.{right-8.-to.right}else{0.};let upper=if pad&&!overlay&&!sidebar&&(ui.get_page()!="home"||ui.get_detail_open()){72.}else{10.};let dy=if to.top<upper{upper-to.top}else if to.bottom>size.height-margin{size.height-margin-to.bottom}else{0.};let mut dy=dy;
-          if pad&&dy!=0.&&(overlay||!sidebar){self.controller.borrow().scroll_pad_view(ui,-dy);dy=0.;}
+        Some(UiInput::Reveal(from,to))=>{let size=ui.window().size().to_logical(ui.window().scale_factor());let margin=if ui.get_pad(){ui.get_pad_bottom_inset()+10.}else{20.};let edge=if ui.get_narrow_sidebar(){82.}else{242.};let overlay=ui.get_dialog_open()||ui.get_menu_open()||ui.get_content_open()||ui.get_gallery_open();let sidebar=!overlay&&to.right<=edge;let left=if overlay||sidebar{0.}else{edge};let right=if sidebar{edge}else{size.width};let dx=if to.left<left+8.{left+8.-to.left}else if to.right>right-8.{right-8.-to.right}else{0.};let settings_form=self.controller.borrow().settings_form_focused();let upper=if (pad||settings_form)&&!overlay&&!sidebar&&(ui.get_page()!="home"||ui.get_detail_open()){72.}else{10.};let dy=if to.top<upper{upper-to.top}else if to.bottom>size.height-margin{size.height-margin-to.bottom}else{0.};let mut dy=dy;
+          if (pad||settings_form)&&dy!=0.&&(overlay||!sidebar){self.controller.borrow().scroll_pad_view(ui,-dy);dy=0.;}
           if (!pad||!overlay)&&(dx!=0.||dy!=0.){let position=slint::LogicalPosition::new(((from.left+from.right)/2.).clamp(left+8.,(right-8.).max(left+8.)),((from.top+from.bottom)/2.).clamp(12.,(size.height-margin).max(12.)));let _=ui.window().dispatch_event_with_result(slint::platform::WindowEvent::PointerScrolled{position,delta_x:dx,delta_y:dy});}},None=>(),}}
 
     fn set_connection(&self, ui: &App, next: Connection) {
@@ -1610,6 +1654,7 @@ pub(crate) fn activate_scene_control(ui:&App,id:i32,rect:crate::input::Rect){cra
 #[cfg(test)]
 mod tray_tests {
     use super::*;
+    include!("pad_walk_tests.rs");
     use crate::platform::tray::{TrayCapability, TrayIntent, TrayPage};
     use slint::platform::{software_renderer::{MinimalSoftwareWindow, RepaintBufferType}, Platform, PlatformError, WindowAdapter};
     use std::cell::Cell;
@@ -1769,6 +1814,199 @@ mod tray_tests {
     }
 
     #[test]
+    fn compiled_settings_index_tracks_reflow_scroll_and_keyboard_pad_focus() {
+        use crate::input::{Direction, PadAction};
+        use slint::{LogicalPosition, PhysicalSize, platform::{Key, WindowEvent}};
+        let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        let clock = Rc::new(Cell::new(Duration::ZERO));
+        slint::platform::set_platform(Box::new(FixturePlatform(window.clone(), clock.clone()))).unwrap();
+        let ui = App::new().unwrap();
+        let (host, _requests) = fixture_host(Connection::Ready);
+        wire_host_callbacks(&ui, &host);
+        window.set_size(PhysicalSize::new(1436, 904));
+        ui.show().unwrap();
+        let capture = std::env::var_os("NEXUS_SETTINGS_CAPTURE").map(std::path::PathBuf::from);
+        {
+            let mut c = host.controller.borrow_mut();
+            *c = Controller::new(Lang::new("cs"));
+            c.page = "settings".into();
+            c.set_tray_capability(TrayCapability::Published);
+            c.apply_snapshot(&ui, &serde_json::json!({"settings":{"firstRunCompleted":true,"interfaceLanguage":"cs","closeToTray":true},"auth":{"stored":true,"username":"fixture","player":"Demo","gamertag":"Demo"}}));
+        }
+        if let Some(dir) = &capture {
+            ui.set_ambient(slint::Image::load_from_path(&dir.join("ambient.png")).unwrap());
+            ui.set_ambient_loaded(true);
+        }
+        ui.set_settings_language_value("čeština".into());
+        ui.set_settings_language_enabled(true);
+        ui.set_settings_scale_visible(true);
+        ui.set_settings_scale_enabled(true);
+        ui.set_settings_scale_value("125%".into());
+        ui.set_settings_tray_editable(true);
+        ui.set_settings_auto_update_enabled(true);
+        ui.set_settings_auto_update_on(true);
+        ui.set_settings_auto_steam_enabled(true);
+        ui.set_settings_launcher_check_enabled(true);
+        ui.set_settings_launcher_steam_enabled(true);
+        ui.set_settings_update_all_visible(true);
+        ui.set_show_update(true);
+        ui.set_update_available(true);
+        ui.set_update_label(Lang::new("cs").t("ui.update_available_ff8b555").into());
+        ui.set_settings_libraries_visible(true);
+        ui.set_settings_library_locations(std::rc::Rc::new(slint::VecModel::from(vec![
+            crate::generated::LibraryLocationRow { id:"default".into(), name:"Nexus".into(), path:"/Games/Nexus".into(), is_default:true, available:true, ..Default::default() },
+            crate::generated::LibraryLocationRow { id:"ssd".into(), name:"SSD".into(), path:"/Games/SSD".into(), available:true, removable:true, default_focus_id:6700, remove_focus_id:6701, ..Default::default() },
+        ])).into());
+        ui.set_settings_offline_visible(true);
+        ui.set_settings_portable_visible(true);
+        ui.set_settings_native_sdk_check(true);
+        ui.set_settings_bandwidth_active(true);
+        ui.set_settings_bandwidth_limit("25".into());
+        ui.set_settings_bandwidth_help(Lang::new("cs").t("ui.0_unlimited_applies_to_active_and_future_game_do_2374ba9").into());
+        ui.set_settings_bandwidth_disabled(false);
+        ui.set_settings_bandwidth_can_toggle(true);
+        ui.set_settings_bandwidth_can_save(true);
+        ui.set_settings_shader_enabled(true);
+        ui.set_settings_diagnostics_editable(true);
+        ui.set_settings_diagnostics_can_save(true);
+        {
+            let mut c = host.controller.borrow_mut();
+            c.prepare_input_frame(&ui);
+            c.finish_input_frame(&ui);
+        }
+        let draw = |name:&str| {
+            let size = window.size();
+            let mut pixels = vec![slint::Rgb8Pixel::default(); (size.width*size.height) as usize];
+            for _ in 0..6 {
+                clock.set(clock.get() + Duration::from_millis(40));
+                slint::platform::update_timers_and_animations();
+                window.draw_if_needed(|r| { r.render(&mut pixels, size.width as usize); });
+                let mut c = host.controller.borrow_mut();
+                GEOMETRY_QUEUE.with(|slot| {
+                    for rect in slot.borrow().as_ref().unwrap().lock().unwrap().drain(..) {
+                        c.publish_geometry(rect);
+                    }
+                });
+                c.flush_geometry();
+                ui.global::<crate::generated::Focus>().set_focused(c.focused);
+            }
+            if let Some(dir) = capture.as_ref().filter(|_|!name.is_empty()) {
+                let shot = ui.window().take_snapshot().unwrap();
+                image::RgbaImage::from_raw(shot.width(),shot.height(),shot.as_bytes().to_vec()).unwrap().save(dir.join(format!("{name}.png"))).unwrap();
+            }
+        };
+        let rect = |id| host.controller.borrow().registry.rect(id).unwrap_or_else(||panic!("missing {id}"));
+        let focus = |id| host.controller.borrow_mut().focus_moved(&ui,id);
+        let press = |action| {
+            let effect = host.controller.borrow_mut().pad_action(&ui, &host.wire, action);
+            host.apply_input_from(&ui, effect, true);
+            draw("");
+        };
+        let key = |k:Key| {
+            let key:slint::SharedString = k.into();
+            let effect = host.controller.borrow_mut().key(&ui,&host.wire,&key,false,false,false,false);
+            host.apply_input(&ui,effect);
+            draw("");
+        };
+        let scroll = |dy| {
+            let position = LogicalPosition::new(660.,450.);
+            ui.window().dispatch_event(WindowEvent::PointerMoved{position});
+            ui.window().dispatch_event(WindowEvent::PointerScrolled{position,delta_x:0.,delta_y:dy});
+            draw("");
+        };
+        draw("");
+        focus(6100);
+        ui.global::<crate::generated::Focus>().set_keyboard(true);
+        draw("wide");
+        assert!(rect(1060).bottom <= 62.);
+        assert!((rect(6101).left - rect(6102).right - 16.).abs() < 2.);
+        let check_actions = || {
+            let (all, check, quit, notes) = (rect(6122), rect(6120), rect(6125), rect(6128));
+            assert!(all.bottom < check.top || (all.top == check.top && all.right < check.left));
+            assert_eq!(check.top, quit.top);
+            assert!((quit.left - check.right - 10.).abs() < 1.);
+            assert!(quit.bottom < notes.top || (quit.top == notes.top && quit.right < notes.left));
+            assert!(quit.right <= window.size().width as f32 && notes.bottom < rect(6124).top);
+            focus(6122);
+            for id in [6120, 6125, 6128] {
+                key(Key::Tab);
+                assert_eq!(host.controller.borrow().focused, id);
+            }
+        };
+        window.set_size(PhysicalSize::new(1213, 868));
+        draw("quit-1213");
+        check_actions();
+        window.set_size(PhysicalSize::new(1436, 904));
+        draw("");
+        let start = rect(6100).top;
+        let fixed = rect(6207).top;
+        focus(6206);
+        key(Key::Tab);
+        assert_eq!(host.controller.borrow().focused, 6207);
+        key(Key::Return);
+        draw("libraries");
+        let add = rect(6690).top;
+        assert!((110.0..560.0).contains(&add), "{add}");
+        assert_eq!(rect(6207).top, fixed);
+        scroll(-140.);
+        assert!(rect(6690).top < add - 50.);
+        scroll(-265.);
+        draw("wheel");
+        ui.set_settings_saved_management_open(true);
+        ui.set_settings_player_card_visible(true);
+        ui.set_settings_native_sdk_check(false);
+        ui.set_settings_portable_visible(false);
+        draw("");
+        focus(6207);
+        key(Key::Return);
+        assert!((rect(6690).top - add).abs() < 2.);
+        ui.set_settings_offline_visible(false);
+        ui.set_settings_native_sdk_check(true);
+        ui.set_settings_libraries_visible(false);
+        draw("conditional");
+        for id in [6204,6205,6207] { assert!(host.controller.borrow().registry.rect(id).is_none(),"{id}"); }
+        focus(6206);
+        key(Key::DownArrow);
+        assert_eq!(host.controller.borrow().focused,6208);
+        key(Key::Return);
+        assert!((70.0..250.0).contains(&rect(6162).top));
+        ui.set_settings_libraries_visible(true);
+        ui.set_settings_offline_visible(true);
+        ui.set_settings_portable_visible(true);
+        window.set_size(PhysicalSize::new(800,720));
+        ui.set_narrow_page(true);
+        ui.set_narrow_sidebar(true);
+        draw("");
+        focus(6200);
+        key(Key::Return);
+        focus(6100);
+        draw("narrow");
+        check_actions();
+        assert!(rect(6101).right <= 800. && rect(6128).right <= 800.);
+        assert!((rect(6100).top-start).abs() < 3.);
+        host.controller.borrow_mut().input_mode_changed(&ui,true);
+        draw("");
+        focus(6206);
+        press(PadAction::Direction(Direction::Down));
+        assert_eq!(host.controller.borrow().focused,6207);
+        press(PadAction::Accept);
+        press(PadAction::Direction(Direction::Right));
+        assert_eq!(host.controller.borrow().focused,6700);
+        draw("narrow-library");
+        focus(6210);
+        press(PadAction::Accept);
+        scroll(-10000.);
+        draw("end");
+        assert!(rect(6192).bottom <= 720. - ui.get_pad_bottom_inset() && rect(6192).top > 62.);
+        let end = rect(6192).bottom;
+        scroll(-10000.);
+        assert_eq!(rect(6192).bottom,end);
+        focus(6200);
+        press(PadAction::Accept);
+        assert!(rect(6100).top > 62.);
+    }
+
+    #[test]
     fn settings_quit_is_controller_reachable_and_reuses_safe_download_confirmation() {
         use crate::input::{Direction, PadAction};
         let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
@@ -1782,7 +2020,7 @@ mod tray_tests {
         {
             let mut c = host.controller.borrow_mut();
             c.page = "settings".into();
-            c.implemented.extend(["prepare-steam-shortcut", "add-to-steam"].map(str::to_owned));
+            c.implemented.extend(["prepare-steam-shortcut", "add-to-steam", "component-updates-plan"].map(str::to_owned));
             c.set_tray_capability(TrayCapability::Published);
             c.input_mode_changed(&ui, true);
             c.apply_snapshot(&ui, &serde_json::json!({"settings":{"firstRunCompleted":true,"closeToTray":true}}));
@@ -1812,13 +2050,14 @@ mod tray_tests {
         assert_eq!(ui.get_settings_launcher_quit_label(), "Quit Nexus");
         {
             let mut c = host.controller.borrow_mut();
-            let steam = c.registry.rect(6121).unwrap();
+            let check = c.registry.rect(6120).unwrap();
             let quit = c.registry.rect(6125).unwrap();
-            assert_eq!(steam.top, quit.top);
-            assert!(steam.right < quit.left);
-            c.focus_moved(&ui, 6121);
+            assert_eq!(check.top, quit.top);
+            assert!(check.right < quit.left && quit.bottom < c.registry.rect(6121).unwrap().top);
+            c.focus_moved(&ui, 6120);
         }
         press(PadAction::Direction(Direction::Right));
+        draw();
         assert_eq!(host.controller.borrow().focused, 6125);
         press(PadAction::Accept);
         assert!(host.close_requested.get() && ui.get_shutdown_pending());

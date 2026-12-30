@@ -5,10 +5,140 @@ use slint::platform::{Platform,PlatformError,WindowAdapter};
 use slint::platform::software_renderer::{MinimalSoftwareWindow,RepaintBufferType};
 use std::{cell::{Cell,RefCell},rc::Rc,time::Duration};
 use crate::controller::{Controller,FocusRectDto,UiInput,DialogState};
+#[path = "library_flow_tests.rs"]
+mod library_flow_tests;
 struct ScenePlatform{window:Rc<MinimalSoftwareWindow>,clock:Rc<Cell<Duration>>}
 impl Platform for ScenePlatform{
  fn create_window_adapter(&self)->Result<Rc<dyn WindowAdapter>,PlatformError>{Ok(self.window.clone())}
  fn duration_since_start(&self)->Duration{self.clock.get()}
+}
+
+#[test]
+fn store_05_manual_charts_keep_identity_and_open_only_the_current_game() {
+    use crate::{domain::json::Json, input::{Direction,PadAction}};
+    use serde_json::json;
+    use slint::{LogicalPosition,Model,platform::{Key,PointerEventButton,WindowEvent}};
+    let window=MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    let clock=Rc::new(Cell::new(Duration::ZERO));
+    slint::platform::set_platform(Box::new(ScenePlatform{window:window.clone(),clock:clock.clone()})).unwrap();
+    let ui=crate::generated::App::new().unwrap();
+    window.set_size(PhysicalSize::new(1640,944));ui.show().unwrap();
+    let ctrl=Rc::new(RefCell::new(Controller::new(crate::i18n::Lang::new("en"))));
+    let (wire,_requests)=crate::wire::Wire::capturing_for_tests();
+    let reports=Rc::new(RefCell::new(Vec::new()));let out=reports.clone();
+    ui.global::<crate::generated::Focus>().on_publish(move|generation,id,layer,x,y,width,height,enabled|out.borrow_mut().push(FocusRectDto{generation,id,layer,x,y,width,height,enabled}));
+    let c=ctrl.clone();let back=ui.as_weak();let w=wire.clone();
+    ui.on_intent(move|action,target,value|{if crate::scene_input::intent_allowed(){if let Some(ui)=back.upgrade(){c.borrow_mut().intent(&ui,&w,"charts-fixture",&crate::domain::connection::Connection::Ready,&action,&target,&value);}}});
+    let c=ctrl.clone();let back=ui.as_weak();
+    ui.global::<crate::generated::Focus>().on_request(move|id,_|{if crate::scene_input::focus_requested(id){if let Some(ui)=back.upgrade(){c.borrow_mut().focus_moved(&ui,id);}}});
+    let capture=std::env::var_os("NEXUS_LIBRARY_CAPTURE").map(std::path::PathBuf::from);
+    let frame=|name:&str| {
+        let size=window.size();let mut pixels=vec![Rgb8Pixel::default();(size.width*size.height) as usize];
+        for _ in 0..6 {clock.set(clock.get()+Duration::from_millis(40));slint::platform::update_timers_and_animations();window.draw_if_needed(|r|{r.render(&mut pixels,size.width as usize);});}
+        let mut c=ctrl.borrow_mut();for rect in reports.borrow_mut().drain(..){c.publish_geometry(rect);}c.flush_geometry();
+        if let Some(dir)=capture.as_ref().filter(|_|!name.is_empty()) {
+            let shot=ui.window().take_snapshot().unwrap();
+            image::RgbaImage::from_raw(shot.width(),shot.height(),shot.as_bytes().to_vec()).unwrap().save(dir.join(format!("087-{name}.png"))).unwrap();
+        }
+    };
+    let pid=|i:usize|format!("AAA{i:09}");
+    let mut games=vec![];
+    for (i,title) in ["A Game About Digging a Hole","Age of Mythology: Retold","Forza Horizon 5","Forza Horizon 6","Gears of War: E-Day","Grounded","Minecraft Dungeons","Sea of Thieves"].iter().enumerate(){
+        let mut game=json!({"id":i.to_string(),"title":title,"installState":"ready"});
+        if matches!(i,2|5){game["storeId"]=json!(pid(i));}
+        if let Some(rank)=[5,7,4,3,0].iter().position(|v|*v==i){game["lastPlayed"]=json!((chrono::Utc::now()-chrono::Duration::days(rank as i64)).to_rfc3339());}
+        if let Some(dir)=&capture {
+            let mut c=ctrl.borrow_mut();
+            let load=|name:String|slint::Image::load_from_path(&dir.join(name)).unwrap();
+            let url=format!("fixture:{i}");game["coverUrl"]=json!(url);
+            c.images().insert_fixture(format!("nexus-thumb:{url}"),load(format!("{i}.png")));
+            c.images().insert_fixture(format!("nexus-blur:{url}"),load("ambient.png".into()));
+            if let Some(name)=match i{3=>Some("forza"),4=>Some("gears"),6=>Some("dungeons"),_=>None}{
+                let url=format!("fixture:hero:{i}");game["heroUrl"]=json!(url);
+                c.images().insert_fixture(format!("nexus-blur:{url}"),load("ambient.png".into()));
+                c.images().insert_fixture(url,load(format!("{name}-hero.png")));
+            }
+        }
+        games.push(game);
+    }
+    ctrl.borrow_mut().page="store".into();
+    ctrl.borrow_mut().apply_snapshot(&ui,&json!({"settings":{"firstRunCompleted":true,"market":"US"},"auth":{"stored":true,"username":"fixture","player":"Demo","gamertag":"Demo"},"games":games}));
+    let feed=|indices:&[usize]|{
+        let products=indices.iter().map(|&i|json!({"productId":pid(i),"title":games[i]["title"],"publisher":"Xbox Game Studios","posterUrl":games[i]["coverUrl"],"heroUrl":games[i]["heroUrl"],"purchasePrice":"$29.99","includedWith":if i==1||i==7{"Game Pass"}else{""},"installability":if i==4{"unknown"}else{"supported"}})).collect::<Vec<_>>();
+        let mut c=ctrl.borrow_mut();c.store.chart_indices=(0..products.len().min(3)).collect();
+        c.store.featured=Some(Json::from_value(&json!({"products":products})));c.paint(&ui);
+    };
+    let pointer=|id|{
+        let r=ctrl.borrow().registry.rect(id).unwrap();let position=LogicalPosition::new((r.left+r.right)/2.,(r.top+r.bottom)/2.);
+        for event in [WindowEvent::PointerMoved{position},WindowEvent::PointerPressed{position,button:PointerEventButton::Left},WindowEvent::PointerReleased{position,button:PointerEventButton::Left},WindowEvent::PointerExited]{ui.window().dispatch_event(event);}
+        frame("");
+    };
+    let dispatch=|effect:Option<UiInput>|{
+        if let Some(UiInput::Activate(id,generation))=effect {
+            let rect=ctrl.borrow().activation_rect(id,generation,&ui).expect("owned chart control");
+            crate::app::activate_scene_control(&ui,id,rect);
+        }
+        frame("");
+    };
+    let key=|key:Key|{let text:slint::SharedString=key.into();let effect=ctrl.borrow_mut().keyboard_input(&ui,&wire,&text,false,false,false,false);dispatch(effect);};
+    let pad=|action|{let effect=ctrl.borrow_mut().pad_action(&ui,&wire,action);dispatch(effect);};
+    feed(&[3,6,4,2,1,7,0,5]);frame("wide");
+    assert_eq!(ui.get_store_featured().row_count(),3);
+    assert_eq!(ui.get_store_rows().row_data(0).unwrap().cards.row_data(0).unwrap().product_id.as_str(),pid(2));
+    let chart_targets=|count:usize|{
+        for id in 3101..=3105 {assert!(ctrl.borrow().registry.rect(id).is_none(),"obsolete chart target {id}");}
+        for (i,id) in [3100,3106,3107].into_iter().enumerate(){assert_eq!(ctrl.borrow().registry.rect(id).is_some(),i<count,"chart target {id}");}
+    };
+    chart_targets(3);
+    // Both former arrow centers must be inert, not transparent buttons.
+    let hero=ctrl.borrow().registry.rect(3100).unwrap();
+    let right=ctrl.borrow().registry.rect(3106).unwrap().right;
+    for offset in [68.,20.] {
+        let position=LogicalPosition::new(right-offset,hero.top-38.);
+        for event in [WindowEvent::PointerMoved{position},WindowEvent::PointerPressed{position,button:PointerEventButton::Left},WindowEvent::PointerReleased{position,button:PointerEventButton::Left},WindowEvent::PointerExited]{ui.window().dispatch_event(event);}
+        frame("");assert_eq!(ui.get_store_featured_index(),0);assert!(!ui.get_detail_open());
+    }
+    ctrl.borrow_mut().focus_moved(&ui,3100);key(Key::RightArrow);assert_eq!(ctrl.borrow().focused,3106);
+    key(Key::DownArrow);assert_eq!(ctrl.borrow().focused,3107);
+    key(Key::LeftArrow);assert_eq!(ctrl.borrow().focused,3100);
+    key(Key::DownArrow);assert!((3110..3400).contains(&ctrl.borrow().focused));
+    pointer(3107);assert_eq!(ui.get_store_featured_index(),2);
+    pointer(3106);assert_eq!(ui.get_store_featured_index(),0);
+    pointer(3106);assert_eq!(ui.get_store_featured_index(),1);assert!(!ui.get_detail_open());
+    clock.set(clock.get()+Duration::from_secs(60));frame("second");assert_eq!(ui.get_store_featured_index(),1);
+    feed(&[6,4,3]);frame("");assert_eq!(ui.get_store_featured_index(),0);
+    pointer(3100);assert!(ui.get_detail_open());assert_eq!(ctrl.borrow().detail.product_id,pid(6));
+    ctrl.borrow_mut().intent(&ui,&wire,"charts-fixture",&crate::domain::connection::Connection::Ready,"detail-close","","");frame("");
+    window.set_size(PhysicalSize::new(800,720));ui.set_narrow_page(true);ui.set_narrow_sidebar(true);
+    feed(&[3,6,4,2,1,7,0,5]);frame("narrow");assert_eq!(ui.get_store_featured_index(),1);
+    chart_targets(3);
+    let rect=|id|ctrl.borrow().registry.rect(id).unwrap();
+    let (main,left,right)=(rect(3100),rect(3106),rect(3107));
+    assert!(left.top >= main.bottom+11. && right.top >= main.bottom+11.);
+    assert!(left.right+11. <= right.left && right.right <= main.right+1.);
+    ctrl.borrow_mut().focus_moved(&ui,3100);key(Key::DownArrow);assert_eq!(ctrl.borrow().focused,3106);
+    key(Key::Return);assert_eq!(ui.get_store_featured_index(),2);
+    ui.set_pad(true);ctrl.borrow_mut().input_mode_changed(&ui,true);frame("");
+    ctrl.borrow_mut().focus_moved(&ui,3100);pad(PadAction::Direction(Direction::Down));assert_eq!(ctrl.borrow().focused,3106);
+    pad(PadAction::Direction(Direction::Right));assert_eq!(ctrl.borrow().focused,3107);
+    pad(PadAction::Accept);assert_eq!(ui.get_store_featured_index(),1);
+    pad(PadAction::Direction(Direction::Up));assert_eq!(ctrl.borrow().focused,3100);
+    pad(PadAction::Accept);assert_eq!(ctrl.borrow().detail.product_id,pid(6));
+    pad(PadAction::Back);frame("");assert!(!ui.get_detail_open());
+    ui.set_narrow_page(false);ui.set_narrow_sidebar(false);window.set_size(PhysicalSize::new(1640,944));frame("");
+    ctrl.borrow_mut().focus_moved(&ui,3100);
+    for (direction,id) in [(Direction::Right,3106),(Direction::Down,3107),(Direction::Left,3100)] {
+        pad(PadAction::Direction(direction));assert_eq!(ctrl.borrow().focused,id);
+    }
+    pad(PadAction::Direction(Direction::Down));assert!((3110..3400).contains(&ctrl.borrow().focused));
+    window.set_size(PhysicalSize::new(800,720));ui.set_narrow_page(true);ui.set_narrow_sidebar(true);
+    feed(&[3,4]);frame("");assert_eq!(ui.get_store_featured_index(),0);chart_targets(2);
+    pointer(3106);assert_eq!(ui.get_store_featured_index(),1);
+    feed(&[5]);frame("single");assert_eq!(ui.get_store_featured_index(),0);
+    chart_targets(1);
+    feed(&[]);frame("");chart_targets(0);assert_eq!(ui.get_store_featured().row_count(),0);
+    assert_eq!(crate::i18n::Lang::new("cs").t("store.chart_games"),"Z žebříčků Microsoft Storu");
+    assert_eq!(crate::i18n::Lang::new("de").t("store.chart_games"),"From the Microsoft Store charts");
 }
 
 #[test]
@@ -50,9 +180,9 @@ fn sidebar_tabs_return_from_most_recent_game_detail() {
     };
     let tab_accent = |rect: crate::input::Rect| {
         let y = ((rect.top + rect.bottom) / 2.) as usize;
-        let x = rect.left as usize + 1;
+        // The marker and the hit target both start at the window edge.
         let pixels = pixels.borrow();
-        (pixels[y * 1280 + x], pixels[y * 1280 + x - 5])
+        (pixels[y * 1280 + 1], pixels[y * 1280 + 6])
     };
     let click_at = |x, y| {
         let position = slint::LogicalPosition::new(x, y);
@@ -62,7 +192,8 @@ fn sidebar_tabs_return_from_most_recent_game_detail() {
     };
     let click_tab = |id| {
         let rect = ctrl.borrow().registry.rect(id).unwrap_or_else(|| panic!("Sidebar tab {id} is not visible"));
-        click_at((rect.left + rect.right) / 2., (rect.top + rect.bottom) / 2.);
+        if id == 1101 || id == 1102 { assert_eq!((rect.left, rect.right), (0., 242.)); }
+        click_at(if id == 1102 { 1. } else { (rect.left + rect.right) / 2. }, (rect.top + rect.bottom) / 2.);
         rect
     };
     ctrl.borrow_mut().apply_snapshot(&ui, &json!({"settings":{"firstRunCompleted":true},
@@ -76,6 +207,7 @@ fn sidebar_tabs_return_from_most_recent_game_detail() {
         assert_eq!(ui.get_page(), page);
         assert!(!ui.get_detail_open(), "Switching pages must still close detail");
         let (active, sidebar) = tab_accent(tab);
+        assert_eq!(active, Rgb8Pixel { r: 0xf6, g: 0xf7, b: 0xf8 });
         assert_ne!(active, sidebar, "The visible {page} tab must be highlighted");
         // The first Most Recent row at this size is mouse-clickable even
         // when it is omitted from the gamepad focus registry.
@@ -156,9 +288,9 @@ fn route_motion_moves_the_live_scene_without_queuing_input_or_repaints() {
     };
     let marker_center = || {
         let px = pixels.borrow();
-        let x = 14;
+        let x = 1;
         let width = window.size().width as usize;
-        let ys: Vec<_> = (71..240).filter(|y| px[y * width + x] == Rgb8Pixel { r: 0x8e, g: 0x96, b: 0x9e }).collect();
+        let ys: Vec<_> = (71..240).filter(|y| px[y * width + x] == Rgb8Pixel { r: 0xf6, g: 0xf7, b: 0xf8 }).collect();
         if ys.is_empty() { None } else { Some(ys[ys.len() / 2]) }
     };
     let open = |id: &str| ctrl.borrow_mut().intent(&ui, &wire, "inert", &ready, "open-library-game", id, "");
@@ -168,6 +300,8 @@ fn route_motion_moves_the_live_scene_without_queuing_input_or_repaints() {
     frame(16);
     frame(16);
     let home = marker_center().unwrap();
+    let pitch = (rect(1102).top - rect(1101).top) as usize;
+    assert_eq!(pitch, 48, "46 px row with 2 px spacing");
     let search = rect(1010);
     ui.set_pad(true);
     ctrl.borrow_mut().focus_moved(&ui, 1102);
@@ -180,7 +314,7 @@ fn route_motion_moves_the_live_scene_without_queuing_input_or_repaints() {
     assert_eq!(ui.get_page(), "library");
     frame(1);
     frame(24);
-    assert!((home + 1..home + 53).contains(&marker_center().unwrap()));
+    assert!((home + 1..home + pitch).contains(&marker_center().unwrap()));
     click_tab(1101);
     assert_eq!(ui.get_page(), "home");
     frame(4);
@@ -190,8 +324,87 @@ fn route_motion_moves_the_live_scene_without_queuing_input_or_repaints() {
     assert_eq!(ui.get_page(), "store");
     frame(1);
     frame(128);
-    assert_eq!(marker_center(), Some(home + 106));
+    assert_eq!(marker_center(), Some(home + 2 * pitch));
     assert_eq!(rect(1010).left, search.left, "Shared search bar must stay fixed");
+
+    // Sample the whole rail, including the space between the two link groups.
+    let rail = || -> usize {
+        let px = pixels.borrow();
+        let ys: Vec<_> = (0..800).filter(|y| px[y * 1280 + 1] == Rgb8Pixel { r: 0xf6, g: 0xf7, b: 0xf8 }).collect();
+        assert_eq!(ys.len(), 32, "one continuous selection marker");
+        ys[16]
+    };
+    let capture = |name: &str| {
+        if let Some(dir) = std::env::var_os("NEXUS_SIDEBAR_MOTION_CAPTURE") {
+            let shot = ui.window().take_snapshot().unwrap();
+            image::RgbaImage::from_raw(shot.width(), shot.height(), shot.as_bytes().to_vec()).unwrap()
+                .save(std::path::PathBuf::from(dir).join(format!("{name}.png"))).unwrap();
+        }
+    };
+    let center = |id| { let r = rect(id); ((r.top + r.bottom) / 2.) as usize };
+    let (store, settings, queue) = (center(1103), center(1104), center(1003));
+    capture("store");
+    click_tab(1104);
+    assert_eq!(ui.get_page(), "settings");
+    frame(1); frame(42);
+    capture("to-footer");
+    assert!((store + 1..settings).contains(&rail()));
+    frame(128);
+    capture("settings");
+    assert_eq!(rail(), settings);
+    ui.window().dispatch_event(WindowEvent::PointerMoved { position: slint::LogicalPosition::new(80., queue as f32) });
+    frame(8);
+    assert_eq!(rail(), settings, "hover alone is not navigation");
+    ui.set_pad(true);
+    ctrl.borrow_mut().focus_moved(&ui, 1003);
+    frame(8);
+    assert_eq!(ui.get_page(), "settings");
+    assert_eq!(rail(), settings, "focus alone is not navigation");
+    ui.set_pad(false);
+    click_tab(1003);
+    assert_eq!(ui.get_page(), "downloads");
+    frame(1); frame(42);
+    let down = rail();
+    capture("down");
+    assert!((settings + 1..queue).contains(&down));
+    frame(128);
+    assert_eq!(rail(), queue);
+    capture("queue");
+    click_tab(1104);
+    assert_eq!(ui.get_page(), "settings");
+    frame(1); frame(42);
+    let up = rail();
+    capture("up");
+    assert!((settings + 1..queue).contains(&up));
+    click_tab(1003);
+    frame(1);
+    assert!(rail().abs_diff(up) <= 2, "reversal must start in flight");
+    capture("reverse");
+    frame(30);
+    capture("reversed");
+    assert!((up + 1..queue).contains(&rail()));
+    ui.set_reduce_motion(true);
+    frame(1);
+    assert_eq!(rail(), queue);
+    click_tab(1104);
+    frame(1);
+    assert_eq!(rail(), settings);
+    ui.set_reduce_motion(false);
+    frame(1);
+    assert_eq!(rail(), settings, "no replay after motion is re-enabled");
+    ui.set_queue_preview_count(1);
+    frame(1);
+    capture("busy");
+    assert_eq!(rail(), settings - 12, "busy shortcut grows upwards without a transition");
+    ui.set_queue_preview_count(0);
+    frame(1); frame(8);
+    assert_eq!(rail(), settings);
+    click_tab(1103);
+    frame(1); frame(42);
+    capture("to-store");
+    assert!((store + 1..settings).contains(&rail()));
+    frame(128);
+    assert_eq!(rail(), store);
 
     open("first");
     assert!(ui.get_detail_open());
@@ -256,7 +469,7 @@ fn route_motion_moves_the_live_scene_without_queuing_input_or_repaints() {
     ui.set_reduce_motion(true);
     click_tab(1102);
     frame(1);
-    assert_eq!(marker_center(), Some(home + 53));
+    assert_eq!(marker_center(), Some(home + pitch));
     open("first");
     frame(1);
     frame(1);
@@ -354,6 +567,362 @@ fn global_search_enter_shows_store_results_from_game_detail() {
 }
 
 #[test]
+fn home_shelf_motion_and_recent_geometry() {
+    use crate::generated::Focus;
+    use serde_json::json;
+    use slint::{LogicalPosition, Model, platform::{PointerEventButton::Left, WindowEvent}};
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    let clock = Rc::new(Cell::new(Duration::ZERO));
+    slint::platform::set_platform(Box::new(ScenePlatform {window: window.clone(), clock: clock.clone()})).unwrap();
+    let ui = crate::generated::App::new().unwrap();
+    window.set_size(PhysicalSize::new(1920,1080));
+    ui.show().unwrap();
+    let mut c = Controller::new(crate::i18n::Lang::new("en"));
+    let positions = Rc::new(RefCell::new(std::collections::HashMap::new()));
+    let out = positions.clone();
+    let focus = ui.global::<Focus>();
+    focus.on_publish(move |_,id,_,x,y,w,h,_| { out.borrow_mut().insert(id, (x,y,w,h)); });
+    let rect = |id| positions.borrow()[&id];
+    let picks = Rc::new(RefCell::new(Vec::new()));
+    let events = picks.clone();
+    ui.on_intent(move |action,key,_| events.borrow_mut().push((action,key)));
+    let capture = std::env::var_os("NEXUS_LIBRARY_CAPTURE").map(std::path::PathBuf::from);
+    let save = |name: &str| if let Some(dir) = &capture {
+        let shot = ui.window().take_snapshot().unwrap();
+        image::RgbaImage::from_raw(shot.width(),shot.height(),shot.as_bytes().to_vec()).unwrap()
+            .save(dir.join(format!("111-{name}.png"))).unwrap();
+    };
+    let mut pixels = vec![Rgb8Pixel::default(); 1920*1080];
+    let mut frame = |c: &mut Controller, n| for _ in 0..n {
+        clock.set(clock.get()+Duration::from_millis(20));
+        slint::platform::update_timers_and_animations();
+        c.sync_home_shelves(&ui);
+        window.draw_if_needed(|r| { r.render(&mut pixels,window.size().width as usize); });
+    };
+    let click = |position| for e in [WindowEvent::PointerMoved{position}, WindowEvent::PointerPressed{position,button:Left}, WindowEvent::PointerReleased{position,button:Left}] {ui.window().dispatch_event(e);};
+    let center = |id| { let (x,y,w,h) = rect(id); LogicalPosition::new(x+w/2.,y+h/2.) };
+    let games = ["BioShock Infinite", "Schedule I", "Minecraft Legends", "Farming Simulator 25", "Killer Instinct"].iter().enumerate().map(|(i,title)| json!({
+        "id":format!("played-{i}"),"title":title,"path":"/inert","installState":"ready","coverUrl":format!("fixture:{i}"),"lastPlayed":format!("2026-11-{}T08:00:00Z",27-i)
+    })).collect::<Vec<_>>();
+    for i in 0..30 {
+        let mut buf = slint::SharedPixelBuffer::<Rgb8Pixel>::new(80,80);
+        buf.make_mut_slice().fill(Rgb8Pixel {r: (65+i*47%180) as u8,g:(80+i*71%160) as u8,b:(95+i*23%150) as u8});
+        c.images().insert_fixture(format!("nexus-thumb:fixture:{i}"),slint::Image::from_rgb8(buf));
+    }
+    c.apply_snapshot(&ui,&json!({"settings":{"firstRunCompleted":true},"games":games}));
+    c.store.featured = Some(crate::domain::json::Json::from_value(&json!({"products":(0..30).map(|i|json!({"productId":format!("AAA{i:09}"),"title":format!("Game {i}"),"squareUrl":format!("fixture:{i}")})).collect::<Vec<_>>()})));
+    c.paint(&ui);
+    focus.set_keyboard(true);
+    frame(&mut c,20);
+    assert_eq!((rect(1110).2,rect(1110).3),(210.,112.));
+    assert_eq!((rect(1111).3,rect(1112).1-rect(1111).1),(82.,86.));
+    let generation = c.paint_generation;
+    let cols = ui.get_home_shelf_columns();
+    let start = rect(1250).0;
+    let stride = rect(1251).0-start;
+    let right = center(1062);
+    let card = center(1252);
+    save("start");
+    click(right);
+    let mut offsets = vec![];
+    for i in 0..21 {
+        frame(&mut c,1);
+        offsets.push(start-rect(1250).0);
+        if i == 7 { save("moving"); }
+    }
+    eprintln!("Home horizontal distance / 20 ms: {offsets:?}");
+    assert!(offsets.windows(2).all(|p| p[1]>=p[0] && p[1]-p[0]<stride*1.5));
+    assert!(offsets.windows(2).filter(|p| p[1]-p[0]>1.).count() >= 14);
+    assert!((offsets.last().unwrap()-stride*cols as f32).abs()<1.);
+    save("paged");
+    click(right); frame(&mut c,3); click(right); frame(&mut c,21);
+    assert!((start-rect(1250).0-stride*(3*cols).min(30-cols) as f32).abs()<1.);
+    click(right); frame(&mut c,21);
+    assert!((start-rect(1250).0-stride*(30-cols) as f32).abs()<1.);
+    assert_eq!(c.paint_generation,generation);
+    let cards = ui.get_home_secondary();
+    assert!(!cards.row_data(0).unwrap().loaded && cards.row_data(29).unwrap().loaded);
+    let end = rect(1250).0;
+    for _ in 0..3 {
+        ui.window().dispatch_event(WindowEvent::PointerScrolled{position:card,delta_x:110.,delta_y:0.});
+        frame(&mut c,1);
+    }
+    frame(&mut c,20);
+    assert!(rect(1250).0 > end+200.);
+    let before = rect(1250).0;
+    ui.window().dispatch_event(WindowEvent::PointerMoved{position:card});
+    ui.window().dispatch_event(WindowEvent::PointerPressed{position:card,button:Left});
+    for dx in [24.,60.,120.,160.] {
+        ui.window().dispatch_event(WindowEvent::PointerMoved{position:LogicalPosition::new(card.x+dx,card.y)});
+        frame(&mut c,1);
+    }
+    assert!(rect(1250).0>before+80.);
+    frame(&mut c,12);
+    ui.window().dispatch_event(WindowEvent::PointerReleased{position:LogicalPosition::new(card.x+160.,card.y),button:Left});
+    frame(&mut c,20);
+    assert!(picks.borrow().is_empty(),"drag must not open a game");
+    let index = ui.get_home_picks_first()+2;
+    click(center(1250+index)); frame(&mut c,5);
+    assert_eq!(picks.borrow().last().unwrap().1.as_str(),format!("AAA{index:09}"));
+    ui.window().dispatch_event(WindowEvent::ScaleFactorChanged{scale_factor:1.25});
+    window.set_size(PhysicalSize::new(1800,1020)); frame(&mut c,22); save("scaled");
+    ui.set_narrow_page(true); ui.set_narrow_sidebar(true);
+    window.set_size(PhysicalSize::new(1000,900)); frame(&mut c,22); save("compact");
+}
+
+#[test]
+fn sidebar_recents_fit_above_fixed_footer() {
+    use crate::{generated::Focus,input::{PadAction,Direction::{Up,Down}}};
+    use serde_json::json;
+    use slint::{LogicalPosition,Model,platform::{Key,PointerEventButton,WindowEvent}};
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    let clock = Rc::new(Cell::new(Duration::ZERO));
+    slint::platform::set_platform(Box::new(ScenePlatform {window: window.clone(),clock: clock.clone()})).unwrap();
+    let ui = crate::generated::App::new().unwrap();
+    window.set_size(PhysicalSize::new(1600,1313)); ui.show().unwrap();
+    let mut c = Controller::new(crate::i18n::Lang::new("en"));
+    let (wire, _requests) = crate::wire::Wire::capturing_for_tests();
+    let reports = Rc::new(RefCell::new(Vec::new())); let out = reports.clone();
+    let focus = ui.global::<Focus>();
+    focus.on_publish(move|generation,id,layer,x,y,width,height,enabled| out.borrow_mut().push(FocusRectDto{generation,id,layer,x,y,width,height,enabled}));
+    let capture = std::env::var_os("NEXUS_LIBRARY_CAPTURE").map(std::path::PathBuf::from);
+    let draw = |c:&mut Controller,name:&str| {
+        let size = window.size();
+        let mut pixels = vec![Rgb8Pixel::default();(size.width*size.height) as usize];
+        for _ in 0..8 {
+            clock.set(clock.get()+Duration::from_millis(40)); slint::platform::update_timers_and_animations();
+            c.frame(&ui,&wire);
+            window.draw_if_needed(|r|{r.render(&mut pixels,size.width as usize);});
+            for r in reports.borrow_mut().drain(..) { c.publish_geometry(r); } c.flush_geometry();
+        }
+        let shot = ui.window().take_snapshot().unwrap();
+        if let Some(dir) = capture.as_ref().filter(|_|!name.is_empty()) {
+            image::RgbaImage::from_raw(shot.width(),shot.height(),shot.as_bytes().to_vec()).unwrap()
+                .save(dir.join(format!("sidebar-{name}.png"))).unwrap();
+        }
+    };
+    let games = ["Minecraft Dungeons","Forza Horizon 6","Gears of War: E-Day","Grounded","Sea of Thieves",
+        "Age of Mythology: Retold","Forza Horizon 5","A Game About Digging a Hole","Emerald","Copper","Orbit","Lakeside"]
+        .iter().enumerate().map(|(i,title)| {
+            let art = [6,3,4,5,7,1,2,0,8,9,10,11][i];
+            let image = capture.as_ref().and_then(|dir|slint::Image::load_from_path(&dir.join(format!("{art}.png"))).ok()).unwrap_or_else(||{
+                let mut buf=slint::SharedPixelBuffer::<Rgb8Pixel>::new(80,80);
+                buf.make_mut_slice().fill(Rgb8Pixel{r:32+i as u8,g:155,b:105}); slint::Image::from_rgb8(buf)
+            });
+            c.images().insert_fixture(format!("nexus-thumb:fixture:{art}"), image);
+            json!({"id":format!("played-{i}"),"title":title,"installState":"ready","path":"/inert","coverUrl":format!("fixture:{art}"),"lastPlayed":format!("2026-11-{}T08:00:00Z",27-i)})
+        }).rev().collect::<Vec<_>>();
+    let mut state = json!({"settings":{"firstRunCompleted":true},"games":games});
+    c.apply_snapshot(&ui,&state);c.paint(&ui);
+    for (name,scale,w,h) in [("tall",1.,1600,1313),("short",1.,1600,720),("short125",1.25,2000,900),("tall125",1.25,2000,1641),("compact",1.,800,720),("again",1.,1600,1313)] {
+        ui.window().dispatch_event(WindowEvent::ScaleFactorChanged{scale_factor:scale});
+        ui.set_narrow_sidebar(w<1100); ui.set_narrow_page(w<1100); window.set_size(PhysicalSize::new(w,h));
+        draw(&mut c,"");draw(&mut c,name);
+        let rows = ui.get_recents();
+        eprintln!("{name}: rows={} settings={:?} queue={:?}",rows.row_count(),c.registry.rect(1104),c.registry.rect(1003));
+        assert_eq!(rows.row_count(),match name {"compact"=>0,"short"|"short125"=>5,_=>9});
+        assert_eq!(ui.get_recent_games().row_count(),3);
+        for (i,row) in rows.iter().enumerate() {
+            assert_eq!(row.id.as_str(),format!("played-{i}")); assert!(row.loaded);
+            let r=c.registry.rect(row.focus_id).unwrap_or_else(||panic!("{} missing, reported={}, targets={:?}",row.focus_id,c.registry.reported(row.focus_id),c.registry.candidates(0,0)));
+            assert_eq!(r.bottom-r.top,if i==0 {112.}else{82.});
+            if rows.row_count()>5 { assert!(r.bottom<=c.registry.rect(1104).unwrap().top-12.); }
+        }
+        if name=="short" {
+            c.input_mode_changed(&ui,true); c.focus_moved(&ui,1110);
+            for id in 1111..=1114 {
+                c.pad_action(&ui,&wire,PadAction::Direction(Down));assert_eq!(c.focused,id);
+                focus.set_focused(id);draw(&mut c,"");
+                assert!(c.registry.rect(id).unwrap().bottom<=c.registry.rect(1104).unwrap().top-12.);
+            }
+            draw(&mut c,"scrolled");c.focus_moved(&ui,1110);draw(&mut c,"");
+            c.input_mode_changed(&ui,false);c.focus_moved(&ui,1101);
+        }
+    }
+    let intents=Rc::new(RefCell::new(Vec::new()));let events=intents.clone();
+    ui.on_intent(move|action,key,_|events.borrow_mut().push((action.to_string(),key.to_string())));
+    let r=c.registry.rect(1118).unwrap(); let position=LogicalPosition::new((r.left+r.right)/2.,(r.top+r.bottom)/2.);
+    let button=PointerEventButton::Left;
+    for event in [WindowEvent::PointerMoved{position},WindowEvent::PointerPressed{position,button},WindowEvent::PointerReleased{position,button},WindowEvent::PointerExited] {ui.window().dispatch_event(event);}
+    assert_eq!(intents.borrow().last(),Some(&("open-library-game".into(),"played-8".into())));
+    c.input_mode_changed(&ui,true);c.focus_moved(&ui,1117);
+    for (direction,id) in [(Down,1118),(Down,1104),(Up,1118)] {
+        c.pad_action(&ui,&wire,PadAction::Direction(direction));assert_eq!(c.focused,id);
+        focus.set_focused(id);draw(&mut c,"");
+    }
+    draw(&mut c,"pad");c.input_mode_changed(&ui,false);
+    for (key,id) in [(Key::DownArrow,1104),(Key::UpArrow,1118)] {
+        let text:slint::SharedString=key.into();c.keyboard_input(&ui,&wire,&text,false,false,false,false);
+        assert_eq!(c.focused,id);draw(&mut c,"");
+    }
+    for (height,count) in [(973,5),(974,6),(1317,9),(1318,10)] {
+        window.set_size(PhysicalSize::new(1600,height));draw(&mut c,"");
+        assert_eq!(ui.get_recents().row_count(),count,"height={height}");
+        if count==5 {assert!(c.registry.rect(1118).is_none());assert_ne!(c.focused,1118);}
+    }
+    state["downloads"]=json!([{"id":"patch","gameId":"played-8","title":"Emerald","kind":"update","status":"running","phase":"downloading","progress":42}]);
+    c.apply_snapshot(&ui,&state);draw(&mut c,"busy");
+    assert_eq!(ui.get_recents().row_count(),9);assert_eq!(ui.get_recents().row_data(8).unwrap().detail,"Updating");
+    state["downloads"]=json!([]); c.apply_snapshot(&ui,&state);draw(&mut c,"");assert_eq!(ui.get_recents().row_count(),10);
+    let mut limited=games[6..].to_vec();limited.push(games[6].clone());
+    limited.push(json!({"id":"missing","title":"No history"}));limited.push(json!({"id":"invalid","title":"Invalid","lastPlayed":"invalid"}));
+    state["games"]=json!(limited);c.apply_snapshot(&ui,&state);draw(&mut c,"");
+    assert_eq!(ui.get_recents().iter().map(|r|r.id.to_string()).collect::<Vec<_>>(),(0..6).map(|i|format!("played-{i}")).collect::<Vec<_>>());
+    for count in [2,0] {
+        state["games"]=json!(&games[..count]);c.apply_snapshot(&ui,&state);draw(&mut c,&format!("history-{count}"));
+        assert_eq!(ui.get_recents().row_count(),count);
+    }
+}
+
+#[test]
+fn home_panorama_glow_follows_hover_keyboard_and_pad() {
+    use crate::{generated::Focus, input::{Direction,PadAction}};
+    use serde_json::json;
+    use slint::{LogicalPosition, platform::{Key, WindowEvent}};
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    let clock = Rc::new(Cell::new(Duration::ZERO));
+    slint::platform::set_platform(Box::new(ScenePlatform {window: window.clone(),clock: clock.clone()})).unwrap();
+    let ui = crate::generated::App::new().unwrap();
+    let renders = Rc::new(Cell::new(0));
+    let count = renders.clone();
+    ui.on_panorama_outline(move |w,h,l,r,s| {
+        count.set(count.get()+1);
+        crate::ui::panorama::outline(w,h,l,r,s)
+    });
+    window.set_size(PhysicalSize::new(1600,960)); ui.show().unwrap();
+    let mut c = Controller::new(crate::i18n::Lang::new("en"));
+    let (wire, _requests) = crate::wire::Wire::capturing_for_tests();
+    let reports = Rc::new(RefCell::new(Vec::new())); let out = reports.clone();
+    let focus = ui.global::<Focus>();
+    focus.on_publish(move|generation,id,layer,x,y,width,height,enabled| out.borrow_mut().push(FocusRectDto{generation,id,layer,x,y,width,height,enabled}));
+    let capture = std::env::var_os("NEXUS_LIBRARY_CAPTURE").map(std::path::PathBuf::from);
+    let frame = |c:&mut Controller,name:&str| {
+        for _ in 0..8 {clock.set(clock.get()+Duration::from_millis(40)); slint::platform::update_timers_and_animations();}
+        let shot = ui.window().take_snapshot().unwrap();
+        for r in reports.borrow_mut().drain(..) { c.publish_geometry(r); } c.flush_geometry();
+        let img = image::RgbaImage::from_raw(shot.width(),shot.height(),shot.as_bytes().to_vec()).unwrap();
+        if let Some(dir) = capture.as_ref().filter(|_|!name.is_empty()) { img.save(dir.join(format!("glow-{name}.png"))).unwrap(); }
+        img
+    };
+    let games = [(1,"Age of Mythology: Retold"),(3,"Forza Horizon 6"),(7,"Sea of Thieves")].into_iter().enumerate().map(|(i,(art,title))| {
+        let image = capture.as_ref().and_then(|dir|slint::Image::load_from_path(&dir.join(format!("{art}.png"))).ok()).unwrap_or_else(||{
+            let mut buf=slint::SharedPixelBuffer::<Rgb8Pixel>::new(80,80);
+            let v=[97,255,0][i]; buf.make_mut_slice().fill(Rgb8Pixel{r:v,g:v,b:v}); slint::Image::from_rgb8(buf)
+        });
+        c.images().insert_fixture(format!("nexus-thumb:fixture:{art}"), image);
+        json!({"id":format!("played-{i}"),"title":title,"installState":"ready","path":"/inert","coverUrl":format!("fixture:{art}"),"lastPlayed":format!("2026-11-{}T08:00:00Z",27-i)})
+    }).collect::<Vec<_>>();
+    c.apply_snapshot(&ui,&json!({"settings":{"firstRunCompleted":true},"games":games}));
+    c.paint(&ui); frame(&mut c,"");
+    let idle = frame(&mut c,"idle");
+    let ids = [1021,1201,1202];
+    let rects = ids.map(|id|c.registry.rect(id).unwrap());
+    let pointer = |x,y| ui.window().dispatch_event(WindowEvent::PointerMoved{position:LogicalPosition::new(x,y)});
+    let check = |img:&image::RgbaImage,selected:usize| {
+        for (i,r) in rects.iter().enumerate() {
+            let w=r.right-r.left; let h=r.bottom-r.top;
+            let changed=|x:f32,y:f32| {
+                let (x,y)=(x.round() as u32,y.round() as u32);
+                img.get_pixel(x,y)!=idle.get_pixel(x,y)
+            };
+            for step in 1..10 {
+                let t=step as f32/10.; let x=r.left+w*t; let y=r.top+h*t;
+                for (edge,start,sign) in [("top",r.top,1.),("bottom",r.bottom,-1.)] {
+                    let hit=(1..7).any(|n|changed(x,start+sign*n as f32));
+                    assert_eq!(hit,i==selected,"{edge} at {t} on card {i}, selected {selected}");
+                }
+                if i==selected {
+                    let shift=(0.5-t)*(h*0.19).min(72.);
+                    for x in [r.left+if i==0 {0.}else{shift}, r.right+if i==2 {0.}else{shift}] {
+                        assert!((-4..=4).any(|dx|changed(x+dx as f32,y)),"missing side {x},{y} card {i}");
+                    }
+                }
+            }
+        }
+    };
+    for (i,r) in rects.iter().enumerate() {
+        pointer((r.left+r.right)/2.,(r.top+r.bottom)/2.);
+        check(&frame(&mut c,&format!("hover-{i}")),i);
+    }
+    let warmed = renders.get();
+    for i in 0..2 {
+        let r=rects[i];
+        for (t,index) in [(0.2,i),(0.8,i+1)] {
+            pointer(r.right,r.top+(r.bottom-r.top)*t);check(&frame(&mut c,""),index);
+        }
+    }
+    assert_eq!(renders.get(),warmed,"moving across a seam reuses the geometry-bound masks");
+    ui.window().dispatch_event(WindowEvent::PointerExited);
+    assert!(frame(&mut c,"")==idle,"pointer exit must clear the outline");
+    pointer(rects[2].left+80.,rects[2].top+80.);frame(&mut c,"");
+    c.input_mode_changed(&ui,true);c.focus_moved(&ui,1021);frame(&mut c,"");
+    for (i,id) in ids.into_iter().enumerate() {
+        if i>0 { c.pad_action(&ui,&wire,PadAction::Direction(Direction::Right)); }
+        assert_eq!(c.focused,id); focus.set_focused(c.focused);
+        check(&frame(&mut c,&format!("pad-{i}")),i); check(&frame(&mut c,""),i);
+    }
+    c.input_mode_changed(&ui,false);
+    let key:slint::SharedString=Key::LeftArrow.into();
+    c.keyboard_input(&ui,&wire,&key,false,false,false,false);assert_eq!(c.focused,1201);
+    check(&frame(&mut c,"keyboard"),1);
+    c.focus_moved(&ui,1020); check(&frame(&mut c,"primary"),usize::MAX);
+    focus.set_keyboard(false); check(&frame(&mut c,""),2);
+    ui.window().dispatch_event(WindowEvent::PointerExited); check(&frame(&mut c,""),usize::MAX);
+    ui.set_narrow_page(true);ui.set_narrow_sidebar(true);window.set_size(PhysicalSize::new(800,720));
+    frame(&mut c,"");let narrow=frame(&mut c,"");let side=c.registry.rect(1202).unwrap();
+    pointer(side.left+20.,side.top+20.);let stacked=frame(&mut c,"stacked");
+    assert!(stacked!=narrow);ui.window().dispatch_event(WindowEvent::PointerExited);assert!(frame(&mut c,"")==narrow);
+
+    // At 2560 logical pixels the panorama reaches its 420px height cap and
+    // the middle card is 632px wide. Put dark art between bright neighbours.
+    let mut reordered = games.clone();
+    reordered[1]["lastPlayed"] = json!("2026-11-25T08:00:00Z");
+    reordered[2]["lastPlayed"] = json!("2026-11-26T08:00:00Z");
+    if capture.is_none() {
+        for art in [1,3,7] {
+            let black = slint::Image::from_rgb8(slint::SharedPixelBuffer::new(80,80));
+            c.images().insert_fixture(format!("nexus-thumb:fixture:{art}"),black);
+        }
+    }
+    c.apply_snapshot(&ui,&json!({"settings":{"firstRunCompleted":true},"games":reordered}));
+    for (scale,compact,w,h) in [(1.,false,2560,1200),(1.25,false,3200,1500),(1.,true,800,720),(1.25,true,1000,900)] {
+        ui.window().dispatch_event(WindowEvent::ScaleFactorChanged{scale_factor:scale});
+        ui.set_narrow_page(compact); ui.set_narrow_sidebar(compact);
+        window.set_size(PhysicalSize::new(w,h)); frame(&mut c,"");
+        let rest = frame(&mut c,&format!("{w}-idle"));
+        for (i,id) in ids.into_iter().enumerate() {
+            let r = c.registry.rect(id).unwrap();
+            if !compact { assert_eq!(r.bottom-r.top,420.); }
+            pointer((r.left+r.right)/2.,(r.top+r.bottom)/2.);
+            let lit = frame(&mut c,&format!("{w}-{i}"));
+            eprintln!("panorama {w} {i}: {} {} {} {}",r.left,r.top,r.right,r.bottom);
+            assert!(lit!=rest);
+            if capture.is_none() {
+                // Flood the card interior against the rendered light crest.
+                // A missing corner lets the fill escape to the outside edge.
+                let cut = if compact {0.} else {36.};
+                let left = ((r.left-cut)*scale).floor() as usize - 2;
+                let top = (r.top*scale).floor() as usize - 2;
+                let width = ((r.right+cut)*scale).ceil() as usize + 2-left;
+                let height = (r.bottom*scale).ceil() as usize + 2-top;
+                let mut seen = vec![false;width*height];
+                let mut stack = vec![width*(height/2)+width/2];
+                while let Some(p) = stack.pop() {
+                    if std::mem::replace(&mut seen[p],true) {continue;}
+                    let (x,y)=(p%width,p/width);
+                    let pixel=lit.get_pixel((left+x) as _,(top+y) as _);
+                    if pixel[0]>156 && pixel[1]>156 && pixel[2]>156 {continue;}
+                    assert!(x>0 && y>0 && x+1<width && y+1<height,"open contour {w} card {i} at {x},{y}");
+                    stack.extend([p-1,p+1,p-width,p+width]);
+                }
+            }
+            ui.window().dispatch_event(WindowEvent::PointerExited);
+            assert!(frame(&mut c,"")==rest);
+        }
+    }
+}
+
+#[test]
 fn gamepad_home_feedback_published_cards_arrows_hints_and_social() {
     use crate::input::{Direction::{Down,Left,Right},PadAction,PadFrame,PadInput};
     use crate::generated::Focus;
@@ -365,6 +934,7 @@ fn gamepad_home_feedback_published_cards_arrows_hints_and_social() {
     let clock=Rc::new(Cell::new(Duration::ZERO));
     slint::platform::set_platform(Box::new(ScenePlatform{window:window.clone(),clock:clock.clone()})).unwrap();
     let ui=crate::generated::App::new().unwrap();
+    ui.on_panorama_outline(crate::ui::panorama::outline);
     window.set_size(PhysicalSize::new(W as u32,H as u32));ui.show().unwrap();
     let ctrl=Rc::new(RefCell::new(Controller::new(crate::i18n::Lang::new("en"))));
     let (wire,_)=crate::wire::Wire::capturing_for_tests();
@@ -394,6 +964,7 @@ fn gamepad_home_feedback_published_cards_arrows_hints_and_social() {
     frame();assert!(ctrl.borrow().registry.rect(1060).is_some(),"mouse retains the Social shortcut");
     ctrl.borrow_mut().input_mode_changed(&ui,true);frame();
     assert!(ctrl.borrow().registry.rect(1060).is_none(),"no duplicate Social target in pad mode");
+    assert!(ctrl.borrow().registry.rect(1065).is_some(),"inline Social remains reachable by pad");
     ctrl.borrow_mut().input_mode_changed(&ui,false);frame();
     assert!(ctrl.borrow().registry.rect(1060).is_some(),"mouse target returns without a page repaint");
     ctrl.borrow_mut().input_mode_changed(&ui,true);ctrl.borrow_mut().paint(&ui);frame();
@@ -440,13 +1011,28 @@ fn gamepad_home_feedback_published_cards_arrows_hints_and_social() {
     ctrl.borrow_mut().focus_moved(&ui,1010);frame();assert_quiet_focus(1010);
     let home=ui.get_nav().row_data(0).unwrap().focus_id;
     ctrl.borrow_mut().focus_moved(&ui,home);dir(Right);assert_eq!(at(),1021);
-    assert_quiet_focus(1021);
-    dir(Right);assert_eq!(at(),1201,"right from lead reaches upper small card");
+    // The panorama has its own neutral contour, not a rectangular green Ring.
+    let assert_panorama=|selected| {
+        for id in [1021,1201,1202] {
+            let r=ctrl.borrow().registry.rect(id).unwrap();
+            let px=pixels.borrow();
+            for x in (r.left as usize+40..r.right as usize-40).step_by(12) {
+                for y in [r.top.round() as usize,r.bottom.round() as usize-5] {
+                    let lit=(y..y+5).any(|row| {let p=px[row*W+x];p.r>200&&p.g>200&&p.b>200&&p.b.abs_diff(p.r)<16});
+                    assert_eq!(lit,id==selected,"panorama edge on {id} at {x},{y}, selected {selected}");
+                }
+            }
+        }
+    };
+    assert_panorama(1021);
+    dir(Right);assert_eq!(at(),1201,"right from lead reaches the second game");
+    assert_panorama(1201);
     run(PadAction::Accept);assert_eq!(ctrl.borrow().detail.id,"played-1");pad_bar();
     run(PadAction::Back);assert_eq!(at(),1201);
-    dir(Down);assert_eq!(at(),1202,"down reaches lower small card");
+    dir(Right);assert_eq!(at(),1202,"right follows the panorama to the third game");
+    assert_panorama(1202);
     run(PadAction::Accept);assert_eq!(ctrl.borrow().detail.id,"played-2");
-    run(PadAction::Back);assert_eq!(at(),1202);dir(Left);assert_eq!(at(),1021);
+    run(PadAction::Back);assert_eq!(at(),1202);dir(Left);assert_eq!(at(),1201);dir(Left);assert_eq!(at(),1021);
     dir(Down);if at()==1020 {dir(Down);}
     assert!((1250..1265).contains(&at()),"down enters Picks cards, got {}",at());
     let shelf=|left,right,base,first:&dyn Fn()->i32| {
@@ -466,12 +1052,81 @@ fn gamepad_home_feedback_published_cards_arrows_hints_and_social() {
     let saved=at();let mut decoder=PadInput::new();let start=std::time::Instant::now();let mut pad=PadFrame::default();
     assert_eq!(decoder.poll(&pad,start,false).0,None);
     pad.buttons[8]=true;run(decoder.poll(&pad,start+Duration::from_millis(16),false).0.unwrap());assert!(ui.get_social_open());
-    ctrl.borrow_mut().focus_moved(&ui,9401);dir(Down);assert_ne!(at(),9401,"Down leaves the Social close button");
+    assert!(ctrl.borrow().registry.rect(9401).is_none());dir(Down);assert_ne!(at(),9401,"No ghost close target in the drawer");
     pad.buttons[8]=false;assert_eq!(decoder.poll(&pad,start+Duration::from_millis(32),false).0,None);
     pad.buttons[8]=true;run(decoder.poll(&pad,start+Duration::from_millis(48),false).0.unwrap());assert!(!ui.get_social_open());assert_eq!(at(),saved);
     window.set_size(PhysicalSize::new(800,600));frame();pad_bar();
     ui.set_install_content_open(true);frame();assert_eq!(ui.get_pad_bottom_inset(),0.);
     ui.set_install_content_open(false);ui.set_pad(false);frame();assert_eq!(ui.get_pad_bottom_inset(),0.);
+}
+
+#[test]
+fn pad_navigation_switches_only_inside_live_selectors() {
+    use crate::input::{Direction::*,PadAction};
+    let window=MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    let clock=Rc::new(Cell::new(Duration::ZERO));slint::platform::set_platform(Box::new(ScenePlatform{window:window.clone(),clock:clock.clone()})).unwrap();
+    let ui=crate::generated::App::new().unwrap();ui.set_booting(false);
+    window.set_size(PhysicalSize::new(1280,900));ui.show().unwrap();
+    let ctrl=Rc::new(RefCell::new(Controller::new(crate::i18n::Lang::new("en"))));
+    let (wire,_)=crate::wire::Wire::capturing_for_tests();
+    let reports=Rc::new(RefCell::new(Vec::new()));let out=reports.clone();
+    ui.global::<crate::generated::Focus>().on_publish(move|generation,id,layer,x,y,width,height,enabled|out.borrow_mut().push(FocusRectDto{generation,id,layer,x,y,width,height,enabled}));
+    let c=ctrl.clone();let back=ui.as_weak();let w=wire.clone();
+    ui.on_intent(move|action,target,value|{if crate::scene_input::intent_allowed(){if let Some(ui)=back.upgrade(){c.borrow_mut().intent(&ui,&w,"pad-parity-fixture",&crate::domain::connection::Connection::Ready,&action,&target,&value);}}});
+    let c=ctrl.clone();let back=ui.as_weak();
+    ui.global::<crate::generated::Focus>().on_request(move|id,_|{if crate::scene_input::focus_requested(id){if let Some(ui)=back.upgrade(){c.borrow_mut().focus_moved(&ui,id);}}});
+    let pixels=RefCell::new(vec![Rgb8Pixel::default();1280*900]);
+    let render = |ms| {
+        clock.set(clock.get()+Duration::from_millis(ms));
+        slint::platform::update_timers_and_animations();
+        window.draw_if_needed(|r| {r.render(&mut pixels.borrow_mut(),1280);});
+        let mut c=ctrl.borrow_mut();
+        for rect in reports.borrow_mut().drain(..) { c.publish_geometry(rect); }
+        c.flush_geometry();
+        ui.global::<crate::generated::Focus>().set_focused(c.focused);
+    };
+    let save = |name:&str| {
+        if let Some(dir)=std::env::var_os("NEXUS_PAD_NAV_CAPTURE") {
+            let shot=ui.window().take_snapshot().unwrap();
+            image::RgbaImage::from_raw(shot.width(),shot.height(),shot.as_bytes().to_vec()).unwrap()
+                .save(std::path::PathBuf::from(dir).join(format!("{name}.png"))).unwrap();
+        }
+    };
+    let settle = || { render(1); render(8); render(160); render(20); };
+    let focus = |id| { ctrl.borrow_mut().focus_moved(&ui,id); settle(); assert_eq!(ctrl.borrow().focused,id); };
+    let step = |direction,expected,name:&str| {
+        let effect=ctrl.borrow_mut().pad_action(&ui,&wire,PadAction::Direction(direction));
+        if let Some(UiInput::Activate(id,generation))=effect {
+            let rect=ctrl.borrow().activation_rect(id,generation,&ui).expect("owned selector");
+            crate::app::activate_scene_control(&ui,id,rect);
+        }
+        render(1); render(42); save(&format!("{name}-mid"));
+        settle(); save(name);
+        assert_eq!(ctrl.borrow().focused,expected,"{name}");
+    };
+    ui.set_pad(true);
+    ctrl.borrow_mut().apply_snapshot(&ui,&serde_json::json!({"settings":{"firstRunCompleted":true,"libraryFilters":{"kind":"all","playState":"installed"}},"games":[],"downloads":[]}));
+    settle(); focus(1101); save("home");
+    step(Down,1102,"library"); assert_eq!(ui.get_page(),"library");
+    let scope=ui.get_library_scope();
+    focus(2217); assert_eq!(ui.get_library_scope(),scope,"restore is not selection");
+    step(Left,2216,"installed"); assert_eq!(ui.get_library_scope(),0);
+    step(Right,2217,"recent"); assert_eq!(ui.get_library_scope(),1);
+    step(Right,2218,"games"); assert_eq!(ui.get_library_scope(),2);
+    focus(2219); step(Right,2220,"owned"); assert_eq!(ui.get_library_access(),1);
+    step(Right,2221,"pass"); assert_eq!(ui.get_library_access(),2);
+    step(Left,2220,"owned-return"); step(Left,2219,"all"); assert_eq!(ui.get_library_access(),0);
+    focus(1102); step(Down,1103,"store"); assert_eq!(ui.get_page(),"store");
+    step(Down,1104,"settings"); assert_eq!(ui.get_page(),"settings");
+    ui.set_settings_language_enabled(true); settle();
+    let top = || ctrl.borrow().registry.rect(6100).map(|r| r.top).unwrap_or(-1000.);
+    let initial=top(); assert!(initial>0.); focus(6201); assert_eq!(top(),initial);
+    focus(6200); save("interface"); step(Down,6201,"launcher"); assert!(top()<initial-40.);
+    step(Up,6200,"interface-return"); assert!((top()-initial).abs()<2.);
+    focus(1104); step(Down,1003,"queue"); assert_eq!(ui.get_page(),"downloads");
+    focus(5097); step(Right,5098,"updates"); assert!(ui.get_queue_updates());
+    step(Left,5097,"downloads"); assert!(!ui.get_queue_updates());
+    focus(1003); step(Up,1104,"settings-return"); assert_eq!(ui.get_page(),"settings");
 }
 
 #[test]
@@ -521,7 +1176,9 @@ fn gamepad_parity_compiled_library_store_and_scroll_layers() {
     action(PadAction::Direction(Direction::Down));assert_eq!(ui.get_page(),"library","nav={nav_before:?}, scope={}, focus={}, pad={}",ctrl.borrow().geometry.route(),ctrl.borrow().focused,ctrl.borrow().pad_mode);assert_eq!(ctrl.borrow().focused,nav("library"));
     action(PadAction::Direction(Direction::Right));assert_eq!(ctrl.borrow().focused,card(0,0).focus_id);
     action(PadAction::Direction(Direction::Right));let wanted=card(0,1);assert_eq!(ctrl.borrow().focused,wanted.focus_id);
-    action(PadAction::Direction(Direction::Left));action(PadAction::Direction(Direction::Left));assert_eq!(ctrl.borrow().focused,nav("library"));
+    action(PadAction::Direction(Direction::Left));action(PadAction::Direction(Direction::Left));
+    assert_eq!(ctrl.borrow().focused,card(0,0).focus_id,"Left stops at the grid edge");
+    action(PadAction::Back);assert_eq!(ctrl.borrow().focused,nav("library"));
     action(PadAction::Direction(Direction::Right));assert_eq!(ctrl.borrow().focused,card(0,0).focus_id);
     action(PadAction::Direction(Direction::Right));assert_eq!(ctrl.borrow().focused,wanted.focus_id);
     action(PadAction::Accept);assert!(ui.get_detail_open());assert_eq!(ctrl.borrow().detail.id,wanted.key.as_str());
@@ -538,10 +1195,10 @@ fn gamepad_parity_compiled_library_store_and_scroll_layers() {
     let focus_rect=ctrl.borrow().registry.rect(same.focus_id).unwrap();
     let x=((focus_rect.left+focus_rect.right)/2.) as usize;
     let y=focus_rect.top as usize;
-    let active_edge=(y..y+7).map(|row|pixels.borrow()[row*1280+x]).collect::<Vec<_>>();
-    assert_eq!(active_edge.iter().filter(|&&p|p==Rgb8Pixel{r:160,g:187,b:152}).count(),1,
-        "the selected Library card must show one muted green edge: {active_edge:?}");
-    assert!(!active_edge.iter().any(|p|p.r>240&&p.g>240&&p.b>240),"the selected card must not retain the old white ring");
+    let active_edge=(y-8..y+7).map(|row|pixels.borrow()[row*1280+x]).collect::<Vec<_>>();
+    assert_eq!(active_edge.iter().filter(|&&p|p==Rgb8Pixel{r:255,g:255,b:255}).count(),2,
+        "the selected Library card must show one 2px white edge: {active_edge:?}");
+    assert!(!active_edge.contains(&Rgb8Pixel{r:160,g:187,b:152}),"no second green ring");
     let before=ctrl.borrow().registry.rect(same.focus_id).unwrap().top;
     let mut decoder=PadInput::new();let time=std::time::Instant::now();let mut pad=PadFrame::default();decoder.poll(&pad,time,false);pad.right_y=0.9;
     let decoded=decoder.poll(&pad,time+Duration::from_millis(24),false);assert_eq!(decoded.0,None);assert_eq!(decoded.1,0.9);
@@ -578,10 +1235,17 @@ fn gamepad_parity_compiled_library_store_and_scroll_layers() {
     let settings=ui.get_bottom_nav().row_data(0).unwrap().focus_id;
     assert!(ctrl.borrow().registry.rect(settings).is_some(),"actual Settings nav item participates");
     ctrl.borrow_mut().focus_moved(&ui,settings);action(PadAction::Direction(Direction::Right));
-    let top_control=ctrl.borrow().focused;assert_ne!(top_control,settings);
+    // The first Right enters the fixed section index. A second Right enters the scrolling form.
+    assert_eq!(ctrl.borrow().focused,6200);
+    let fixed_top=|id|ctrl.borrow().registry.rect(id).unwrap().top;
+    let fixed=(fixed_top(settings),fixed_top(6200));
+    action(PadAction::Direction(Direction::Right));
+    let top_control=ctrl.borrow().focused;
+    assert!((6100..6200).contains(&top_control),"expected a settings field, got {top_control}");
     let top=ctrl.borrow().registry.rect(top_control).unwrap().top;
     assert!(ctrl.borrow().scroll_pad_view(&ui,180.));frame();frame();
     assert!(ctrl.borrow().registry.rect(top_control).unwrap().top < top-20.,"right stick scrolls Settings, not the sidebar");
+    assert_eq!(fixed,(fixed_top(settings),fixed_top(6200)),"sidebar and section index stay fixed");
 }
 
 #[test]
@@ -631,12 +1295,15 @@ fn social_stream_sorts_deduplicates_and_pad_reaches_tabs_and_chat() {
     assert_eq!(ui.get_social_tab(),"friends");
     assert!(!ui.get_social_in_detail());
     assert_eq!(ui.get_social_tabs().row_count(),3);
+    let labels:Vec<_>=ui.get_social_tabs().iter().map(|tab|tab.label.to_string()).collect();
+    assert_eq!(labels,["Party","People & chats","Profile"]);
     assert_eq!(ui.get_social_inbox().row_data(0).unwrap().id,"12345");
     assert_eq!(ui.get_social_people().row_count(),1);
     assert_eq!(ui.get_social_people().row_data(0).unwrap().gamertag,"Other friend");
     assert_eq!(ui.get_social_people_title(),"People & chats");
     assert_eq!(ui.get_social_search_placeholder(),"Search people and chats");
-    for id in [9401,9450,9472,9500,9501,9503,9800,9801,17900] {
+    assert!(ctrl.registry.rect(9401).is_none());
+    for id in [9450,9472,9500,9501,9503,9800,9801,17900] {
         assert!(ctrl.registry.rect(id).is_some(),"missing rendered control {id}; published={}",ctrl.registry.reported(id));
     }
     assert!(ctrl.registry.rect(9470).is_none(),"the removed Jump to friends control must not render");
@@ -655,7 +1322,7 @@ fn social_stream_sorts_deduplicates_and_pad_reaches_tabs_and_chat() {
     assert!(first.top >= controls_bottom && first.bottom <= second.top
         && first.top-controls_bottom < 24.
         && second.bottom < ui.get_rendered_height()-ui.get_pad_bottom_inset(), "Both chat rows must be visible below the controls: {first:?}, {second:?}");
-    ctrl.focus_moved(&ui,9401);
+    ctrl.focus_moved(&ui,9501);
     let mut path=Vec::new();
     for _ in 0..10 {
         let next=step(&mut ctrl,Direction::Down);
@@ -675,11 +1342,25 @@ fn social_stream_sorts_deduplicates_and_pad_reaches_tabs_and_chat() {
         assert_eq!((event.0.as_str(),event.1.as_str(),event.2.as_str()),(action,target,value));
     }
     assert!(ctrl.activation_rect(9462,ctrl.paint_generation,&ui).is_none(),"Unowned mic must not be a pad action");
-    ctrl.focus_moved(&ui,9401);
-    assert_eq!(step(&mut ctrl,Direction::Down),9501,"Down from Close must enter Social");
-    assert_eq!(step(&mut ctrl,Direction::Left),9500);
-    assert_eq!(step(&mut ctrl,Direction::Right),9501);
-    assert_eq!(step(&mut ctrl,Direction::Right),9503);
+    ctrl.focus_moved(&ui,9501);
+    assert!(ctrl.activation_rect(9401,ctrl.paint_generation,&ui).is_none());
+    ctrl.focus_moved(&ui,9503);
+    assert_eq!(ui.get_social_tab(),"friends", "focus restoration is not tab activation");
+    ctrl.focus_moved(&ui,9501);
+    for (direction, id, tab) in [(Direction::Left,9500,"party"), (Direction::Right,9501,"friends"),
+        (Direction::Right,9503,"profile"), (Direction::Left,9501,"friends")] {
+        assert_eq!(step(&mut ctrl,direction),id);
+        frame(&mut ctrl);
+        if let Some(dir)=std::env::var_os("NEXUS_PAD_NAV_CAPTURE") {
+            let shot=ui.window().take_snapshot().unwrap();
+            image::RgbaImage::from_raw(shot.width(),shot.height(),shot.as_bytes().to_vec()).unwrap()
+                .save(std::path::PathBuf::from(dir).join(format!("social-{tab}.png"))).unwrap();
+        }
+        assert_eq!(ui.get_social_tab(),tab);
+        assert_eq!(ctrl.focused,id);
+        assert_eq!(ui.global::<crate::generated::Focus>().get_focused(),id);
+        assert!(activated.borrow().is_empty());
+    }
     ctrl.focus_moved(&ui,9472);
     assert_eq!(step(&mut ctrl,Direction::Right),9450,"Right from Friend requests must reach the list selector");
     assert_eq!(step(&mut ctrl,Direction::Left),9472,"Left must return to Friend requests");
@@ -698,8 +1379,8 @@ fn social_stream_sorts_deduplicates_and_pad_reaches_tabs_and_chat() {
         let tap=activated.borrow_mut().pop().unwrap_or_else(||panic!("Touch on moved list selector must emit the existing people picker intent"));
         assert_eq!((tap.0.as_str(),tap.1.as_str(),tap.2.as_str()),("social-people-picker","",""));
     }
-    ctrl.focus_moved(&ui,9401);
-    assert_eq!(step(&mut ctrl,Direction::Down),9501,"Down from Close must return to Social even with a scrolled stream");
+    ctrl.focus_moved(&ui,9503);
+    assert_eq!(step(&mut ctrl,Direction::Left),9501,"Return to Social even with a scrolled stream");
     ctrl.social.inbox=Some(crate::domain::json::Json::from_value(&json!([
         {"id":"12345","type":"OneToOne","participants":["1000000000000017"],"gamertag":"Only friend","lastMessage":{"text":"Meet on Friday"}}
     ])));
@@ -822,6 +1503,72 @@ fn social_friends_selector_preserves_existing_people_filter_routes() {
 }
 
 #[test]
+fn social_ambient_search_and_profile_over_recent_games() {
+    use serde_json::json;
+    use slint::{LogicalPosition, Model, platform::{PointerEventButton,WindowEvent}};
+    let window=MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    let clock=Rc::new(Cell::new(Duration::ZERO));
+    slint::platform::set_platform(Box::new(ScenePlatform{window:window.clone(),clock:clock.clone()})).unwrap();
+    let ui=crate::generated::App::new().unwrap();
+    ui.on_panorama_outline(crate::ui::panorama::outline);
+    window.set_size(PhysicalSize::new(1450,900));ui.show().unwrap();
+    let capture=std::env::var_os("NEXUS_LIBRARY_CAPTURE").map(std::path::PathBuf::from);
+    let frame=|name:&str| {
+        for _ in 0..8 {clock.set(clock.get()+Duration::from_millis(40));slint::platform::update_timers_and_animations();}
+        let shot=ui.window().take_snapshot().unwrap();
+        let image=image::RgbaImage::from_raw(shot.width(),shot.height(),shot.as_bytes().to_vec()).unwrap();
+        if let Some(dir)=capture.as_ref().filter(|_|!name.is_empty()) { image.save(dir.join(format!("social-{name}.png"))).unwrap(); }
+        image
+    };
+    let mut c=Controller::new(crate::i18n::Lang::new("en"));
+    c.implemented.extend([crate::core_social::PARTY_ACTIVE.into(),crate::core_social::PARTY_INVITES.into(),"xbox-social-people".into()]);
+    let games=(0..3).map(|i|json!({"id":i.to_string(),"title":format!("Fixture {i}"),"installState":"ready","path":"/inert","lastPlayed":format!("2026-11-2{i}T08:00:00Z"),"heroUrl":format!("fixture:hero:{i}")})).collect::<Vec<_>>();
+    c.apply_snapshot(&ui,&json!({"settings":{"firstRunCompleted":true},"auth":{"stored":true,"username":"fixture","player":"Demo","gamertag":"Demo"},"games":games}));
+    c.page="home".into(); c.paint(&ui);frame("home");
+    assert_eq!(ui.get_recent_games().row_count(),3);
+    let titles=["Modern Warfare","Infinite Warfare","Black Ops","Vanguard","Warzone","Ghosts","World at War","Advanced Warfare"];
+    let products=titles.iter().enumerate().map(|(i,title)|json!({"productId":format!("AAA{i:09}"),"title":format!("Call of Duty: {title}"),"publisher":"Activision Publishing"})).collect::<Vec<_>>();
+    c.global_suggestions=Some(crate::domain::json::Json::from_value(&json!({"products":products})));
+    c.search="call of duty".into();c.search_open=true;c.paint(&ui);
+    assert_eq!(ui.get_search_results().row_count(),8);
+    let with=frame("search");
+    let recent=ui.get_recent_games(); ui.set_recent_games(Default::default());
+    let without=frame("");
+    // Both diagonal edges cross this opaque region, including the text columns.
+    let region=|img:&image::RgbaImage|image::imageops::crop_imm(img,606,150,480,215).to_image().into_raw();
+    assert!(region(&with)==region(&without),"Home separators must not overwrite search text");
+    ui.set_recent_games(recent);c.search.clear();c.search_open=false;c.global_suggestions=None;
+    c.social_open=true;c.social.identity=Some("Demo".into());c.social.tab="friends".into();c.paint(&ui);frame("drawer");
+    let closed=Rc::new(Cell::new(false));let observed=closed.clone();
+    ui.on_intent(move|action,_,_|if action=="social-close"{observed.set(true)});
+    let tap=|x|{let position=LogicalPosition::new(x,110.);let button=PointerEventButton::Left;
+        ui.window().dispatch_event(WindowEvent::PointerMoved{position});
+        ui.window().dispatch_event(WindowEvent::PointerPressed{position,button});
+        ui.window().dispatch_event(WindowEvent::PointerReleased{position,button});};
+    tap(1390.);assert!(!closed.get());tap(500.);assert!(closed.get());
+    let (wire,_)=crate::wire::Wire::capturing_for_tests();
+    let escape:slint::SharedString=slint::platform::Key::Escape.into();
+    c.keyboard_input(&ui,&wire,&escape,false,false,false,false);assert!(!ui.get_social_open());
+    c.social_open=true;c.expanded_profile=true;c.social.tab="profile".into();c.social.profile_target="me".into();
+    window.set_size(PhysicalSize::new(2000,1134));c.paint(&ui);frame("loading");
+    assert!(ui.get_expanded_profile() && ui.get_ambient_loaded());
+    let fallback=ui.get_ambient();c.paint(&ui);assert!(fallback==ui.get_ambient());
+    let art=capture.as_ref().and_then(|d|slint::Image::load_from_path(&d.join("ambient.png")).ok()).unwrap_or_else(||slint::Image::from_rgb8(slint::SharedPixelBuffer::new(16,16)));
+    for i in 0..3 {c.images().insert_fixture(format!("nexus-blur:fixture:hero:{i}"),art.clone());}
+    c.paint(&ui);assert!(fallback!=ui.get_ambient());
+    let history=(0..30).map(|i|crate::generated::ProfileGame{title:format!("Example Game {i}").into(),detail:"4 / 10 achievements".into(),..Default::default()}).collect::<Vec<_>>();
+    ui.set_social_profile_games(Rc::new(slint::VecModel::from(history)).into());
+    ui.set_social_profile_status("".into());ui.set_social_profile_games_status("".into());
+    let wide=frame("profile");let recent=ui.get_recent_games();ui.set_recent_games(Default::default());
+    assert!(wide==frame(""),"Profile must be independent of underlying Home cards");ui.set_recent_games(recent);
+    window.set_size(PhysicalSize::new(600,620));ui.set_narrow_page(true);ui.set_narrow_sidebar(true);
+    let narrow=frame("narrow");
+    ui.window().dispatch_event(WindowEvent::PointerScrolled{position:LogicalPosition::new(345.,490.),delta_x:0.,delta_y:-420.});
+    let scrolled=frame("scrolled");assert!(narrow!=scrolled);
+    assert!(image::imageops::crop_imm(&narrow,82,0,518,125).to_image()==image::imageops::crop_imm(&scrolled,82,0,518,125).to_image());
+}
+
+#[test]
 fn social_stream_captures_native_reference_fixture() {
     use serde_json::json;
     use slint::Model;
@@ -844,6 +1591,9 @@ fn social_stream_captures_native_reference_fixture() {
     ctrl.social_open=true;
     ctrl.social.identity=Some("fixture".into());
     ctrl.social.tab="friends".into();
+    ctrl.paint(&ui);
+    assert_eq!(ctrl.party_reads.current_active(),None);
+    ctrl.party_reads.active=Some(0);
     let names=[("JuniperVale",true),("CopperQuill",true),("MossRelay",false),("OrbitFinch",false),("LunarSprig",true),("TidalWren",false)];
     let xuid=|i:usize|(1000000000000000u64+i as u64).to_string();
     ctrl.social.friends=Some(crate::domain::json::Json::from_value(&json!(names.iter().enumerate().map(|(i,(name,online))|
@@ -869,17 +1619,21 @@ fn social_stream_captures_native_reference_fixture() {
     frame(&mut ctrl,&mut pixels);
     assert_eq!(ctrl.registry.rect(9800).unwrap().bottom-ctrl.registry.rect(9800).unwrap().top,72.);
     assert!(ctrl.registry.rect(17900).is_some() && ctrl.registry.rect(17950).is_some());
+    let start=ctrl.registry.rect(9460).expect("confirmed idle Party must have a start action");
+    let requests=ctrl.registry.rect(9472).unwrap();
+    let selector=ctrl.registry.rect(9450).unwrap();
+    assert!(start.right < requests.left && start.top == requests.top && selector.top > start.bottom);
+    assert!(ctrl.registry.rect(9800).unwrap().top > selector.bottom);
     let inbox=ui.get_social_inbox();
     let friends=ui.get_social_people();
     assert_eq!(inbox.row_data(0).unwrap().initial,"J");
     assert_eq!(friends.row_data(0).unwrap().initial,"L");
     assert_eq!(inbox.row_data(0).unwrap().gamertag,"JuniperVale","Only the fallback avatar label is shortened");
     let capture=|path:&std::path::Path,pixels:&[Rgb8Pixel]| {
-        // The shipping shelf is 440px; remove only three trailing margin
-        // pixels to compare its native 763px content with the 437px mockup.
+        // Account for the floating shelf's 14px inset, maintaining the fixture dimensions.
         let mut crop=Vec::with_capacity(437*763*3);
-        for line in pixels.chunks_exact(WIDTH).skip(62).take(763) {
-            for px in &line[WIDTH-440..WIDTH-3] { crop.extend([px.r,px.g,px.b]); }
+        for line in pixels.chunks_exact(WIDTH).skip(76).take(763) {
+            for px in &line[WIDTH-454..WIDTH-17] { crop.extend([px.r,px.g,px.b]); }
         }
         image::save_buffer_with_format(path,&crop,437,763,image::ColorType::Rgb8,image::ImageFormat::Png).unwrap();
     };
@@ -933,10 +1687,100 @@ fn social_stream_captures_native_reference_fixture() {
 }
 
 #[test]
+fn game_removal_immediate_choices_back_and_stale_identity() {
+    use slint::Model;
+    use crate::domain::connection::Connection::Ready;
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    let clock = Rc::new(Cell::new(Duration::ZERO));
+    slint::platform::set_platform(Box::new(ScenePlatform { window: window.clone(), clock: clock.clone() })).unwrap();
+    let ui = crate::generated::App::new().unwrap();
+    window.set_size(PhysicalSize::new(517, 606));
+    ui.show().unwrap();
+    let hits = Rc::new(RefCell::new(std::collections::HashMap::new()));
+    let out = hits.clone();
+    ui.global::<crate::generated::Focus>().on_publish(move |_,id,_,x,y,w,h,enabled| {
+        if enabled && matches!(id, 8800|8830|8840) { out.borrow_mut().insert(id,(x,y,w,h)); }
+    });
+    let frame = || {
+        let size = window.size();
+        let mut pixels = vec![Rgb8Pixel::default(); (size.width*size.height) as usize];
+        for _ in 0..5 {
+            clock.set(clock.get()+Duration::from_millis(40));
+            slint::platform::update_timers_and_animations();
+            window.draw_if_needed(|r| { r.render(&mut pixels,size.width as usize); });
+        }
+    };
+    let capture = |name:&str| {
+        if let Some(dir) = std::env::var_os("NEXUS_REMOVAL_CAPTURE").map(std::path::PathBuf::from) {
+            ui.set_detail_hero(slint::Image::load_from_path(&dir.join("../library_hero.jpg")).unwrap());
+            ui.set_detail_hero_loaded(true);
+            frame();
+            let shot=ui.window().take_snapshot().unwrap();
+            image::RgbaImage::from_raw(shot.width(),shot.height(),shot.as_bytes().to_vec()).unwrap().save(dir.join(format!("{name}.png"))).unwrap();
+        }
+    };
+    for (origin,token,lang) in [("import", "1:2:3:4", "en"), ("managed", "1:2:3:4:5:6:7", "cs"), ("import", "", "cs")] {
+        let (width,height) = if lang=="en" {(1080,720)} else {(517,606)};
+        window.set_size(PhysicalSize::new(width,height));
+        let (wire,frames) = crate::wire::Wire::capturing_for_tests();
+        let mut c = Controller::new(crate::i18n::Lang::new(lang));
+        c.page = "library".into(); c.companion_note.clear();
+        c.implemented.extend(["remove-game", crate::core::GAME_REMOVAL_PREVIEW, crate::core::GAME_DELETE_FILES].map(str::to_owned));
+        let data = |stamp:&str| serde_json::json!({"settings":{"firstRunCompleted":true,"interfaceLanguage":lang},"games":[{
+            "id":"fixture", "title":"Age of Empires III: Definitive Edition", "origin":origin,
+            "path":"/mnt/Games/Age of Empires III DE", "removalIdentity":stamp,
+            "installState":if stamp.is_empty() {"missing"} else {"ready"}}]});
+        c.apply_snapshot(&ui,&data(token));
+        c.detail.open=true; c.detail.kind="game".into(); c.detail.id="fixture".into();
+        c.paint(&ui); frame();
+        let open = |c:&mut Controller| {
+            c.intent(&ui,&wire,"fixture",&Ready,"detail-manage","","");
+            let (index,item) = ui.get_menu_items().iter().enumerate().find(|(_,i)|i.action=="remove").unwrap();
+            let start = std::time::Instant::now();
+            c.intent(&ui,&wire,"fixture",&Ready,"menu-pick",&item.key,&index.to_string());
+            assert!(ui.get_dialog_open() && ui.get_dialog_show_confirm());
+            assert_eq!(ui.get_dialog_show_danger(), !token.is_empty());
+            assert!(ui.get_dialog_game_removal());
+            assert_eq!(c.focused,8800,"Cancel must be the initial removal focus");
+            assert_eq!(ui.get_removal_path(), "/mnt/Games/Age of Empires III DE");
+            assert_eq!(ui.get_dialog_confirm(), if lang=="cs" {"Odebrat z knihovny"} else {"Remove from library"});
+            assert!(frames.try_recv().is_err());
+            eprintln!("[removal] {origin} available={} intent-to-properties={:?} IPC=0", !token.is_empty(), start.elapsed());
+        };
+        hits.borrow_mut().clear(); open(&mut c); frame();
+        capture(if lang=="en" {"chooser"} else if token.is_empty() {"missing-cs"} else {"compact-cs"});
+        for id in [8800,8830,8840] {
+            if id==8840 && token.is_empty() {continue;}
+            let (x,y,w,h)=hits.borrow()[&id];
+            assert!(x>=0. && y>=0. && w>0. && h>0. && x+w<=width as f32+0.1 && y+h<=height as f32+0.1,"{id}: {x},{y},{w},{h}");
+        }
+        c.pad_action(&ui,&wire,crate::input::PadAction::Back);
+        assert!(!ui.get_dialog_open() && frames.try_recv().is_err());
+        if token.is_empty() { continue; }
+        open(&mut c);
+        c.intent(&ui,&wire,"fixture",&Ready,"dialog-danger","","");
+        assert!(ui.get_dialog_confirm_danger() && frames.try_recv().is_err());
+        assert_eq!(c.focused,8800,"Permanent confirmation must also start on Cancel");
+        assert_eq!(ui.get_removal_path(), "/mnt/Games/Age of Empires III DE");
+        assert!(ui.get_removal_warning().contains(if lang=="cs" {"uložených pozic"} else {"local saves"}));
+        frame(); capture(if lang=="en" {"confirm"} else {"confirm-cs"});
+        let escape: slint::SharedString = slint::platform::Key::Escape.into();
+        c.keyboard_input(&ui,&wire,&escape,false,false,false,false);
+        assert!(!ui.get_dialog_open() && frames.try_recv().is_err());
+        open(&mut c);
+        c.intent(&ui,&wire,"fixture",&Ready,"dialog-danger","","");
+        assert!(ui.get_dialog_confirm_danger() && frames.try_recv().is_err());
+        c.apply_snapshot(&ui,&data("2:3:4:5"));
+        c.intent(&ui,&wire,"fixture",&Ready,"dialog-confirm","","");
+        assert!(!ui.get_dialog_open() && frames.try_recv().is_err());
+    }
+}
+
+#[test]
 fn compiled_scene_routes_actual_select_hit_to_its_original_callback(){
  let window=MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);let clock=Rc::new(Cell::new(Duration::ZERO));slint::platform::set_platform(Box::new(ScenePlatform{window:window.clone(),clock:clock.clone()})).unwrap();
- let ui=crate::generated::App::new().unwrap();ui.set_booting(false);ui.set_page("library".into());ui.set_pad(true);ui.set_library_show_sort(true);ui.set_library_sort_value("Default".into());ui.set_library_access_value("All".into());ui.set_library_play_value("All".into());window.set_size(PhysicalSize::new(1280,900));ui.show().unwrap();
- let ctrl=Rc::new(RefCell::new(Controller::new(crate::i18n::Lang::new("en"))));ctrl.borrow_mut().page="library".into();ctrl.borrow_mut().library.kind="gamepass".into();let(wire,request_frames)=crate::wire::Wire::capturing_for_tests();
+ let ui=crate::generated::App::new().unwrap();ui.set_booting(false);ui.set_page("library".into());ui.set_pad(true);ui.set_library_expanded(true);ui.set_library_show_sort(true);ui.set_library_sort_value("Default".into());ui.set_library_access_value("All".into());ui.set_library_play_value("All".into());window.set_size(PhysicalSize::new(1280,900));ui.show().unwrap();
+ let ctrl=Rc::new(RefCell::new(Controller::new(crate::i18n::Lang::new("en"))));ctrl.borrow_mut().page="library".into();ctrl.borrow_mut().library.kind="gamepass".into();ctrl.borrow_mut().library.expanded=true;let(wire,request_frames)=crate::wire::Wire::capturing_for_tests();
  let rects=Rc::new(RefCell::new(Vec::new()));let out=rects.clone();ui.global::<crate::generated::Focus>().on_publish(move|generation,id,layer,x,y,width,height,enabled|{out.borrow_mut().push(FocusRectDto{generation,id,layer,x,y,width,height,enabled});});
  let actions=Rc::new(RefCell::new(Vec::new()));let out=actions.clone();let c=ctrl.clone();let weak=ui.as_weak();let w=wire.clone();ui.on_intent(move|action,target,value|{if !crate::scene_input::intent_allowed(){return;}out.borrow_mut().push(action.to_string());if let Some(ui)=weak.upgrade(){// Intentionally borrow the SAME controller, detecting reentrant pad dispatch.
  c.borrow_mut().intent(&ui,&w,"native-scene-fixture",&crate::domain::connection::Connection::Ready,&action,&target,&value);}});
@@ -947,6 +1791,7 @@ fn compiled_scene_routes_actual_select_hit_to_its_original_callback(){
  let select=ctrl.borrow().registry.rect(2212).unwrap();crate::app::activate_scene_control(&ui,2211,select);assert!(!ui.get_picker_open(),"A covered/stale coordinate may not authorize a different owning control");
  ctrl.borrow_mut().focus_moved(&ui,2212);let effect=ctrl.borrow_mut().pad_action(&ui,&wire,crate::input::PadAction::Accept);let Some(UiInput::Activate(id,generation))=effect else{panic!("A must return an owned scene action")};let rect=ctrl.borrow().activation_rect(id,generation,&ui).unwrap();crate::app::activate_scene_control(&ui,id,rect);
  assert!(actions.borrow().iter().any(|a|a=="library-sort-menu"));assert!(ui.get_picker_open(),"Original controller callback must open the actual picker");assert!(ctrl.borrow().activation_rect(id,generation,&ui).is_none(),"Queued previous-frame activation must be rejected");frame();
+ capture_dropdown(&ui, "library-sort");
  let picker_target=ctrl.borrow_mut().navigate_focus(crate::input::Direction::Down).unwrap();assert!((4099..4230).contains(&picker_target),"Directional navigation cannot escape the active picker scope");
  ctrl.borrow_mut().pad_action(&ui,&wire,crate::input::PadAction::Back);assert!(!ui.get_picker_open());assert_eq!(ctrl.borrow().focused,2212,"Back restores the invoking control, not the first page button");frame();
  ui.set_library_show_sort(false);ctrl.borrow_mut().prepare_input_frame(&ui);ctrl.borrow().finish_input_frame(&ui);frame();assert!(ctrl.borrow().registry.rect(2212).is_none(),"A removed control in the SAME page cannot be resurrected by a late callback");ui.set_library_show_sort(true);ctrl.borrow_mut().prepare_input_frame(&ui);ctrl.borrow().finish_input_frame(&ui);frame();assert!(ctrl.borrow().registry.rect(2212).is_some());
@@ -978,7 +1823,7 @@ fn compiled_scene_routes_actual_select_hit_to_its_original_callback(){
   frame();assert!(ui.get_menu_open(),"Actions: {:?}; social tab: {}; peer: {}; menu rect: {:?}",actions.borrow(),ui.get_social_tab(),person.xuid,rect);assert_eq!(ui.get_social_tab(),"friends");assert_eq!(ui.get_menu_items().row_data(0).unwrap().label,"View profile");
   ctrl.borrow_mut().intent(&ui,&wire,"native-scene-fixture",&crate::domain::connection::Connection::Ready,"library-menu-close","","");
   frame();
-  ctrl.borrow_mut().focus_moved(&ui,person.focus_id);let generation=ctrl.borrow().paint_generation;let rect=ctrl.borrow().activation_rect(person.focus_id,generation,&ui).unwrap();crate::app::activate_scene_control(&ui,person.focus_id,rect);assert_eq!(ctrl.borrow().social.profile_target,"1234567890123456");assert_eq!(ui.get_social_tab(),"profile");frame();ctrl.borrow_mut().focus_moved(&ui,9420);let generation=ctrl.borrow().paint_generation;let rect=ctrl.borrow().activation_rect(9420,generation,&ui).unwrap();crate::app::activate_scene_control(&ui,9420,rect);assert_eq!(ctrl.borrow().social.selected.as_deref(),Some("1234567890123456"));frame();assert!(ctrl.borrow().registry.rect(9931).is_none(),"Empty draft send cannot become a navigation target");assert!(ctrl.borrow().registry.rect(14200).is_some());ctrl.borrow_mut().pad_action(&ui,&wire,crate::input::PadAction::Back);assert!(ui.get_social_open());assert!(!ui.get_social_in_detail());frame();ctrl.borrow_mut().focus_moved(&ui,9401);let generation=ctrl.borrow().paint_generation;let rect=ctrl.borrow().activation_rect(9401,generation,&ui).unwrap();crate::app::activate_scene_control(&ui,9401,rect);assert!(!ui.get_social_open());
+  ctrl.borrow_mut().focus_moved(&ui,person.focus_id);let generation=ctrl.borrow().paint_generation;let rect=ctrl.borrow().activation_rect(person.focus_id,generation,&ui).unwrap();crate::app::activate_scene_control(&ui,person.focus_id,rect);assert_eq!(ctrl.borrow().social.profile_target,"1234567890123456");assert_eq!(ui.get_social_tab(),"profile");frame();ctrl.borrow_mut().focus_moved(&ui,9420);let generation=ctrl.borrow().paint_generation;let rect=ctrl.borrow().activation_rect(9420,generation,&ui).unwrap();crate::app::activate_scene_control(&ui,9420,rect);assert_eq!(ctrl.borrow().social.selected.as_deref(),Some("1234567890123456"));frame();assert!(ctrl.borrow().registry.rect(9931).is_none(),"Empty draft send cannot become a navigation target");assert!(ctrl.borrow().registry.rect(14200).is_some());ctrl.borrow_mut().pad_action(&ui,&wire,crate::input::PadAction::Back);assert!(ui.get_social_open());assert!(!ui.get_social_in_detail());frame();assert!(ctrl.borrow().registry.rect(9401).is_none());ctrl.borrow_mut().pad_action(&ui,&wire,crate::input::PadAction::Back);assert!(!ui.get_social_open());
  // Options belongs to the foreground, not a still-mounted game detail behind it.
  ctrl.borrow_mut().intent(&ui,&wire,"native-scene-fixture",&crate::domain::connection::Connection::Ready,"open-library-game","scene-game","");assert!(ctrl.borrow().detail.open);frame();ctrl.borrow_mut().pad_action(&ui,&wire,crate::input::PadAction::Social);frame();assert!(ui.get_social_open());ctrl.borrow_mut().pad_action(&ui,&wire,crate::input::PadAction::Options);assert!(!ui.get_menu_open());assert!(!ctrl.borrow().manage_menu_open);ctrl.borrow_mut().pad_action(&ui,&wire,crate::input::PadAction::Back);assert!(!ui.get_social_open());assert!(ctrl.borrow().detail.open);ctrl.borrow_mut().pad_action(&ui,&wire,crate::input::PadAction::Back);assert!(!ctrl.borrow().detail.open);
  // Notification-state.ts semantics: exact update/version ack, incoming IDs only
@@ -1076,7 +1921,7 @@ fn compiled_scene_routes_actual_select_hit_to_its_original_callback(){
   actions.borrow_mut().clear();ctrl.borrow_mut().focus_moved(&ui,1021);let g=ctrl.borrow().paint_generation;let rect=ctrl.borrow().activation_rect(1021,g,&ui).expect("Featured background owns live detail geometry");crate::app::activate_scene_control(&ui,1021,rect);assert_eq!(actions.borrow().last().map(String::as_str),Some("home-featured-open"));assert_eq!(ctrl.borrow().detail.id,"scene-game");
   {let mut c=ctrl.borrow_mut();c.intent(&ui,&wire,"native-scene-fixture",&crate::domain::connection::Connection::Ready,"detail-close","","");c.page="home".into();c.paint(&ui);}ui.set_spotlight_primary_enabled(true);frame();actions.borrow_mut().clear();ctrl.borrow_mut().focus_moved(&ui,1020);let g=ctrl.borrow().paint_generation;let rect=ctrl.borrow().activation_rect(1020,g,&ui).unwrap();crate::app::activate_scene_control(&ui,1020,rect);assert!(actions.borrow().iter().any(|a|a=="home-primary"));assert!(!actions.borrow().iter().any(|a|matches!(a.as_str(),"home-recent-open"|"home-featured-open")),"Play may not leak through to the background detail action");
  // Stable Social chrome for both ordinary tabs and own-profile view.
- {let mut c=ctrl.borrow_mut();c.dialog=None;c.intent(&ui,&wire,"native-scene-fixture",&crate::domain::connection::Connection::Ready,"detail-close","","");c.social_open=true;c.social.tab="friends".into();c.paint(&ui);}ui.set_social_signed_in(true);ui.set_social_profile_is_own(false);frame();let tab=ctrl.borrow().registry.rect(9501).unwrap();let close=ctrl.borrow().registry.rect(9401).unwrap();assert!(ctrl.borrow().registry.rect(9410).is_none(),"Friends no longer has redundant manual refresh");ui.set_social_profile_is_own(true);frame();let own_tab=ctrl.borrow().registry.rect(9501).unwrap();let own_close=ctrl.borrow().registry.rect(9401).unwrap();assert_eq!(tab.top,own_tab.top);assert_eq!(close.top,own_close.top);
+ {let mut c=ctrl.borrow_mut();c.dialog=None;c.intent(&ui,&wire,"native-scene-fixture",&crate::domain::connection::Connection::Ready,"detail-close","","");c.social_open=true;c.social.tab="friends".into();c.paint(&ui);}ui.set_social_signed_in(true);ui.set_social_profile_is_own(false);frame();let tab=ctrl.borrow().registry.rect(9501).unwrap();assert!(ctrl.borrow().registry.rect(9401).is_none());assert!(ctrl.borrow().registry.rect(9410).is_none(),"Friends no longer has redundant manual refresh");ui.set_social_profile_is_own(true);frame();let own_tab=ctrl.borrow().registry.rect(9501).unwrap();assert!(ctrl.borrow().registry.rect(9401).is_none());assert_eq!(tab.top,own_tab.top);assert_eq!(tab.bottom,own_tab.bottom);
  eprintln!("[native-ui-feedback] featured-background-detail=true primary-callback-isolated=true social-tabs-stable=true close-stable=true redundant-refresh-absent=true");
  // Runtime reply must repaint after removing pending; the earlier snapshot was still busy.
  {let mut c=ctrl.borrow_mut();c.dialog=None;c.social_open=false;c.search_open=false;c.intent(&ui,&wire,"native-scene-fixture",&crate::domain::connection::Connection::Ready,"detail-close","","");c.page="settings".into();c.implemented.extend(["runtime-families","runtime-family-import"].into_iter().map(str::to_string));c.apply_snapshot(&ui,&serde_json::json!({"settings":{"firstRunCompleted":true,"runtimeRoot":"/owned/runtimes"},"runtime":{"root":"/owned/runtimes","variants":[]},"games":[]}));}while request_frames.try_recv().is_ok(){}
@@ -1090,20 +1935,17 @@ fn compiled_scene_routes_actual_select_hit_to_its_original_callback(){
  eprintln!("[native-followup] runtime-reply-repaint=true import-unblocked=true real-search-abi=true old-query-rejected=true suggestion-detail=true library-auto-page=true store-auto-page=true");
 // Open the actual Manage action, cancel once, then check the exact wire and rendered list.
  while request_frames.try_recv().is_ok() {}
- let saved=serde_json::json!({"settings":{"firstRunCompleted":true},"games":[{"id":"library-remove-fixture","title":"Inert library entry","path":"/fixture/game","installState":"ready"}]});
+ let saved=serde_json::json!({"settings":{"firstRunCompleted":true},"games":[{"id":"library-remove-fixture","title":"Inert library entry","path":"/fixture/game","installState":"ready","removalIdentity":"1:2:3:4"}]});
  {let mut c=ctrl.borrow_mut();c.implemented.extend(["remove-game",crate::core::GAME_REMOVAL_PREVIEW,crate::core::GAME_DELETE_FILES].map(str::to_owned));c.apply_snapshot(&ui,&saved);c.intent(&ui,&wire,"fixture",&crate::domain::connection::Connection::Ready,"open-library-game","library-remove-fixture","");}frame();
  let activate=|id|{let rect={let mut c=ctrl.borrow_mut();c.focus_moved(&ui,id);c.activation_rect(id,c.paint_generation,&ui).unwrap()};crate::app::activate_scene_control(&ui,id,rect);};
  for button in [8800,8840,8830]{
    ctrl.borrow_mut().focus_moved(&ui,7213);ctrl.borrow_mut().pad_action(&ui,&wire,crate::input::PadAction::Options);frame();
    let row=ui.get_menu_items().iter().find(|item|item.label=="Remove game…").expect("Visible removal action");assert!(row.enabled);
-   activate(row.focus_id);frame();assert!(ui.get_dialog_detail().contains("Checking the installation folder"));assert!(!ui.get_dialog_show_confirm());assert!(!ui.get_dialog_show_danger());
-    let req:serde_json::Value=serde_json::from_slice(&request_frames.try_recv().unwrap()[4..]).unwrap();
-    assert_eq!(req["method"],crate::core::GAME_REMOVAL_PREVIEW);assert_eq!(req["args"],serde_json::json!(["library-remove-fixture"]));
-    assert!(request_frames.try_recv().is_err(),"Opening only emits the read-only preview");
-    if button==8800 {activate(button);frame();}
-    let id=req["id"].as_str().unwrap();wire.complete_request(id);
-    ctrl.borrow_mut().response(&ui,&wire,id,true,&serde_json::json!({"id":"library-remove-fixture","path":"/fixture/game","kind":"installation-folder","deleteReview":"1:2:3:4"}),None);frame();
-    if button==8800 {assert!(!ui.get_dialog_open(),"Late preview cannot reopen a cancelled dialog");}
+   activate(row.focus_id);frame();
+   assert!(ui.get_dialog_show_confirm() && ui.get_dialog_show_danger());
+   assert!(!ui.get_dialog_detail().contains("Checking the installation folder"));
+   assert!(request_frames.try_recv().is_err(),"Opening must not even send a preview");
+   if button==8800 {activate(button);frame();assert!(!ui.get_dialog_open());assert!(request_frames.try_recv().is_err());}
     else {assert!(ui.get_dialog_detail().contains("/fixture/game"));assert!(ui.get_dialog_detail().contains("everything inside"));assert!(request_frames.try_recv().is_err());activate(button);frame();
         if button==8840 {
             assert!(ui.get_dialog_title().contains("Permanently delete this game?"));assert!(request_frames.try_recv().is_err());
@@ -1305,7 +2147,22 @@ fn compiled_runtime_recipient_picker_stages_then_confirms_or_cancels() {
     let first=ui.get_social_runtime_outgoing().row_data(0).unwrap();
     let cancel=controller.borrow().registry.rect(first.cancel_id).unwrap();
     click(cancel.left-40.,cancel.top-25.);frame();
-    assert!(!ui.get_picker_open(),"desktop gets the anchored ComboBox, not the controller modal");
+    assert!(ui.get_picker_open() && !ui.get_picker_steam());
+    let first_option = controller.borrow().registry.rect(4100).unwrap();
+    assert!((first_option.left - ui.global::<crate::generated::Focus>().get_anchor_x()).abs() < 12.);
+    assert!(ui.get_picker_options().row_data(0).unwrap().key.is_empty());
+    assert!(!ui.get_social_runtime_outgoing().row_data(0).unwrap().can_send);
+    key(Key::DownArrow);key(Key::Escape);frame();
+    assert!(!ui.get_picker_open() && !ui.get_social_runtime_outgoing().row_data(0).unwrap().can_send);
+    click(cancel.left-40.,cancel.top-25.);frame();
+    // A replacement with the same label is not the selected peer.
+    controller.borrow_mut().replace_fixture_recipients(&ui,&json!([{"xuid":"90","gamertag":"Ada"}]));
+    key(Key::DownArrow);key(Key::Return);frame();
+    assert!(!ui.get_social_runtime_outgoing().row_data(0).unwrap().can_send);
+    assert!(requests.try_recv().is_err());
+    controller.borrow_mut().replace_fixture_recipients(&ui,&friends);frame();
+    click(cancel.left-40.,cancel.top-25.);frame();
+    controller.borrow_mut().replace_fixture_recipients(&ui,&json!([{"xuid":"90","gamertag":"Aaron"},{"xuid":"43","gamertag":"Ben"},{"xuid":"42","gamertag":"Ada"}]));
     key(Key::DownArrow);key(Key::Return);frame();
     let first=ui.get_social_runtime_outgoing().row_data(0).unwrap();
     assert_eq!(first.recipient,"Ada");assert!(first.can_send);
@@ -1321,7 +2178,15 @@ fn compiled_runtime_recipient_picker_stages_then_confirms_or_cancels() {
     let second=ui.get_social_runtime_outgoing().row_data(1).unwrap();
     let pad=|id|{controller.borrow_mut().focus_moved(&ui,id);let effect=controller.borrow_mut().pad_action(&ui,&wire,crate::input::PadAction::Accept);let Some(UiInput::Activate(focus,generation))=effect else{panic!("Missing pad target {id}")};let rect=controller.borrow().activation_rect(focus,generation,&ui).unwrap();crate::app::activate_scene_control(&ui,focus,rect);};
     pad(second.select_id);assert!(ui.get_picker_open());
-    ui.set_picker_focus_id(4101);controller.borrow_mut().pad_action(&ui,&wire,crate::input::PadAction::Accept);frame();
+    let ben = ui.get_picker_options().iter().find(|row| row.key == "43").unwrap();
+    // The requests can change order while the dropdown is open. Selection is
+    // bound to both the request and peer, never to the displayed row index.
+    view["gameOperation"]["invitePickerRequests"].as_array_mut().unwrap().reverse();
+    controller.borrow_mut().apply_snapshot(&ui,&view);frame();
+    ui.set_picker_focus_id(ben.focus_id);controller.borrow_mut().pad_action(&ui,&wire,crate::input::PadAction::Accept);frame();
+    assert_eq!(ui.get_social_runtime_outgoing().row_data(0).unwrap().recipient,"Ben");
+    view["gameOperation"]["invitePickerRequests"].as_array_mut().unwrap().reverse();
+    controller.borrow_mut().apply_snapshot(&ui,&view);frame();
     assert_eq!(ui.get_social_runtime_outgoing().row_data(1).unwrap().recipient,"Ben");
     assert!(requests.try_recv().is_err());
     pad(second.cancel_id);let cancel=read();assert_eq!(cancel["method"],"game-invite-cancel");assert_eq!(cancel["args"],json!(["fixture-operation","fixture-player",SECOND]));
@@ -2299,6 +3164,9 @@ fn compiled_party_slice_renders_native_states() {
     };
     frame(&mut pixels);
     capture("NEXUS_TEST_PARTY_START_PNG",&pixels);
+    // Sample the empty left gutter below the header, inside the ambient fade.
+    let gutter = 180 * WIDTH + WIDTH - 438;
+    let backdrop = pixels[gutter];
     ctrl.open_party_start(&ui,&wire);
     ctrl.toggle_party_start_recipient(&ui,"1000000000000000");
     ctrl.toggle_party_start_recipient(&ui,"1000000000000001");
@@ -2307,6 +3175,7 @@ fn compiled_party_slice_renders_native_states() {
     assert!(ui.get_social_party_pick_open());
     assert_eq!(ui.get_social_party_pick_selected(),"2 selected · up to 8");
     assert_eq!(ui.get_social_party_pick_invite(),"Invite (2)");
+    assert_eq!(pixels[gutter], backdrop, "The invite picker must keep the Social backdrop");
     capture("NEXUS_TEST_PARTY_PICK_PNG",&pixels);
     ui.global::<crate::generated::Focus>().set_keyboard(true);
     ctrl.focus_moved(&ui,9469);
@@ -3496,6 +4365,14 @@ fn compiled_social_relationship_requires_confirmation_and_rereads_after_mutation
     assert_eq!(ui.get_relationship_actions().row_count(), 0);
 }
 
+fn capture_dropdown(ui: &crate::generated::App, name: &str) {
+    if let Some(dir) = std::env::var_os("NEXUS_DROPDOWN_CAPTURE") {
+        let shot = ui.window().take_snapshot().unwrap();
+        image::RgbaImage::from_raw(shot.width(), shot.height(), shot.as_bytes().to_vec())
+            .unwrap().save(std::path::PathBuf::from(dir).join(format!("{name}.png"))).unwrap();
+    }
+}
+
 #[test]
 fn compiled_people_lists_route_buttons_and_ignore_stale_responses() {
     use serde_json::{json, Value};
@@ -3542,7 +4419,16 @@ fn compiled_people_lists_route_buttons_and_ignore_stale_responses() {
     };
     let row = |xuid: &str, name: &str, truncated| json!({"items":[{"xuid":xuid,"gamertag":name,"presence":"Offline","online":false}],"truncated":truncated});
     call("social-toggle","","");
-    frame(); click(9450); frame(); assert!(!ui.get_picker_open(),"Desktop dropdown must stay anchored");
+    frame(); click(9450); frame(); capture_dropdown(&ui, "people-desktop");
+    let anchored = || {
+        assert!(ui.get_picker_open() && !ui.get_picker_steam());
+        let positions=positions.borrow();
+        let (x,y,_,h)=positions[&9450];
+        let (left,top,_,_)=positions[&4100];
+        assert!((x-left).abs() < 12. && (top-y-h).abs() < 16., "trigger {x}/{y}/{h}, popup {left}/{top}");
+        assert!(!positions.contains_key(&4099));
+    };
+    anchored();
     for key in [slint::platform::Key::DownArrow,slint::platform::Key::Return] {
         ui.window().dispatch_event(WindowEvent::KeyPressed{text:key.into()});
         ui.window().dispatch_event(WindowEvent::KeyReleased{text:key.into()});
@@ -3552,6 +4438,13 @@ fn compiled_people_lists_route_buttons_and_ignore_stale_responses() {
     assert_eq!(ui.get_people_list_key(),"recent");
     c.borrow_mut().pad_mode=true;ui.set_pad(true);c.borrow_mut().paint(&ui);
     frame(); click(9450); frame();
+    capture_dropdown(&ui, "people-pad");
+    anchored();
+    c.borrow_mut().input_mode_changed(&ui,false);frame();anchored();
+    let position=slint::LogicalPosition::new(30.,30.);
+    for event in [WindowEvent::PointerMoved{position},WindowEvent::PointerPressed{position,button:PointerEventButton::Left},WindowEvent::PointerReleased{position,button:PointerEventButton::Left}] {ui.window().dispatch_event(event);}
+    frame();assert!(!ui.get_picker_open() && ui.get_social_open());assert!(requests.try_recv().is_err());
+    c.borrow_mut().input_mode_changed(&ui,true);frame();click(9450);frame();anchored();
     assert_eq!(ui.get_picker_options().row_count(),6);
     click(4103);
     let incoming = next(); assert_eq!(incoming["args"],json!(["received-requests",null]));
@@ -4170,6 +5063,39 @@ fn expired_component_discovery_is_refreshed_once_on_opening_settings() {
 }
 
 #[test]
+fn startup_home_shares_one_probe_after_navigation_and_ignores_stale_replies() {
+    use serde_json::{json,Value};
+    let window=MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    slint::platform::set_platform(Box::new(ScenePlatform{window,clock:Rc::new(Cell::new(Duration::ZERO))})).unwrap();
+    let ui=crate::generated::App::new().unwrap();
+    let mut c=Controller::new(crate::i18n::Lang::new("en"));
+    c.implemented.extend(["get-snapshot","account-refresh","component-updates-plan","game-runtime-readiness","game-launch-options","home-game-runtime"].map(str::to_owned));
+    let (wire,frames)=crate::wire::Wire::capturing_for_tests();
+    let next=||serde_json::from_slice::<Value>(&frames.try_recv().unwrap()[4..]).unwrap();
+    c.boot(&ui);c.request_snapshot(&ui,&wire);
+    let mut state=json!({"settings":{"firstRunCompleted":true},"auth":{"stored":null},"games":[{"id":"fixture-game","title":"Fixture","path":"/fixture","installState":"ready","lastPlayed":"2026-11-24T10:00:00Z"}]});
+    let request=next();let id=request["id"].as_str().unwrap();wire.complete_request(id);
+    c.response(&ui,&wire,id,true,&state,None);c.settle(&ui,&wire);c.initial(&ui,&wire);
+    let account=next();assert_eq!(account["method"],"account-refresh");
+    assert!(ui.get_booting() && frames.try_recv().is_err());
+    state["auth"]=json!({"stored":true,"username":"one"});
+    c.apply_snapshot(&ui,&state);let id=account["id"].as_str().unwrap();wire.complete_request(id);
+    c.response(&ui,&wire,id,true,&state["auth"],None);c.initial(&ui,&wire);c.frame(&ui,&wire);
+    assert!(!ui.get_booting() && frames.try_recv().is_err());
+    c.frame(&ui,&wire);assert_eq!(next()["method"],"component-updates-plan");
+    let old=next();assert_eq!(old["method"],"home-game-runtime");assert!(frames.try_recv().is_err());
+    c.apply_snapshot(&ui,&state);c.settle(&ui,&wire);assert!(frames.try_recv().is_err());
+    state["auth"]["username"]="two".into();c.apply_snapshot(&ui,&state);c.settle(&ui,&wire);
+    let new=next();assert_eq!(new["method"],"home-game-runtime");
+    let id=old["id"].as_str().unwrap();wire.complete_request(id);c.response(&ui,&wire,id,true,&json!({"ready":true}),None);
+    assert!(c.home_runtime_checking("fixture-game"));
+    let id=new["id"].as_str().unwrap();wire.complete_request(id);c.response(&ui,&wire,id,true,&json!({"ready":false}),None);
+    assert!(!c.home_runtime_checking("fixture-game") && !c.home_ready("fixture-game"));
+    state["games"][0]["runtimePrefixDataRoot"]="/changed".into();c.apply_snapshot(&ui,&state);c.settle(&ui,&wire);
+    assert_eq!(next()["method"],"home-game-runtime");
+}
+
+#[test]
 fn user_report_startup_reads_account_once_even_if_snapshots_share_one_tick() {
     use serde_json::{json,Value};
     let window=MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
@@ -4353,7 +5279,13 @@ fn compiled_home_shows_three_played_games_and_account_opens_expanded_profile() {
         for _ in 0..5 {clock.set(clock.get()+Duration::from_millis(35));slint::platform::update_timers_and_animations();window.draw_if_needed(|r|{r.render(&mut pixels,size.width as usize);});}
         let mut c=ctrl.borrow_mut();for rect in rects.borrow_mut().drain(..){c.publish_geometry(rect);}c.flush_geometry();
     };
-    {let mut c=ctrl.borrow_mut();c.page="home".into();c.implemented.extend(["xbox-social-profile".into(),"xbox-social-people".into()]);c.apply_snapshot(&ui,&snapshot(vec![unplayed.clone(),third,second,last.clone(),fourth]));}frame();
+    {let mut c=ctrl.borrow_mut();c.page="home".into();c.implemented.extend(["xbox-social-profile".into(),"xbox-social-people".into()]);c.apply_snapshot(&ui,&snapshot(vec![last.clone(),second.clone()]));}frame();
+    {
+        let c=ctrl.borrow();let a=c.registry.rect(1021).unwrap();let b=c.registry.rect(1201).unwrap();
+        assert!((a.right-b.left).abs()<1. && (a.top-b.top).abs()<1. && (a.bottom-b.bottom).abs()<1.);
+        assert!(c.registry.rect(1202).is_none(),"no third game may be synthesized");
+    }
+    ctrl.borrow_mut().apply_snapshot(&ui,&snapshot(vec![unplayed.clone(),third,second,last.clone(),fourth]));frame();
     assert_eq!(ui.get_home_featured_card().key,"last");
     assert_eq!(ui.get_recent_games().iter().map(|row|row.key.to_string()).collect::<Vec<_>>(),vec!["last","second","third"]);
     let geometry=||{let c=ctrl.borrow();[1021,1201,1202].map(|id|c.registry.rect(id).unwrap())};
@@ -4361,14 +5293,18 @@ fn compiled_home_shows_three_played_games_and_account_opens_expanded_profile() {
     let heading=ctrl.borrow().registry.rect(1022).unwrap();
     assert_eq!(ui.get_recent_title(),"Recently played");
     assert!((heading.left-hero.left).abs()<1. && heading.bottom<=hero.top,"Recently played heading must be above the cards: {heading:?}, {hero:?}");
-    assert!(hero.right < top.left && top.left == bottom.left && top.bottom < bottom.top);
-    assert!((hero.top-top.top).abs()<4. && (hero.bottom-bottom.bottom).abs()<4.);
-    assert!((hero.right-hero.left)>1.9*(top.right-top.left));
-    let area_left=1900.-(1900.-242.);
-    assert!(((hero.left+top.right)/2.-(1900.+area_left)/2.).abs()<4., "The shelf is centered in Home, not the whole window including sidebar");
+    assert!((hero.right-top.left).abs()<1. && (top.right-bottom.left).abs()<1.,"panorama slots must be adjacent");
+    assert!([top,bottom].iter().all(|r|(hero.top-r.top).abs()<1. && (hero.bottom-r.bottom).abs()<1.));
+    assert!((hero.right-hero.left)>1.4*(top.right-top.left));
+    assert!((hero.left-302.).abs()<1. && (bottom.right-1840.).abs()<1.,"the panorama fills the Home content lane");
+    assert!(ui.get_recent_games().row_data(1).unwrap().subtitle.contains("Last played"));
+    let click=|x,y| { let position=LogicalPosition::new(x,y);ui.window().dispatch_event(WindowEvent::PointerMoved{position});ui.window().dispatch_event(WindowEvent::PointerPressed{position,button:PointerEventButton::Left});ui.window().dispatch_event(WindowEvent::PointerReleased{position,button:PointerEventButton::Left}); };
+    for (fraction,expected) in [(0.2,"second"),(0.8,"third")] {
+        click(top.right,top.top+fraction*(top.bottom-top.top));assert_eq!(ctrl.borrow().detail.id,expected);
+        ui.invoke_intent("detail-close".into(),"".into(),"".into());frame();
+    }
     ui.set_narrow_page(true);window.set_size(PhysicalSize::new(1040,900));frame();let [hero,top,bottom]=geometry();
     assert!(hero.right<top.left && top.bottom<bottom.top,"Narrow desktop still shows both recent side cards");
-    let click=|x,y| { let position=LogicalPosition::new(x,y);ui.window().dispatch_event(WindowEvent::PointerMoved{position});ui.window().dispatch_event(WindowEvent::PointerPressed{position,button:PointerEventButton::Left});ui.window().dispatch_event(WindowEvent::PointerReleased{position,button:PointerEventButton::Left}); };
     click((top.left+top.right)/2.,(top.top+top.bottom)/2.);assert_eq!(ctrl.borrow().detail.id,"second");
     ui.invoke_intent("detail-close".into(),"".into(),"".into());ctrl.borrow_mut().apply_snapshot(&ui,&snapshot(vec![unplayed.clone(),last]));frame();
     assert_eq!(ui.get_recent_games().row_count(),1);assert!(ctrl.borrow().registry.rect(1201).is_none());
@@ -4687,19 +5623,23 @@ fn compiled_install_queue_card_spacing_and_clear_finished() {
         // The collapsed log is pointer-clickable, but is not in this focus
         // registry without log content. Measure its 44px slot and both gaps.
         assert!((folder.left - cancel.right - 60.).abs() < 1.);
-        assert!((card_right - folder.right - 17.).abs() < 1., "folder is inset from the card edge");
+        if stacked {
+            assert!((card_right - folder.right - 17.).abs() < 1., "folder is inset from the narrow card edge");
+        } else {
+            assert!((pause.left - (242. + 38. + 30.)).abs() < 1., "wide actions align to the banner's left inset");
+            assert!(folder.right < card_right - 30.);
+        }
         let pixels = ui.window().take_snapshot().unwrap();
         let w = pixels.width() as usize;
         let track_color = [0x3b, 0x3f, 0x44, 0xff];
         let progress_color = [0x52, 0x9b, 0x48, 0xff];
-        let y_range = if stacked { (pause.top as usize).saturating_sub(110)..pause.top as usize }
-                      else { pause.top as usize..pause.top as usize + 85 };
+        let y_range = (pause.top as usize).saturating_sub(110)..pause.top as usize;
         let end = y_range.filter_map(|y| {
             let scan = &pixels.as_bytes()[y*w*4..(y+1)*w*4];
             scan.chunks_exact(4).any(|p| p == progress_color).then(|| scan.chunks_exact(4).rposition(|p| p == track_color)).flatten()
         }).max().expect("the 76% progress track must be drawn");
         if stacked { assert!((end as f32 - folder.right).abs() < 4.); }
-        else { assert!((pause.left - end as f32 - 13.).abs() < 4., "progress must not touch the pause button"); }
+        else { assert!((end as f32 - pause.left - 444.).abs() < 4., "wide progress spans the banner copy above actions"); }
         if let Some(base) = std::env::var_os("NEXUS_QUEUE_CARD_CAPTURE_DIR") {
             image::RgbaImage::from_raw(pixels.width(), pixels.height(), pixels.as_bytes().to_vec()).unwrap()
                 .save(std::path::PathBuf::from(base).join(format!("queue-{tag}.png"))).unwrap();
@@ -4845,7 +5785,8 @@ fn compiled_background_repaint_preserves_only_the_pressed_target() {
         c.notifications.inbox=Some(crate::domain::json::Json::from_value(&json!([])));}
     intent("notifications-toggle","","");draw();
     assert!(ui.get_notifications_open());assert_eq!(ui.get_notices().row_count(),1);
-    let notice=LogicalPosition::new(if ui.get_narrow_sidebar(){170.}else{330.},150.);
+    let notice_rect=ctrl.borrow().registry.rect(ui.get_notices().row_data(0).unwrap().focus_id).unwrap();
+    let notice=LogicalPosition::new(notice_rect.left+60.,(notice_rect.top+notice_rect.bottom)/2.);
     let hit=press_at(notice);state["gameUpdates"]=json!({"beta":{"available":true,"latestVersion":"3"}});tick(&mut state,13);draw();release(hit);
     assert!(ui.get_notifications_open());assert!(!ctrl.borrow().detail.open,"A replacement notice must not be opened or read");
     assert_eq!(ui.get_unread_count(),1);
@@ -4995,15 +5936,33 @@ fn compiled_dlc_waits_for_owned_transfer_and_never_retries_closed_or_changed_sel
         ctrl.response(&ui,&wire,id,false,&Value::Null,Some(&json!({"code":TRANSFER_BUSY,"message":"Transfer is active"})));
     };
     ctrl.apply_snapshot(&ui,&state(true,"test","/inert"));
-    intent(&mut ctrl,"content-open");let first=take();busy(&mut ctrl,&first);
+    intent(&mut ctrl,"content-open");let first=take();
+    assert!(ui.get_content_open() && ui.get_content_loading());
+    let preview = |ctrl: &mut Controller, request: &str, game: &str| {
+        ctrl.event(&ui, crate::core_game_content::PREVIEW, &json!({"request":request,"gameId":game,
+            "items":[{"productId":"AAA000000002","title":"Fixture DLC","installable":true,"status":"available","access":"owned"}]}), 1);
+    };
+    preview(&mut ctrl, &first, "other");
+    assert_eq!(ui.get_content_items().row_count(),0);
+    preview(&mut ctrl, &first, "inert-parent");
+    let title = ui.get_content_items().row_data(0).unwrap();
+    assert_eq!(title.title,"Fixture DLC");
+    assert_eq!(title.access,"Checking…");
+    assert!(title.action.is_empty() && !title.action_enabled && ctrl.content.plan.is_none());
+    busy(&mut ctrl,&first);
+    assert_eq!(ui.get_content_items().row_count(),0);
     assert!(ui.get_content_loading());assert!(ui.get_content_loading_label().contains("Waiting for the active transfer"));assert!(ui.get_content_error().is_empty());
     intent(&mut ctrl,"content-refresh");ctrl.advance_content(&ui,&wire);assert!(requests.try_recv().is_err());
     ctrl.apply_snapshot(&ui,&state(false,"test","/inert"));
     ctrl.advance_content(&ui,&wire);let retry=take();assert_ne!(retry,first);
+    preview(&mut ctrl, &first, "inert-parent");
+    assert_eq!(ui.get_content_items().row_count(),0);
     ctrl.advance_content(&ui,&wire);assert!(requests.try_recv().is_err());
     wire.complete_request(&retry);
     ctrl.response(&ui,&wire,&retry,true,&json!({"gameId":"inert-parent","items":[{"title":"Fixture DLC","productId":"AAA000000002","status":"installed"}]}),None);
     assert!(ui.get_content_open());assert!(!ui.get_content_loading());assert_eq!(ui.get_content_items().row_count(),1);
+    preview(&mut ctrl, &retry, "inert-parent");
+    assert_eq!(ui.get_content_items().row_data(0).unwrap().state,"installed");
     for (reason,account,path) in [("close","test","/inert"),("account","new-account","/inert"),("replacement","test","/replacement")] {
         ctrl.apply_snapshot(&ui,&state(true,"test","/inert"));intent(&mut ctrl,"content-open");let first=take();busy(&mut ctrl,&first);
         if reason=="close"{intent(&mut ctrl,"content-close");}
@@ -5142,6 +6101,62 @@ fn compiled_runtime_release_checks_both_families_before_first_install() {
     ctrl.borrow_mut().response(&ui,&wire,id,true,&json!({"family":"nexus","success":true,"committed":true,"durability":"confirmed","buildId":"b".repeat(64)}),None);
     draw();assert_eq!(ui.get_dialog_title(),"Runtime installed");
     eprintln!("[runtime-release-ui] actual-checks-for-both-families=true first-install-requires-root-and-current-review=true actual-install-click=true exact-candidate-and-policy=true");
+}
+
+#[test]
+fn ambient_vc_confirmation_keeps_the_captured_game_and_cancels_without_installing() {
+    use slint::platform::{Key, WindowEvent};
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    let clock = Rc::new(Cell::new(Duration::ZERO));
+    slint::platform::set_platform(Box::new(ScenePlatform { window: window.clone(), clock: clock.clone() })).unwrap();
+    let ui = crate::generated::App::new().unwrap();
+    window.set_size(PhysicalSize::new(480, 360));
+    ui.show().unwrap();
+    let (wire, frames) = crate::wire::Wire::capturing_for_tests();
+    let mut ctrl = Controller::new(crate::i18n::Lang::new("cs"));
+    ctrl.apply_snapshot(&ui, &serde_json::json!({"settings":{"firstRunCompleted":true,"interfaceLanguage":"cs"}}));
+    let rects = Rc::new(RefCell::new(std::collections::BTreeMap::new()));
+    let out = rects.clone();
+    ui.global::<crate::generated::Focus>().on_publish(move |_, id, _, x, y, w, h, enabled| {
+        if enabled && matches!(id, 8800 | 8830) { out.borrow_mut().insert(id, (x,y,w,h)); }
+    });
+    let game = format!("{}\n\nEdition", "A long game name ".repeat(26));
+    let lang = crate::i18n::Lang::new("cs");
+    let body = lang.t("native.download_and_install_the_verified_microsof_997277e424");
+    let mut pixels = vec![Rgb8Pixel::default(); 480 * 360];
+    for pad in [false, true] {
+        ctrl.dialog = Some(DialogState {
+            kind: "vc-confirm".into(), target: "captured".into(), title: lang.t("ui.install_update_vc_79a9f19"),
+            detail: format!("{game}\n\n{body}"), cancel: lang.text("Cancel"), confirm: Some(lang.text("Install")), danger: None, busy: false,
+        });
+        ctrl.paint(&ui);
+        ui.set_detail_title("Unrelated selection".into());
+        assert_eq!(ui.get_dialog_subject().as_str(), game);
+        assert_eq!(ui.get_dialog_detail().as_str(), body);
+        let mut draw = || {
+            for _ in 0..6 {
+                clock.set(clock.get() + Duration::from_millis(40));
+                slint::platform::update_timers_and_animations();
+                window.draw_if_needed(|r| { r.render(&mut pixels, 480); });
+            }
+        };
+        draw();
+        let before = ui.window().take_snapshot().unwrap();
+        let position = slint::LogicalPosition::new(240., 142.);
+        ui.window().dispatch_event(WindowEvent::PointerMoved { position });
+        ui.window().dispatch_event(WindowEvent::PointerScrolled { position, delta_x: 0., delta_y: -1200. });
+        draw();
+        assert!(before.as_bytes() != ui.window().take_snapshot().unwrap().as_bytes(), "long explanation must scroll");
+        for id in [8800, 8830] {
+            let (x,y,w,h) = rects.borrow()[&id];
+            assert!(x > 0. && y > 0. && w > 0. && h > 0. && x+w < 480. && y+h < 360.);
+        }
+        if pad { ctrl.pad_action(&ui, &wire, crate::input::PadAction::Back); }
+        else { let escape: slint::SharedString = Key::Escape.into(); ctrl.keyboard_input(&ui, &wire, &escape, false, false, false, false); }
+        assert!(!ui.get_dialog_open() && ctrl.dialog.is_none());
+        assert!(frames.try_recv().is_err());
+        draw();
+    }
 }
 
 #[test]
@@ -5316,7 +6331,9 @@ fn soft_solid_play_and_library_actions_keep_their_visuals_and_hits() {
     ui.set_settings_library_locations(crate::ui::models::model(vec![row("built-in",false,6700),row("external",true,6702)]));
     render(&mut px);
     let pin=hits.borrow()[&6700];let trash=hits.borrow()[&6701];
-    assert_eq!((pin.1,pin.2,pin.3),(trash.1,38.0,38.0));assert_eq!((trash.2,trash.3),(38.0,38.0));
+    assert_eq!(pin.1,trash.1);
+    assert!(pin.2 > 80. && trash.2 > 80. && pin.3 >= 38. && trash.3 >= 38.);
+    assert!(pin.0 + pin.2 < trash.0 && trash.0 + trash.2 <= 1440.);
     let wheel=LogicalPosition::new(950.,720.);ui.window().dispatch_event(WindowEvent::PointerMoved{position:wheel});
     ui.window().dispatch_event(WindowEvent::PointerScrolled{position:wheel,delta_x:0.,delta_y:550.-pin.1});render(&mut px);
     click(6700);click(6701);
@@ -5329,11 +6346,176 @@ fn soft_solid_play_and_library_actions_keep_their_visuals_and_hits() {
     let (x,y,w,h)=hits.borrow()[&7210];assert_eq!((w,h),(224.,52.));
     let center_y=|id|{let (_,y,_,h)=hits.borrow()[&id];y+h/2.0};
     assert_eq!((center_y(7213),center_y(7214)),(y+h/2.0,y+h/2.0));
-    let fill=Rgb8Pixel{r:44,g:118,b:72};
+    let fill=Rgb8Pixel{r:16,g:124,b:16};
     for row in (y as usize+12)..(y as usize+28) {
         assert!(px[row*1440+x as usize+12..row*1440+x as usize+35].iter().all(|pixel|*pixel==fill),"Play must have a solid green fill with no icon beside its label");
     }
     click(7210);assert_eq!(&*actions.borrow(),&[("detail-play".into(),String::new())]);
+}
+
+#[test]
+fn compiled_action_palette_distinguishes_updates_restart_and_play() {
+    use serde_json::json;
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    let clock = Rc::new(Cell::new(Duration::ZERO));
+    slint::platform::set_platform(Box::new(ScenePlatform { window: window.clone(), clock: clock.clone() })).unwrap();
+    let ui = crate::generated::App::new().unwrap();
+    window.set_size(PhysicalSize::new(1520, 1080));
+    ui.show().unwrap();
+    let mut c = Controller::new(crate::i18n::Lang::new("en"));
+    c.implemented.extend(["update-settings", "launch-game", "cancel-game", "component-updates-plan",
+        "xbox-social-friends", "update-installed-game"].map(str::to_owned));
+    c.guide_display.status = crate::native_overlay::DisplayCapability::Ready;
+    c.guide_shortcut.status = crate::platform::guide_shortcut::Status::Active("Alt+G".into());
+    let mut state = json!({
+        "settings":{"firstRunCompleted":true,"autoUpdateGames":true,"autoAddGamesToSteam":false},
+        "editableSettings":["interfaceLanguage", crate::core_settings::AUTO_GAME_UPDATES, crate::core_settings::AUTO_STEAM],
+        "portablePlay":true, "auth":{"stored":true,"username":"fixture","player":"Demo"},
+        "games":[{"id":"fixture","title":"Fixture game","path":"/inert","installState":"ready","lastPlayed":"2026-01-01T10:00:00Z"}],
+        "componentUpdates":{"plan":{"id":"fixture","nativeApplySupported":true,"items":[
+            {"state":"ready","label":"Nexus Backend","targetVersion":"fixture"}]}}
+    });
+    let capture = std::env::var_os("NEXUS_PALETTE_CAPTURE").map(std::path::PathBuf::from);
+    let render = |name: &str| {
+        let mut pixels = vec![Rgb8Pixel::default(); 1520 * 1080];
+        for _ in 0..6 {
+            clock.set(clock.get() + Duration::from_millis(40));
+            slint::platform::update_timers_and_animations();
+            window.draw_if_needed(|renderer| { renderer.render(&mut pixels, 1520); });
+        }
+        if let Some(dir) = &capture {
+            let rgb: Vec<_> = pixels.iter().flat_map(|p| [p.r, p.g, p.b]).collect();
+            image::save_buffer(dir.join(format!("{name}.png")), &rgb, 1520, 1080, image::ColorType::Rgb8).unwrap();
+        }
+        pixels
+    };
+    let count = |area: &[Rgb8Pixel], color: [u8; 3]| area.iter().filter(|p| [p.r, p.g, p.b] == color).count();
+    // Measure the actions themselves: unrelated dark inputs share their fill.
+    let hits = Rc::new(RefCell::new(std::collections::HashMap::new()));
+    let rects = hits.clone();
+    ui.global::<crate::generated::Focus>().on_publish(move |_, id, _, x, y, w, h, _| {
+        rects.borrow_mut().insert(id, (x, y, w, h));
+    });
+    let button_pixels = |pixels: &[Rgb8Pixel], id, color| {
+        let (x, y, w, h) = hits.borrow()[&id];
+        (y as usize..(y + h) as usize).map(|row| {
+            let start = row * 1520 + x as usize;
+            count(&pixels[start..start + w as usize], color)
+        }).sum::<usize>()
+    };
+    let dark_control = [22, 26, 28];
+    let accent = [16, 124, 16];
+    let top = 62 * 1520;
+    c.page = "settings".into();
+    c.apply_snapshot(&ui, &state);
+    let settings = render("settings");
+    assert!(ui.get_update_available() && ui.get_settings_update_all_visible());
+    assert!(count(&settings[..top], accent) > 3000);
+    assert_eq!(count(&settings[top..], accent), 0);
+    assert!(button_pixels(&settings, 6101, dark_control) > 3000);
+    assert!(button_pixels(&settings, 6122, dark_control) > 3000);
+    assert!(button_pixels(&settings, 6120, dark_control) > 3000);
+    assert!(count(&settings[top..], [57, 121, 95]) > 500);
+    assert!(count(&settings[top..], [36, 37, 40]) > 500);
+    state["componentRestartRequired"] = true.into();
+    c.apply_snapshot(&ui, &state);
+    let restart = render("restart");
+    assert!(ui.get_show_update() && !ui.get_update_available());
+    assert_eq!(count(&restart[..top], accent), 0);
+    assert!(count(&restart[..top], [37, 56, 42]) > 3000);
+    state["componentRestartRequired"] = false.into();
+    state["componentUpdates"]["running"] = true.into();
+    c.page = "home".into();
+    c.apply_snapshot(&ui, &state);
+    let home = render("play");
+    assert!(!ui.get_show_update());
+    assert_eq!(ui.get_spotlight_primary_mode(), "play");
+    assert!(button_pixels(&home, 1020, accent) > 2000);
+    state["gameOperation"] = json!({"gameId":"fixture","status":"running"});
+    c.apply_snapshot(&ui, &state);
+    let stop = render("stop");
+    assert_eq!(ui.get_spotlight_primary_mode(), "stop");
+    assert_eq!(count(&stop[top..], accent), 0);
+    assert!(button_pixels(&stop, 1020, dark_control) > 1000);
+}
+
+#[test]
+fn compiled_detail_popup_routes_to_current_game() {
+    use crate::domain::connection::Connection::Ready;
+    use serde_json::json;
+    use slint::{Model, LogicalPosition, platform::{PointerEventButton::Left, WindowEvent}};
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    let clock = Rc::new(Cell::new(Duration::ZERO));
+    slint::platform::set_platform(Box::new(ScenePlatform {window:window.clone(),clock:clock.clone()})).unwrap();
+    let ui = crate::generated::App::new().unwrap();
+    window.set_size(PhysicalSize::new(1436,904)); ui.show().unwrap();
+    let capture = std::env::var_os("NEXUS_LIBRARY_CAPTURE").map(std::path::PathBuf::from);
+    let hits = Rc::new(RefCell::new(std::collections::HashMap::new()));
+    let rects = hits.clone();
+    ui.global::<crate::generated::Focus>().on_publish(move|_,id,_,x,y,w,h,_|{rects.borrow_mut().insert(id,(x,y,w,h));});
+    let frame = |name:&str| {
+        let size=window.size(); let mut pixels=vec![Rgb8Pixel::default();(size.width*size.height) as usize];
+        for _ in 0..6 {
+            clock.set(clock.get()+Duration::from_millis(40)); slint::platform::update_timers_and_animations();
+            window.draw_if_needed(|r|{r.render(&mut pixels,size.width as usize);});
+        }
+        if let Some(dir)=capture.as_ref().filter(|_|!name.is_empty()) {
+            let shot=ui.window().take_snapshot().unwrap();
+            image::RgbaImage::from_raw(shot.width(),shot.height(),shot.as_bytes().to_vec()).unwrap().save(dir.join(format!("112-{name}.png"))).unwrap();
+        }
+    };
+    let (wire,frames)=crate::wire::Wire::capturing_for_tests();
+    let mut c=Controller::new(crate::i18n::Lang::new("en")); c.page="library".into(); c.companion_note.clear();
+    c.implemented.extend(["update-game","account-library","game-content","game-folder","save-folder","remove-game","create-diagnostic-report"].map(str::to_owned));
+    let product="9NV8BWGH15GN";
+    c.apply_snapshot(&ui,&json!({"auth":{"stored":true,"username":"fixture"},"credentialStore":{"provider":"portable"},
+        "settings":{"firstRunCompleted":true},"games":[{"id":"other","title":"Other","installState":"ready"},
+        {"id":"current","title":"Age of Empires II","storeId":product,"installState":"ready"}]}));
+    c.library.selected=Some("other".into());
+    c.detail.open=true; c.detail.kind="game".into(); c.detail.id="current".into(); c.detail.product_id=product.into();
+    c.paint(&ui); frame("");
+    let events=Rc::new(RefCell::new(Vec::new())); let out=events.clone();
+    ui.on_intent(move|a,k,v|out.borrow_mut().push((a.to_string(),k.to_string(),v.to_string())));
+    let click=|id| {
+        let (x,y,w,h)=hits.borrow()[&id]; let position=LogicalPosition::new(x+w/2.,y+h/2.);
+        ui.window().dispatch_event(WindowEvent::PointerMoved{position});
+        ui.window().dispatch_event(WindowEvent::PointerPressed{position,button:Left});
+        ui.window().dispatch_event(WindowEvent::PointerReleased{position,button:Left});
+        events.borrow_mut().pop().unwrap()
+    };
+    let pick=|c:&mut Controller,id,action:&str| {
+        let (a,k,v)=click(id); assert_eq!(a,action);
+        c.intent(&ui,&wire,"fixture",&Ready,&a,&k,&v);
+    };
+    for action in ["settings","content","remove"] {
+        pick(&mut c,7213,"detail-manage"); frame(if action=="settings" {"menu"} else {""});
+        assert!(ui.get_game_popup() && ui.get_menu_open()); assert_eq!(ui.get_popup_title(),"Age of Empires II");
+        let menu=ui.get_menu_items();
+        assert_eq!(menu.row_data(0).unwrap().action,"settings"); assert_eq!(menu.row_data(1).unwrap().action,"content");
+        assert_eq!(hits.borrow()[&7500].1,hits.borrow()[&7501].1);
+        let row=menu.iter().find(|r|r.action==action).unwrap(); assert!(row.enabled);
+        assert_eq!(row.danger,action=="remove");
+        pick(&mut c,row.focus_id,"menu-pick"); frame(action);
+        assert!(!ui.get_menu_open());
+        if action=="content" {
+            assert!(ui.get_content_open()); assert_eq!(c.content.game_id,"current");
+            c.intent(&ui,&wire,"fixture",&Ready,"content-close","","");
+        } else {
+            let dialog=c.dialog.as_ref().unwrap(); assert_eq!(dialog.target,"current");
+            assert_eq!(dialog.kind,if action=="settings" {"game-settings"} else {"remove"});
+            assert_eq!(ui.get_dialog_game_settings(),action=="settings");
+            c.intent(&ui,&wire,"fixture",&Ready,"dialog-cancel","","");
+        }
+        frame("");
+    }
+    assert!(frames.try_iter().all(|f|serde_json::from_slice::<serde_json::Value>(&f[4..]).unwrap()["method"]!="remove-game"));
+    c.pad_action(&ui,&wire,crate::input::PadAction::Options); frame("");
+    assert!(ui.get_game_popup());
+    window.set_size(PhysicalSize::new(517,606)); frame("");
+    let store=ui.get_menu_items().iter().find(|r|r.action=="store-page").unwrap();
+    let focus=ui.global::<crate::generated::Focus>(); focus.set_keyboard(true); focus.set_focused(store.focus_id); frame("small");
+    let (x,y,w,h)=hits.borrow()[&store.focus_id]; assert!(x>=8. && y>=8. && x+w<=509. && y+h<=598.,"{x},{y},{w},{h}");
+    c.pad_action(&ui,&wire,crate::input::PadAction::Back); assert!(!ui.get_menu_open() && c.detail.open);
 }
 
 #[test]
@@ -5394,8 +6576,8 @@ fn detail_05c_backdrop_fills_page_and_achievement_actions_stay_clickable() {
     for row in [16,60,61,62,70] {
         assert_eq!(art[row*1440+250],art[80*1440+250],"detail backdrop crosses the search row without a seam at y={row}");
     }
-    let card=(refresh_y as usize+59)*1440+left as usize+158;
-    assert!(art[card].b>flat[card].b+15 && art[card].b<art[below].b,"card must darken, not replace, the backdrop");
+    let card=(refresh_y as usize+59)*1440+left as usize+220;
+    assert_eq!(art[card],art[below],"frameless achievement preview must show the unmodified backdrop");
     let edge=(refresh_y as usize+20)*1440+refresh_x as usize+4;
     assert_eq!(art[edge],art[edge-10],"refresh has no always-painted plate");
     assert!(!area.borrow().contains_key(&7212));
@@ -5457,7 +6639,7 @@ fn game_detail_achievement_preview_only_shows_public_entries() {
     ctrl.detail.achievements = Some(crate::domain::json::Json::from_value(&json!({"status":"available","items":items})));
     ctrl.paint(&ui);
     let preview = || ui.get_detail_achievements().iter().map(|row| row.key.to_string()).collect::<Vec<_>>();
-    assert_eq!(preview(), ["b-public", "c-public", "d-public"]);
+    assert_eq!(preview(), ["b-public", "c-public", "d-public", "e-public"]);
     assert!(ui.get_detail_achievements_summary().contains("10 / 60 G"));
     assert_eq!(ui.get_detail_achievements_view_all(), "View all");
 
@@ -5471,8 +6653,108 @@ fn game_detail_achievement_preview_only_shows_public_entries() {
     assert!(dialog.iter().find(|row| row.key == "a-secret").unwrap().secret);
     ctrl.detail.achievements_revealed.push("a-secret".into());
     ctrl.paint(&ui);
-    assert_eq!(preview(), ["b-public", "c-public", "d-public"]);
+    assert_eq!(preview(), ["b-public", "c-public", "d-public", "e-public"]);
     assert_eq!(ui.get_achievements_dialog_items().iter().find(|row| row.key == "a-secret").unwrap().name, "A secret");
+}
+
+#[test]
+fn compiled_detail_drawer_and_gallery() {
+    use crate::generated::{AchievementRow, FactRow, GalleryThumb};
+    use crate::ui::models::model;
+    use slint::{LogicalPosition, platform::{PointerEventButton, WindowEvent}};
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    let clock = Rc::new(Cell::new(Duration::ZERO));
+    slint::platform::set_platform(Box::new(ScenePlatform { window: window.clone(), clock: clock.clone() })).unwrap();
+    let ui = crate::generated::App::new().unwrap();
+    let capture = std::env::var_os("NEXUS_PALETTE_CAPTURE").map(std::path::PathBuf::from);
+    let art = std::env::var_os("NEXUS_DETAIL_ART").map(std::path::PathBuf::from);
+    let picture = |name: &str| {
+        if let Some(dir) = &art {
+            let rgb = image::open(dir.join(format!("{name}.jpg"))).unwrap().to_rgb8();
+            return slint::Image::from_rgb8(slint::SharedPixelBuffer::clone_from_slice(rgb.as_raw(), rgb.width(), rgb.height()));
+        }
+        let mut pixels = slint::SharedPixelBuffer::new(16, 9);
+        pixels.make_mut_slice().fill(Rgb8Pixel { r: 16, g: 90, b: 170 });
+        slint::Image::from_rgb8(pixels)
+    };
+    let bounds = Rc::new(RefCell::new(std::collections::BTreeMap::new()));
+    let targets = bounds.clone();
+    ui.global::<crate::generated::Focus>().on_publish(move |_, id, _, x, y, w, h, on| {
+        if on { targets.borrow_mut().insert(id, (x, y, w, h)); }
+    });
+    let actions = Rc::new(RefCell::new(Vec::new()));
+    let received = actions.clone();
+    ui.on_intent(move |action, value, _| received.borrow_mut().push(format!("{action}:{value}")));
+    let click = |id, expected: &str| {
+        let (x, y, w, h) = bounds.borrow()[&id];
+        let position = LogicalPosition::new(x + w / 2., y + h / 2.);
+        let button = PointerEventButton::Left;
+        for event in [WindowEvent::PointerMoved { position }, WindowEvent::PointerPressed { position, button }, WindowEvent::PointerReleased { position, button }] {
+            ui.window().dispatch_event(event);
+        }
+        assert_eq!(actions.borrow_mut().pop().as_deref(), Some(expected));
+    };
+    window.set_size(PhysicalSize::new(1600, 1080));
+    ui.show().unwrap();
+    let mut ctrl = Controller::new(crate::i18n::Lang::new("en"));
+    ctrl.paint(&ui);
+    let title = "Age of Empires II: Definitive Edition";
+    ui.set_booting(false); ui.set_page("library".into()); ui.set_detail_open(true);
+    ui.set_detail_back_label("Back".into()); ui.set_detail_title(title.into());
+    ui.set_detail_hero(picture("hero")); ui.set_detail_hero_loaded(true);
+    ui.set_detail_play_visible(true); ui.set_detail_play_label("Play".into());
+    ui.set_detail_play_enabled(true); ui.set_detail_play_mode("play".into());
+    ui.set_detail_manage_visible(true); ui.set_detail_readiness("Installed".into());
+    ui.set_detail_activity_available(true); ui.set_detail_activity_label("Time played".into());
+    ui.set_detail_activity_value("10 h 40 min".into()); ui.set_detail_last_played_label("Last played".into());
+    ui.set_detail_last_played_value("Yesterday".into()); ui.set_detail_about_title("About the game".into());
+    ui.set_detail_description("Choose your civilization, build an empire and lead your armies through the Middle Ages.".into());
+    ui.set_detail_facts(model(vec![FactRow { label: "Publisher".into(), value: "Xbox Game Studios".into() }]));
+    ui.set_detail_gallery_title("Screenshots".into()); ui.set_detail_gallery_count(12);
+    ui.set_detail_gallery(model((0..4).map(|index| GalleryThumb { index, art: picture(&format!("s{index}")), loaded: true, focus_id: 7300 + index }).collect()));
+    let names = ["Aztec", "Berber", "Briton", "Bulgarian", "Burmese", "Byzantine", "Celtic", "Chinese", "Cuman", "Ethiopian"];
+    let rows: Vec<_> = (0..30).map(|i| AchievementRow {
+        name: format!("{} Victory", names[i % 10]).into(), description: format!("Win a match with the {} civilization.", names[i % 10]).into(),
+        icon: picture(&format!("a{}", i % 10)), icon_loaded: true, points: "5 G".into(), state: "Locked".into(), ..Default::default()
+    }).collect();
+    ui.set_detail_achievements_title("Achievements".into()); ui.set_detail_achievements_refresh_visible(true);
+    ui.set_detail_achievements_summary("0 / 30    ·    0 / 150 G".into()); ui.set_detail_achievements_view_all("View all".into());
+    ui.set_detail_achievements(model(rows[..4].to_vec())); ui.set_achievements_dialog_items(model(rows));
+    ui.set_achievements_dialog_filter("all".into()); ui.set_achievements_dialog_all("All achievements".into());
+    ui.set_achievements_dialog_locked("Locked".into()); ui.set_achievements_dialog_unlocked("Unlocked".into());
+    ui.set_achievements_dialog_close("Close".into()); ui.set_gallery_title(title.into()); ui.set_gallery_count(12);
+    ui.set_gallery_current(picture("s0")); ui.set_gallery_current_loaded(true); ui.set_gallery_source_label("Steam".into());
+    ui.set_gallery_close_label("Close".into()); ui.set_gallery_previous_label("Previous".into()); ui.set_gallery_next_label("Next".into());
+    for (w, h) in [(1600u32, 1080u32), (800, 720)] {
+        window.set_size(PhysicalSize::new(w, h)); ui.set_narrow_page(w == 800); ui.set_narrow_sidebar(w == 800);
+        let render = |name: &str| {
+            let mut px = vec![Rgb8Pixel::default(); (w * h) as usize];
+            window.request_redraw();
+            for _ in 0..6 {
+                clock.set(clock.get() + Duration::from_millis(40)); slint::platform::update_timers_and_animations();
+                window.draw_if_needed(|r| { r.render(&mut px, w as usize); });
+            }
+            if let Some(dir) = &capture {
+                let rgb: Vec<_> = px.iter().flat_map(|p| [p.r, p.g, p.b]).collect();
+                image::save_buffer(dir.join(format!("100-{name}-{w}.png")), &rgb, w, h, image::ColorType::Rgb8).unwrap();
+            }
+            px
+        };
+        render("detail"); ui.set_achievements_dialog_open(true);
+        let before = render("drawer");
+        assert!(bounds.borrow()[&7420].0 > w as f32 - 100.);
+        let position = LogicalPosition::new(w as f32 - 300., 400.);
+        ui.window().dispatch_event(WindowEvent::PointerScrolled { position, delta_x: 0., delta_y: -255. });
+        let after = render("scrolled");
+        assert!(before.chunks(w as usize).zip(after.chunks(w as usize)).skip(300).any(|(a,b)| a != b));
+        click(7423, "detail-achievements-filter:locked"); click(7420, "detail-achievements-close:");
+        ui.set_achievements_dialog_open(false); ui.set_gallery_open(true); render("gallery");
+        let left = bounds.borrow()[&7101]; let right = bounds.borrow()[&7102];
+        assert!(left.0 + left.2 <= 64. && right.0 >= w as f32 - 64.);
+        assert_eq!(left.1, right.1); assert!((left.1 + left.3 / 2. - h as f32 / 2.).abs() < 1.);
+        click(7101, "detail-gallery-step:previous"); click(7102, "detail-gallery-step:next"); click(7100, "detail-gallery-close:");
+        ui.set_gallery_open(false);
+    }
 }
 
 #[test]
@@ -5693,9 +6975,9 @@ fn search_header_shares_the_tab_background_without_a_divider() {
             clock.set(clock.get()+Duration::from_millis(32));slint::platform::update_timers_and_animations();
             window.draw_if_needed(|r|{r.render(&mut pixels,W);});
         }
-        // Sample the canvas just inside the left edge, outside the buttons and cards.
-        for y in [16,60,61,62,70] {
-            assert_eq!(pixels[y*W+250],Rgb8Pixel{r:29,g:31,b:36},"{page} header row {y}");
+        // Without artwork the shared backdrop must continue across the 62px seam.
+        for y in 16..=70 {
+            assert_eq!(pixels[y*W+250],Rgb8Pixel{r:16,g:18,b:21},"{page} header row {y}");
         }
     }
 }
@@ -5831,6 +7113,14 @@ fn compiled_runtime_updates_replace_manual_cleanup_and_report_retained_versions(
     assert_eq!(ui.get_dialog_title(), "Installing runtime");
     assert!(!ui.get_dialog_show_confirm());
     assert!(frames.try_recv().is_err());
+    let mut cleanup=state.clone();
+    cleanup["runtimeImport"]=json!({"requestId":"obsolete","running":true,"cleanup":true,"phase":"Rechecking prefix dependencies before removal"});
+    put(&cleanup);assert_eq!(ui.get_dialog_title(),"Installing runtime");
+    cleanup["runtimeImport"]["requestId"]=update["id"].clone();put(&cleanup);draw();
+    assert_eq!(ui.get_dialog_title(),"Runtime installed");
+    assert_eq!(ui.get_dialog_detail(),"Rechecking prefix dependencies before removal");
+    assert_eq!(ui.get_dialog_cancel(),"Stop");
+    assert!(ui.get_dialog_open() && !ui.get_dialog_show_confirm());
     click(8800, &mut draw);
     let cancel = next();
     assert_eq!(cancel["method"], "cancel-runtime-family-import");
@@ -5991,6 +7281,315 @@ fn controller_defaults_and_game_overrides_are_wired_in_native_settings() {
     assert_eq!(tools["dualShock4Compatibility"], "disabled");
     assert_eq!(tools["mangoHud"], true);
     assert_eq!(tools["launchOptions"], "TEST=1 %command%");
+}
+
+#[test]
+fn compiled_update_admission_progress_and_detail_follow_the_same_game() {
+    use crate::domain::connection::Connection::Ready;
+    use serde_json::{json, Value};
+    use slint::Model;
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    let clock = Rc::new(Cell::new(Duration::ZERO));
+    slint::platform::set_platform(Box::new(ScenePlatform {window:window.clone(),clock:clock.clone()})).unwrap();
+    let ui = crate::generated::App::new().unwrap();
+    window.set_size(PhysicalSize::new(1440,940)); ui.show().unwrap();
+    let hits = Rc::new(RefCell::new(std::collections::HashMap::new()));
+    let rects = hits.clone();
+    ui.global::<crate::generated::Focus>().on_publish(move|_,id,_,_,y,_,_,_|{rects.borrow_mut().insert(id,y);});
+    let render = |name:&str| {
+        let mut pixels = vec![Rgb8Pixel::default(); 1440*940];
+        for _ in 0..5 {
+            clock.set(clock.get()+Duration::from_millis(40)); slint::platform::update_timers_and_animations();
+            window.request_redraw(); window.draw_if_needed(|r|{r.render(&mut pixels,1440);});
+        }
+        if let Some(dir) = std::env::var_os("NEXUS_PROGRESS_CAPTURE") {
+            let shot=ui.window().take_snapshot().unwrap();
+            image::RgbaImage::from_raw(shot.width(),shot.height(),shot.as_bytes().to_vec()).unwrap()
+                .save(std::path::PathBuf::from(dir).join(format!("{name}.png"))).unwrap();
+        }
+    };
+    let (wire,frames)=crate::wire::Wire::capturing_for_tests();
+    let mut c=Controller::new(crate::i18n::Lang::new("en"));
+    c.implemented.extend(["update-installed-game","launch-game","game-runtime-readiness","pause-download","start-install"].map(str::to_owned));
+    c.page="downloads".into(); c.queue_updates=true; c.companion_note.clear();
+    let mut data=json!({"settings":{"firstRunCompleted":true},"auth":{"stored":true,"username":"fixture"},
+        "portablePlay":true,"games":[],"gameUpdates":{},"downloads":[]});
+    for i in 0..11 {
+        let id=format!("game-{i}");
+        let title=if i==0 {"Sea of Thieves".to_owned()} else {format!("Fixture {i}")};
+        data["games"].as_array_mut().unwrap().push(json!({"id":id,"title":title,"installState":"ready",
+            "storeId":format!("AAA{i:09}"),"installedVersion":"2.153.6901.0"}));
+        data["gameUpdates"][id]=json!({"available":true,"latestVersion":"2.154.6570.0"});
+    }
+    c.apply_snapshot(&ui,&data); ui.set_booting(false); c.paint(&ui);
+    assert_eq!(ui.get_queue_update_rows().row_count(),11);
+    let start=std::time::Instant::now();
+    c.intent(&ui,&wire,"fixture",&Ready,"queue-update","game-0","");
+    let first=ui.get_queue_rows().row_data(0).unwrap();
+    eprintln!("admission model ready before any Core frame in {:?}",start.elapsed());
+    assert!(first.featured && first.indeterminate && first.state=="admission" && first.heading.contains("Sea of Thieves"));
+    assert_eq!(ui.get_queue_update_rows().row_count(),10);
+    assert!(ui.get_queue_update_rows().iter().all(|r|r.enabled));
+    let sidebar = |id:&str| ui.get_recents().iter().find(|r|r.id==id).unwrap().detail.to_string();
+    assert_eq!(sidebar("game-0"), "Preparing…");
+    assert_eq!(sidebar("game-1"), "Ready to play");
+    render("preparing");
+    let request:Value=serde_json::from_slice(&frames.try_recv().unwrap()[4..]).unwrap();
+    c.intent(&ui,&wire,"fixture",&Ready,"queue-update","game-0","");
+    assert!(frames.try_recv().is_err());
+    c.intent(&ui,&wire,"fixture",&Ready,"queue-update","game-1","");
+    let second:Value=serde_json::from_slice(&frames.try_recv().unwrap()[4..]).unwrap();
+    assert_eq!(second["args"],json!(["game-1"]));
+    let id=second["id"].as_str().unwrap();wire.complete_request(id);
+    c.response(&ui,&wire,id,false,&Value::Null,Some(&json!({"message":"The game update failed."})));
+    assert!(ui.get_toast_visible()); c.advance_toast(&ui,std::time::Instant::now()+Duration::from_secs(10));
+    assert_eq!(ui.get_queue_rows().row_count(),1);
+    data["downloads"]=json!([{"id":"patch","title":"Sea of Thieves","gameId":"game-0","kind":"update","status":"queued","phase":"Waiting in install queue"}]);
+    c.apply_snapshot(&ui,&data);
+    assert_eq!(ui.get_queue_rows().row_count(),1);
+    assert_eq!(ui.get_queue_rows().row_data(0).unwrap().state,"queued");
+    let id=request["id"].as_str().unwrap();wire.complete_request(id);
+    c.response(&ui,&wire,id,true,&json!({"id":"patch","status":"queued"}),None);
+    data["downloads"][0]["phase"]="initializing".into(); c.apply_snapshot(&ui,&data);
+    assert!(ui.get_queue_rows().row_data(0).unwrap().indeterminate);
+    data["downloads"]=json!([{"id":"patch","gameId":"game-0","kind":"update","title":"Sea of Thieves","status":"running",
+        "productId":"AAA000000000","phase":"downloading","progress":6,"downloadedBytes":3650722202u64,"totalBytes":57659935949u64,
+        "networkBytes":12792627,"reusedBytes":3637929575u64,"bytesPerSecond":68901929,"etaBytesPerSecond":52428800,"canPause":true}]);
+    c.apply_snapshot(&ui,&data);render("running");
+    let row=ui.get_queue_rows().row_data(0).unwrap();
+    assert!(row.featured && row.percent=="6%" && row.status.contains("3.4 GiB / 53.7 GiB") && row.status.contains("MiB/s") && row.status.contains("left"));
+    assert!(!row.status.contains("reused") && !row.status.contains("downloaded") && !row.status.contains("12.2 MiB"));
+    assert!(hits.borrow()[&5100] < hits.borrow()[&22000]);
+    c.detail.open=true; c.detail.kind="game".into(); c.detail.id="game-0".into(); c.detail.product_id="AAA000000000".into();
+    c.paint(&ui); c.settle(&ui,&wire); render("detail");
+    assert_eq!(ui.get_detail_update_label(),"Updating");
+    assert_eq!(sidebar("game-0"), "Updating");
+    assert!(!ui.get_detail_play_enabled() && ui.get_detail_problem().is_empty());
+    assert!(ui.get_detail_update_status().is_empty());
+    let meter = ui.get_detail_update_meter();
+    assert!(meter.visible && meter.percent == "6%" && meter.amount == "3.4 GiB / 53.7 GiB");
+    let methods=||frames.try_iter().map(|frame|serde_json::from_slice::<Value>(&frame[4..]).unwrap()).collect::<Vec<_>>();
+    assert!(!methods().iter().any(|r|r["method"]=="game-runtime-readiness"));
+    for (status,phase,label) in [("paused","downloading","Resume update"),("queued","Waiting in install queue","Queued"),
+        ("queued","initializing","Preparing…"),("running","metadata","Preparing…"),("running","finalizing","Updating")] {
+        data["downloads"][0]["status"]=status.into(); data["downloads"][0]["phase"]=phase.into();
+        c.apply_snapshot(&ui,&data); assert_eq!(ui.get_detail_update_label(),label); assert!(!ui.get_detail_play_enabled());
+        assert_eq!(ui.get_detail_update_meter().visible, status == "running");
+        assert_eq!(sidebar("game-0"), if status=="paused" {"Paused"} else {label});
+    }
+    data["gameUpdates"]["game-0"]["error"]="The game update failed.".into(); c.apply_snapshot(&ui,&data);
+    assert_eq!(ui.get_detail_update_tone(),"error");
+    data["gameUpdates"]["game-0"]=Value::Null; data["downloads"][0]["status"]="failed".into();
+    data["downloads"][0]["error"]="The game update failed.".into(); c.apply_snapshot(&ui,&data);
+    assert_eq!(ui.get_detail_update_tone(),"error");
+    assert!(!ui.get_detail_update_meter().visible);
+    c.apply_snapshot(&ui,&data);
+    assert_eq!(ui.get_detail_update_tone(),"error", "an unrelated refresh must preserve the failure");
+    data["gameUpdates"]["game-0"]=json!({"checking":true}); c.apply_snapshot(&ui,&data);
+    assert_ne!(ui.get_detail_update_tone(),"error");
+    data["gameUpdates"]["game-0"]=json!({"available":false,"checkedAt":"new","latestVersion":"2.154.6570.0"});
+    c.apply_snapshot(&ui,&data);
+    assert!(ui.get_detail_update_status().is_empty());
+    assert!(ui.get_detail_installation_facts().iter().any(|r| r.label == "Installed version" && r.value == "2.153.6901.0"));
+    assert!(!ui.get_detail_installation_facts().iter().any(|r| r.value == "2.154.6570.0"));
+    c.snapshot_pending=true; c.settle(&ui,&wire);
+    let probe=methods().into_iter().find(|r|r["method"]=="game-runtime-readiness").unwrap();
+    let id=probe["id"].as_str().unwrap();wire.complete_request(id);
+    c.response(&ui,&wire,id,true,&json!({"ready":false,"reason":"The game installation folder could not be verified."}),None);
+    assert!(ui.get_detail_problem().contains("folder could not be verified"));
+    c.detail.open=false; c.paint(&ui);
+    assert!(!ui.get_queue_rows().row_data(0).unwrap().error.is_empty());
+}
+
+#[test]
+fn compiled_detail_version_only_in_installation_facts() {
+    use serde_json::{json, Value};
+    use slint::{LogicalPosition, Model, platform::{PointerEventButton::Left, WindowEvent}};
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    let clock = Rc::new(Cell::new(Duration::ZERO));
+    slint::platform::set_platform(Box::new(ScenePlatform { window: window.clone(), clock: clock.clone() })).unwrap();
+    let ui = crate::generated::App::new().unwrap();
+    window.set_size(PhysicalSize::new(1600, 1200));
+    ui.show().unwrap();
+    let summary = Rc::new(Cell::new(None));
+    let hit = summary.clone();
+    ui.global::<crate::generated::Focus>().on_publish(move |_, id, _, x, y, w, h, enabled| {
+        if id == 7221 && enabled { hit.set(Some(LogicalPosition::new(x + w / 2., y + h / 2.))); }
+    });
+    let toggle = || {
+        let position = summary.get().unwrap();
+        ui.window().dispatch_event(WindowEvent::PointerMoved { position });
+        ui.window().dispatch_event(WindowEvent::PointerPressed { position, button: Left });
+        ui.window().dispatch_event(WindowEvent::PointerReleased { position, button: Left });
+    };
+    let render = |name: &str| {
+        let size = window.size();
+        let mut pixels = vec![Rgb8Pixel::default(); (size.width * size.height) as usize];
+        for _ in 0..5 {
+            clock.set(clock.get() + Duration::from_millis(40));
+            slint::platform::update_timers_and_animations();
+            window.request_redraw();
+            window.draw_if_needed(|r| { r.render(&mut pixels, size.width as usize); });
+        }
+        if let Some(dir) = std::env::var_os("NEXUS_LIBRARY_CAPTURE") {
+            let shot = ui.window().take_snapshot().unwrap();
+            image::RgbaImage::from_raw(shot.width(), shot.height(), shot.as_bytes().to_vec()).unwrap()
+                .save(std::path::PathBuf::from(dir).join(format!("112-{name}.png"))).unwrap();
+        }
+        let y = summary.get().unwrap().y as usize + 20;
+        pixels.split_off(y * size.width as usize)
+    };
+    let mut c = Controller::new(crate::i18n::Lang::new("en"));
+    c.page = "library".into();
+    c.companion_note.clear();
+    c.implemented.extend(["launch-game", "game-runtime-readiness", "game-achievements"].map(str::to_owned));
+    let mut data = json!({"settings":{"firstRunCompleted":true}, "portablePlay":true,
+        "games":[{"id":"aoe","title":"Age of Empires III: Definitive Edition","storeId":"AAA000000000",
+            "installState":"ready","path":"/fixture/AoE","executable":"AoE3.exe"}],
+        "gameUpdates":{"aoe":{"available":false,"latestVersion":"100.20.0.0"}}});
+    c.apply_snapshot(&ui, &data);
+    c.detail.open = true; c.detail.kind = "game".into(); c.detail.id = "aoe".into();
+    c.detail.runtime_ready = Some(true);
+    for (width, layout) in [(1600, "wide"), (760, "narrow")] {
+        window.set_size(PhysicalSize::new(width, 1200));
+        ui.set_narrow_page(layout == "narrow");
+        data["games"][0]["installedVersion"] = json!("100.19.18806.0");
+        c.apply_snapshot(&ui, &data);
+        assert!(ui.get_detail_update_status().is_empty());
+        let version = ui.get_detail_installation_facts().row_data(0).unwrap();
+        assert_eq!(version.label, "Installed version");
+        assert_eq!(version.value, "100.19.18806.0");
+        let collapsed = render(&format!("{layout}-collapsed"));
+        toggle();
+        let expanded = render(&format!("{layout}-expanded"));
+        assert!(collapsed != expanded);
+        data["games"][0]["installedVersion"] = Value::Null;
+        c.apply_snapshot(&ui, &data);
+        assert!(ui.get_detail_update_status().is_empty());
+        let facts = ui.get_detail_installation_facts();
+        assert_eq!(facts.row_count(), 3);
+        assert!(!facts.iter().any(|r| r.label == "Installed version" || r.value == "100.20.0.0"));
+        assert!(render(&format!("{layout}-missing")) != expanded);
+        toggle();
+        data["gameUpdates"]["aoe"] = json!({"available":false,"checking":true});
+        c.apply_snapshot(&ui, &data);
+        assert!(!ui.get_detail_update_status().is_empty());
+        data["gameUpdates"]["aoe"] = json!({"available":true,"latestVersion":"100.20.0.0"});
+        c.apply_snapshot(&ui, &data);
+        assert!(ui.get_detail_update_status().contains("100.20.0.0"));
+        data["gameUpdates"]["aoe"] = json!({"available":false,"error":"The game update failed."});
+        c.apply_snapshot(&ui, &data);
+        assert_eq!(ui.get_detail_update_tone(), "error");
+        assert!(!ui.get_detail_update_status().is_empty());
+        render(&format!("{layout}-error"));
+        data["gameUpdates"]["aoe"] = json!({"available":false,"latestVersion":"100.20.0.0"});
+    }
+}
+
+#[test]
+fn compiled_update_surfaces_preserve_actions_and_output_progress() {
+    use crate::domain::connection::Connection::Ready;
+    use serde_json::json;
+    use slint::{LogicalPosition, Model, platform::{PointerEventButton::Left, WindowEvent}};
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    let clock = Rc::new(Cell::new(Duration::ZERO));
+    slint::platform::set_platform(Box::new(ScenePlatform {window:window.clone(),clock:clock.clone()})).unwrap();
+    let ui = crate::generated::App::new().unwrap();
+    window.set_size(PhysicalSize::new(1600, 900)); ui.show().unwrap();
+    let rects = Rc::new(RefCell::new(std::collections::HashMap::new()));
+    let out = rects.clone();
+    ui.global::<crate::generated::Focus>().on_publish(move|_,id,_,x,y,w,h,enabled| {
+        out.borrow_mut().insert(id,(x,y,w,h,enabled));
+    });
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let out = events.clone();
+    ui.on_intent(move|a,k,v|out.borrow_mut().push((a.to_string(), k.to_string(), v.to_string())));
+    let click = |id| {
+        let (x,y,w,h,enabled) = rects.borrow()[&id];
+        assert!(enabled && w>=44. && h>=44. && x>=0. && y>=0. && x+w<=window.size().width as f32 && y+h<=window.size().height as f32, "{id}: {x},{y},{w},{h},{enabled}");
+        let position = LogicalPosition::new(x+w/2.,y+h/2.);
+        ui.window().dispatch_event(WindowEvent::PointerMoved{position});
+        ui.window().dispatch_event(WindowEvent::PointerPressed{position,button:Left});
+        ui.window().dispatch_event(WindowEvent::PointerReleased{position,button:Left});
+        events.borrow_mut().pop().unwrap()
+    };
+    let capture = std::env::var_os("NEXUS_UPDATE_CAPTURE").map(std::path::PathBuf::from);
+    let frame = |name:&str| {
+        let size=window.size(); let mut pixels=vec![Rgb8Pixel::default();(size.width*size.height) as usize];
+        for _ in 0..6 {
+            clock.set(clock.get()+Duration::from_millis(40)); slint::platform::update_timers_and_animations();
+            window.draw_if_needed(|r|{r.render(&mut pixels,size.width as usize);});
+        }
+        if let Some(dir)=capture.as_ref().filter(|_|!name.is_empty()) {
+            let shot=ui.window().take_snapshot().unwrap();
+            image::RgbaImage::from_raw(shot.width(),shot.height(),shot.as_bytes().to_vec()).unwrap().save(dir.join(format!("{name}.png"))).unwrap();
+        }
+    };
+    let (wire,frames)=crate::wire::Wire::capturing_for_tests();
+    let mut c=Controller::new(crate::i18n::Lang::new("en")); c.page="library".into(); c.companion_note.clear();
+    c.implemented.extend(["update-installed-game","launch-game","game-runtime-readiness","game-activity",
+        "game-achievements","account-library","pause-download","start-install"].map(str::to_owned));
+    let mut data=json!({"auth":{"stored":true,"username":"fixture","player":"Demo"},"settings":{"firstRunCompleted":true},"portablePlay":true,
+        "games":[{"id":"dune","title":"Dune: Awakening","installState":"ready","storeId":"AAA000000001"},
+            {"id":"sea","title":"Sea of Thieves: 2026 Edition","publisher":"Microsoft Studios","installState":"ready","storeId":"AAA000000002"}],
+        "gameUpdates":{"dune":{"available":true,"latestVersion":"2"},"sea":{"available":true,"latestVersion":"3"}},
+        "downloads":[{"id":"patch","gameId":"sea","kind":"update","title":"Sea of Thieves","status":"running","productId":"AAA000000002",
+            "phase":"downloading","progress":6,"downloadedBytes":3650722202u64,"totalBytes":57659935949u64,"networkBytes":12792627,
+            "reusedBytes":3637929575u64,"bytesPerSecond":68901929,"etaBytesPerSecond":52428800,"canPause":true,"canCancel":true}]});
+    if let Some(dir)=&capture {
+        for (i,file) in ["Dune.jpg","BoxArt.jpg"].into_iter().enumerate() {
+            let url=format!("fixture:{i}"); data["games"][i]["coverUrl"]=json!(url);
+            c.images().insert_fixture(format!("nexus-thumb:{url}"),slint::Image::load_from_path(&dir.join(file)).unwrap());
+        }
+        let raw=image::open(dir.join("Hero.jpg")).unwrap().into_rgba8();
+        data["games"][1]["heroUrl"]=json!("fixture:hero");
+        c.images().insert_fixture("fixture:hero".into(),slint::Image::load_from_path(&dir.join("Hero.jpg")).unwrap());
+        let (w,h,pixels)=crate::images::feather_detail_hero(&(raw.width(),raw.height(),raw.into_raw()),16).unwrap();
+        let image=slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&pixels,w,h);
+        ui.set_detail_hero_aspect(16);
+        c.images().insert_fixture("nexus-detail-hero:16:fixture:hero".into(),slint::Image::from_rgba8(image));
+    }
+    c.apply_snapshot(&ui,&data); ui.set_booting(false); c.paint(&ui); frame("K1");
+    let card=|key:&str|ui.get_library_rows().iter().flat_map(|r|r.cards.iter().collect::<Vec<_>>()).find(|row|row.key==key).unwrap();
+    let dune=card("dune");
+    assert!(dune.status_tone=="green" && dune.status=="Update available");
+    assert_eq!(card("sea").status_tone,"progress");
+    let (action,key,_)=click(dune.menu_id); assert_eq!((action.as_str(),key.as_str()),("library-card-menu","dune"));
+    window.set_size(PhysicalSize::new(720,620));ui.set_narrow_sidebar(true);ui.set_narrow_page(true);
+    c.library.compact=true;c.paint(&ui);frame("K1-small");
+    let (a,k,_)=click(card("dune").menu_id);assert_eq!((a.as_str(),k.as_str()),("library-card-menu","dune"));
+    window.set_size(PhysicalSize::new(1600,900));ui.set_narrow_sidebar(false);ui.set_narrow_page(false);
+    c.library.compact=false;c.paint(&ui);frame("");
+    ui.window().dispatch_event(WindowEvent::PointerMoved{position:LogicalPosition::new(98.,855.)});frame("H1");
+    assert!(ui.get_queue_preview_visible());
+    let head=ui.get_queue_head();
+    assert!(head.state=="Updating" && head.percent=="6%" && head.detail=="3.4 GiB / 53.7 GiB");
+    ui.window().dispatch_event(WindowEvent::PointerMoved{position:LogicalPosition::new(500.,40.)});
+    c.detail.open=true; c.detail.kind="game".into(); c.detail.id="sea".into(); c.detail.product_id="AAA000000002".into();
+    c.detail.activity=Some(crate::domain::json::Json::from_value(&json!({"status":"available","minutesPlayed":2406,"lastPlayed":"2026-12-28T15:20:00Z"})));
+    c.detail.achievements_loading=true;
+    c.paint(&ui); frame("D3");
+    assert!(ui.get_detail_problem().is_empty());
+    assert!(!ui.get_detail_play_enabled());assert_eq!(ui.get_detail_update_meter().progress,6.);
+    assert_eq!(click(7214).0,"detail-update");
+    window.set_size(PhysicalSize::new(720,620));ui.set_narrow_sidebar(true);ui.set_narrow_page(true);
+    data["downloads"][0]["progress"]=json!(null); data["downloads"][0]["totalBytes"]=json!(null);
+    c.apply_snapshot(&ui,&data); frame("D3-small");
+    assert!(ui.get_detail_update_meter().indeterminate && ui.get_detail_update_meter().percent.is_empty());
+    assert_eq!(ui.get_detail_update_meter().amount,"3.4 GiB");assert_eq!(ui.get_queue_head().detail,"3.4 GiB");
+    let (a,k,v)=click(7214);assert_eq!(a,"detail-update");
+    c.intent(&ui,&wire,"fixture",&Ready,&a,&k,&v);assert!(c.queue_updates && c.page=="downloads");
+    assert!(!frames.try_iter().any(|frame|serde_json::from_slice::<serde_json::Value>(&frame[4..]).unwrap()["method"]=="update-installed-game"));
+    window.set_size(PhysicalSize::new(1600,900));ui.set_narrow_sidebar(false);ui.set_narrow_page(false);
+    data["downloads"][0]["progress"]=json!(6);data["downloads"][0]["totalBytes"]=json!(57659935949u64);
+    let mut second=data["downloads"][0].clone();second["id"]=json!("other");second["status"]=json!("paused");
+    second["gameId"]=json!("dune");second["title"]=json!("Dune: Awakening");second["productId"]=json!("AAA000000001");
+    data["downloads"].as_array_mut().unwrap().push(second);c.apply_snapshot(&ui,&data);frame("Queue");
+    assert_eq!(ui.get_queue_rows().row_count(),2);
+    for row in ui.get_queue_rows().iter() {
+        assert!(row.status.contains("3.4 GiB / 53.7 GiB") && !row.status.contains("reused") && !row.status.contains("downloaded") && !row.status.contains("12.2 MiB"));
+        assert_eq!(row.status.contains("MiB/s") && row.status.contains("left"),row.featured);
+    }
 }
 
 #[test]
@@ -6295,7 +7894,7 @@ fn cancel_download_delete_needs_exact_review_and_explicit_confirmation() {
 }
 
 #[test]
-fn compiled_install_location_has_one_dropdown_without_search() {
+fn compiled_install_location_direct_choices() {
     use crate::generated::{Focus,InstallContentRow};
     use slint::{LogicalPosition,platform::{PointerEventButton,WindowEvent}};
     let window=MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
@@ -6317,8 +7916,8 @@ fn compiled_install_location_has_one_dropdown_without_search() {
     let mut draw=||{for _ in 0..6 {clock.set(clock.get()+Duration::from_millis(35));slint::platform::update_timers_and_animations();window.draw_if_needed(|renderer|{renderer.render(&mut pixels,980);});}};
     let click=|id|{let (x,y,_)=hits.borrow()[&id];let position=LogicalPosition::new(x,y);
         for event in [WindowEvent::PointerMoved{position},WindowEvent::PointerPressed{position,button:PointerEventButton::Left},WindowEvent::PointerReleased{position,button:PointerEventButton::Left}]{ui.window().dispatch_event(event);}};
-    draw();assert!(!hits.borrow().contains_key(&11900));click(8821);draw();
-    assert!(hits.borrow()[&11900].2);assert!(hits.borrow()[&11901].2);assert!(!hits.borrow()[&11902].2);assert!(!hits.borrow()[&11899].2);
+    draw();assert!(!hits.borrow().contains_key(&8821));
+    assert!(hits.borrow()[&11900].2);assert!(hits.borrow()[&11901].2);assert!(!hits.borrow()[&11902].2);assert!(hits.borrow()[&11899].2);
     click(11902);draw();assert!(chosen.borrow().is_empty());
     assert!(!hits.borrow().contains_key(&8822),"the open list must not create or focus a search field");
     click(11901);draw();assert_eq!(&*chosen.borrow(),&["games"]);assert_eq!(ui.get_install_location_name(),"Other drive");assert!(hits.borrow()[&11899].2);
@@ -6630,14 +8229,18 @@ fn library_install_pointer_and_pad_work_through_both_steps_and_pending_plan() {
     frame();
     let card = ui.get_library_rows().row_data(0).unwrap().cards.row_data(0).unwrap();
     for i in 0..crate::wire::MAX_INFLIGHT { wire.reserve(&format!("art-{i}"),crate::core_catalog::ARTWORK).unwrap(); }
-    click(card.action_id);
-    let assert_inline_card = || {
+    assert_eq!(card.action_id,0);assert!(!card.action_enabled && card.action.is_empty());
+    assert!(ctrl.borrow().registry.rect(card.focus_id+1).is_none());
+    click(card.focus_id);frame();
+    assert_eq!(ctrl.borrow().detail.product_id,ID);
+    assert!(ui.get_detail_play_enabled() && frames.try_recv().is_err());
+    click(7210);
+    let assert_inline_detail = || {
         assert!(!ui.get_install_content_open() && !ui.get_dialog_open() && !ui.get_picker_open());
-        let current=ui.get_library_rows().row_data(0).unwrap().cards.row_data(0).unwrap();
-        assert!(current.busy && !current.action_enabled);
-        assert_eq!(current.action,"Preparing…");
+        assert!(ui.get_detail_play_busy() && !ui.get_detail_play_enabled());
+        assert_eq!(ui.get_detail_play_label(),"Preparing…");
     };
-    assert_inline_card();
+    assert_inline_detail();
     let from_card=take(); assert_eq!(from_card["method"],"install-plan"); assert_eq!(from_card["args"],json!([ID]));
     const CONTENT:&str="12345678-1234-abcd-9876-123456789abc";
     const ADDON:&str="22345678-1234-abcd-9876-123456789abc";
@@ -6653,16 +8256,20 @@ fn library_install_pointer_and_pad_work_through_both_steps_and_pending_plan() {
     frame();
     ctrl.borrow_mut().pad_action(&ui,&wire,PadAction::Back);frame();
     assert_eq!(ui.get_page(),"library");
-    assert!(!ui.get_library_rows().row_data(0).unwrap().cards.row_data(0).unwrap().busy);
-    click(card.action_id);frame();
-    assert_inline_card();
+    assert!(ui.get_detail_open() && !ui.get_detail_play_busy());
+    click(7210);frame();
+    assert_inline_detail();
     assert!(frames.try_recv().is_err(),"same pending intent must not send a second request");
     // Leaving and returning to the same route must not resurrect the old intent.
-    click(card.focus_id);frame();assert!(ui.get_detail_open());
+    ctrl.borrow_mut().pad_action(&ui,&wire,PadAction::Back);frame();
     ctrl.borrow_mut().pad_action(&ui,&wire,PadAction::Back);frame();assert!(!ui.get_detail_open());
+    assert_eq!(ctrl.borrow().focused,card.focus_id);
+    press(PadAction::Accept,card.focus_id);frame();assert!(ui.get_detail_open());
     answer(&from_card,plan.clone());
     assert!(!ui.get_dialog_open() && !ui.get_install_content_open());
-    frame();click(card.action_id);let hidden_card=take();assert_inline_card();
+    frame();press(PadAction::Accept,7210);let hidden_card=take();assert_inline_detail();
+    ctrl.borrow_mut().pad_action(&ui,&wire,PadAction::Back);frame();
+    ctrl.borrow_mut().pad_action(&ui,&wire,PadAction::Back);frame();
     let query=|text|ctrl.borrow_mut().intent(&ui,&wire,"fixture",&crate::domain::connection::Connection::Ready,"library-query","",text);
     query("No matching title");frame();
     assert_eq!(ui.get_library_rows().row_count(),0);
@@ -6670,12 +8277,65 @@ fn library_install_pointer_and_pad_work_through_both_steps_and_pending_plan() {
     assert!(!ui.get_library_rows().row_data(0).unwrap().cards.row_data(0).unwrap().busy);
     answer(&hidden_card,plan.clone());
     assert!(!ui.get_install_content_open(),"restoring a filtered-out card is not a new Install intent");
-    frame();click(card.action_id);let current_card=take();
-    ctrl.borrow_mut().paint_artwork(&ui);frame();assert_inline_card();
+    frame();ctrl.borrow_mut().focus_moved(&ui,card.focus_id);
+    press(PadAction::Accept,card.focus_id);frame();press(PadAction::Accept,7210);let current_card=take();
+    ctrl.borrow_mut().paint_artwork(&ui);frame();assert_inline_detail();
     answer(&current_card,plan.clone());
     assert!(ui.get_install_content_open() && ui.get_dialog_show_confirm());
     assert!(ui.get_install_content_items().row_data(0).unwrap().checked);
     ctrl.borrow_mut().pad_action(&ui,&wire,PadAction::Back);
+    frame();assert!(ui.get_detail_open() && ui.get_detail_play_enabled());
+    ctrl.borrow_mut().pad_action(&ui,&wire,PadAction::Back);frame();
+    assert_eq!(ctrl.borrow().focused,card.focus_id);
+    ui.set_pad(false);ui.global::<crate::generated::Focus>().set_pad(false);
+    let enter=|expected|{
+        let key:slint::SharedString=slint::platform::Key::Return.into();
+        let effect=ctrl.borrow_mut().keyboard_input(&ui,&wire,key.as_str(),false,false,false,false);
+        let Some(UiInput::Activate(id,generation))=effect else{panic!("missing keyboard activation {expected}")};
+        assert_eq!(id,expected);let rect=ctrl.borrow().activation_rect(id,generation,&ui).unwrap();
+        crate::app::activate_scene_control(&ui,id,rect);
+    };
+    let original=ctrl.borrow().library.page.clone();
+    // Click the former icon area after scrolling. It now belongs to the title.
+    {let mut c=ctrl.borrow_mut();
+     c.library.page=Some(Rc::new(crate::domain::json::Json::from_value(&json!({"products":(0..32).map(|i|json!({"productId":format!("AAA{i:09}"),"title":format!("Game {i:03}"),"access":"owned","installability":"supported"})).collect::<Vec<_>>()}))));
+     c.paint(&ui);}
+    frame();
+    let first_top=||ctrl.borrow().registry.rect(card.focus_id).unwrap().top;
+    let top=first_top();
+    use slint::platform::{WindowEvent,PointerEventButton};
+    ui.window().dispatch_event(WindowEvent::PointerScrolled{position:slint::LogicalPosition::new(700.,600.),delta_x:0.,delta_y:-390.});frame();
+    assert!(first_top()<top-20.);
+    let (selected,bounds)=ui.get_library_rows().iter().flat_map(|row|row.cards.iter().collect::<Vec<_>>()).find_map(|item|{
+        let r=ctrl.borrow().registry.rect(item.focus_id)?;
+        (r.top>80. && r.bottom<800.).then_some((item,r))
+    }).unwrap();
+    let position=slint::LogicalPosition::new(bounds.right-22.,bounds.bottom-22.);
+    ui.window().dispatch_event(WindowEvent::PointerMoved{position});
+    ui.window().dispatch_event(WindowEvent::PointerPressed{position,button:PointerEventButton::Left});
+    ui.window().dispatch_event(WindowEvent::PointerReleased{position,button:PointerEventButton::Left});frame();
+    assert_eq!(ctrl.borrow().detail.product_id,selected.key.as_str());assert!(frames.try_recv().is_err());
+    ctrl.borrow_mut().pad_action(&ui,&wire,PadAction::Back);frame();
+    assert_eq!(ctrl.borrow().focused,selected.focus_id);
+    assert!((ctrl.borrow().registry.rect(selected.focus_id).unwrap().top-bounds.top).abs()<1.);
+    for access in ["owned","gamepass","bundle"] {
+        for support in ["supported","unknown"] {
+            {let mut c=ctrl.borrow_mut();
+             c.library.page=Some(Rc::new(crate::domain::json::Json::from_value(&json!({"products":[{"productId":ID,"title":"Fixture PC game","access":access,"installability":support}]}))));
+             c.paint(&ui);}
+            frame();ctrl.borrow_mut().focus_moved(&ui,card.focus_id);enter(card.focus_id);frame();
+            assert_eq!(ctrl.borrow().detail.product_id,ID);assert!(ui.get_detail_play_enabled(),"{access} {support}");
+            ctrl.borrow_mut().focus_moved(&ui,7210);enter(7210);
+            let request=take();assert_eq!(request["method"],"install-plan");assert_eq!(request["args"],json!([ID]));
+            answer(&request,plan.clone());frame();assert!(ui.get_install_content_open());
+            let esc:slint::SharedString=slint::platform::Key::Escape.into();
+            for detail in [true,false]{ctrl.borrow_mut().keyboard_input(&ui,&wire,esc.as_str(),false,false,false,false);frame();
+                assert!(!ui.get_install_content_open());assert_eq!(ui.get_detail_open(),detail);}
+            assert!(frames.try_recv().is_err());
+        }
+    }
+    ui.set_pad(true);ui.global::<crate::generated::Focus>().set_pad(true);ctrl.borrow_mut().pad_mode=true;
+    {let mut c=ctrl.borrow_mut();c.library.page=original;c.paint(&ui);}
     frame(); click(card.focus_id); frame(); assert!(ui.get_detail_open() && ui.get_detail_play_enabled());
     click(7210); assert!(ui.get_detail_play_busy() && !ui.get_install_content_open() && !ui.get_dialog_open());
     assert_eq!(ui.get_detail_play_label(),"Preparing…");
@@ -6709,18 +8369,17 @@ fn library_install_pointer_and_pad_work_through_both_steps_and_pending_plan() {
     press(PadAction::Direction(Direction::Right),11899);press(PadAction::Accept,11899);frame();
     assert!(ui.get_install_location_step());
     assert_eq!(ui.get_install_location_name(),"HDD_DATA");
-    press(PadAction::Accept,8821);frame();
-    press(PadAction::Direction(Direction::Down),11900);press(PadAction::Accept,11900);frame();
+    assert_eq!(ctrl.borrow().focused,11901);
+    press(PadAction::Direction(Direction::Up),11900);frame();press(PadAction::Accept,11900);frame();
     assert_eq!(ui.get_install_location_name(),"Built-in library");
     assert!(ui.get_install_location_detail().contains("/.local/share/"));
     assert!(!ui.get_dialog_show_confirm(),"not enough space in the built-in library");
-    assert!(!ui.get_install_library_dropdown_open());
-    press(PadAction::Accept,8821);frame();
-    press(PadAction::Direction(Direction::Down),11900);
-    press(PadAction::Back,8821);frame();
-    assert!(ui.get_install_location_step() && !ui.get_install_library_dropdown_open());
-    press(PadAction::Accept,8821);frame();
-    press(PadAction::Direction(Direction::Down),11900);press(PadAction::Direction(Direction::Down),11901);
+    assert!(ctrl.borrow().registry.rect(11899).is_none());
+    ctrl.borrow_mut().pad_action(&ui,&wire,PadAction::Back);frame();
+    assert!(!ui.get_install_location_step() && ui.get_install_content_items().row_data(2).unwrap().checked);
+    assert!(frames.try_recv().is_err(),"Back preserves the selection without consent");
+    click(11899);frame();assert!(ui.get_install_location_step());
+    if ctrl.borrow().focused==11900 {press(PadAction::Direction(Direction::Down),11901);frame();}
     press(PadAction::Accept,11901);frame();
     assert_eq!(ui.get_install_location_name(),"HDD_DATA");
     assert!(ui.get_dialog_show_confirm());
@@ -6764,15 +8423,23 @@ fn store_preview_uses_the_rendered_collection_not_retained_metadata() {
     c.page="store".into();
     c.apply_snapshot(&ui,&json!({"settings":{"firstRunCompleted":true,"market":"US"},"auth":{"stored":true,"username":"fixture"},"credentialStore":{"provider":"portable"}}));
     // Applying a new market clears previous catalog state before it can be rendered.
-    c.store.browse=Some(Json::from_value(&json!({"products":[{"productId":ID,"title":"Fixture Store game","installability":"supported"}]})));
+    c.store.browse=Some(Json::from_value(&json!({"products":[{"productId":ID,"title":"Fixture Store game","installability":"supported","purchasePrice":"$29.99","includedWith":"Game Pass"}]})));
     c.paint(&ui);
     assert_eq!(ui.get_store_rows().row_count(),1);
+    let first_card=||ui.get_store_rows().row_data(0).unwrap().cards.row_data(0).unwrap();
+    let advertised=first_card();
+    assert_eq!(advertised.price,"$29.99");
+    assert_eq!(advertised.price_note,"US Store, USD");
+    assert_eq!(advertised.included_with,"Game Pass");
+    assert!(!advertised.install_action && !advertised.installed,"catalog inclusion alone cannot enable Install");
     let take=||serde_json::from_slice::<Value>(&frames.try_recv().unwrap()[4..]).unwrap();
     let answer=|c:&mut Controller,request:Value,data:Value|{
         let id=request["id"].as_str().unwrap();assert!(wire.complete_request(id));c.response(&ui,&wire,id,true,&data,None);
     };
     c.request_store_access(&ui,&wire,&[ID.to_owned()]);
     answer(&mut c,take(),json!({"account":"fixture","configuredMarket":"US","expiresAtMs":chrono::Utc::now().timestamp_millis()+60000,"accessByProductId":{(ID):"owned"}}));
+    c.paint(&ui);
+    assert!(first_card().install_action && !first_card().installed);
     let action=|c:&mut Controller|c.intent(&ui,&wire,"fixture",&Connection::Ready,"store-action",ID,"");
     let plan=json!({"rootProductId":ID,"market":"US","choices":[{"contentId":"12345678-1234-abcd-9876-123456789abc","title":"Fixture Store game","downloadBytes":100,"installBytes":200}]});
     action(&mut c);let hidden=take();assert_eq!(hidden["method"],"install-plan");
@@ -7492,6 +9159,59 @@ fn compiled_saved_accounts_panel_is_opt_in_and_hides_without_forgetting() {
 }
 
 #[test]
+fn deferred_player_probe_is_read_only_until_matching_confirmation() {
+    use serde_json::{json, Value};
+    let window=MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    slint::platform::set_platform(Box::new(ScenePlatform{window,clock:Rc::new(Cell::new(Duration::ZERO))})).unwrap();
+    let ui=crate::generated::App::new().unwrap();
+    let mut c=Controller::new(crate::i18n::Lang::new("en"));
+    let (wire,frames)=crate::wire::Wire::capturing_for_tests();
+    c.implemented.extend(["update-settings","saved-accounts","saved-players","use-player","forget-player"].map(str::to_owned));
+    let mut state=json!({"settings":{"multiAccountEnabled":true,"firstRunCompleted":true},
+        "savedPlayersProbeOnRead":true,"savedPlayersSupported":false,
+        "auth":{"stored":true,"username":"one","player":"a","savedAccountsEnabled":true}});
+    c.apply_snapshot(&ui,&state);
+    c.frame(&ui,&wire);
+    assert!(frames.try_recv().is_err());
+    c.page="settings".into();
+    let next=||{
+        let frame:Value=serde_json::from_slice(&frames.try_recv().unwrap()[4..]).unwrap();
+        assert_eq!(frame["method"],"saved-players");
+        frame["id"].as_str().unwrap().to_owned()
+    };
+    c.frame(&ui,&wire);
+    let first=next();
+    for _ in 0..8 {c.frame(&ui,&wire);}
+    assert!(frames.try_recv().is_err() && !c.saved_player_management() && c.saved_players().is_none());
+    let mut list=json!({"store":"one","active":"a","enabled":true,"accounts":["a","b"],
+        "scope":"11111111-1111-1111-1111-111111111111:22222222-2222-2222-2222-222222222222:none"});
+    state["auth"]["username"]="two".into();
+    c.apply_snapshot(&ui,&state);
+    wire.complete_request(&first);c.response(&ui,&wire,&first,true,&list,None);
+    c.frame(&ui,&wire);
+    assert!(c.saved_players().is_none());
+    let second=next();
+    wire.complete_request(&second);c.response(&ui,&wire,&second,true,&Value::Null,None);
+    for _ in 0..4 {c.frame(&ui,&wire);}
+    assert!(frames.try_recv().is_err() && !c.saved_player_management());
+    c.navigate(&ui,"home");c.frame(&ui,&wire);
+    assert!(frames.try_recv().is_err());
+    c.navigate(&ui,"settings");c.frame(&ui,&wire);
+    let retry=next();
+    wire.complete_request(&retry);c.response(&ui,&wire,&retry,false,&Value::Null,None);
+    for _ in 0..4 {c.frame(&ui,&wire);}
+    assert!(frames.try_recv().is_err() && c.saved_players().is_none());
+    state["auth"]["username"]="three".into();list["store"]="three".into();
+    c.apply_snapshot(&ui,&state);c.frame(&ui,&wire);
+    let third=next();
+    wire.complete_request(&third);c.response(&ui,&wire,&third,true,&list,None);
+    assert!(c.saved_players().is_none());
+    state["savedPlayersSupported"]=true.into();state["auth"]["savedPlayers"]=list;
+    c.apply_snapshot(&ui,&state);c.frame(&ui,&wire);
+    assert!(c.saved_players().is_some() && frames.try_recv().is_err());
+}
+
+#[test]
 fn compiled_saved_players_follow_confirmed_management_and_current_roles() {
     use serde_json::{json, Value};
     use slint::{LogicalPosition, Model, platform::{PointerEventButton, WindowEvent}};
@@ -7922,6 +9642,9 @@ fn release_notes_compiled_settings_route_filters_reader_and_pad_back() {
     assert!(!ui.get_notes_compact() && ui.get_notes_list_visible() && ui.get_notes_detail_visible());
     assert_eq!(ui.get_release_notes().rows.row_count(), 5);
     assert_eq!(ui.get_release_notes().entry_title, "Nexus Launcher 0.6.1");
+    assert!(ui.get_release_notes().intro.starts_with("This update fixes startup"));
+    assert_eq!(ui.get_release_notes().blocks.row_data(0).unwrap().symbol, "download");
+    assert!(hits.borrow()[&1060].bottom < hits.borrow()[&6351].top, "Social belongs in the shared header");
     assert!(ui.get_release_notes().rows.iter().any(|entry| entry.title == "Standard Runtime" && entry.version == "11.0-experimental-g58bca8b0"));
     let (back, refresh) = (hits.borrow()[&6350], hits.borrow()[&6351]);
     assert_eq!(back.bottom - back.top, 30.0);
@@ -7953,11 +9676,19 @@ fn release_notes_compiled_settings_route_filters_reader_and_pad_back() {
     let changed = |x: usize, y: usize| before[y * 1440 + x] != desktop[y * 1440 + x];
     assert!((580..1360).any(|x| (400..810).any(|y| changed(x,y))), "scroll moves the notes pane");
     assert!(!(295..525).any(|x| (400..810).any(|y| changed(x,y))), "the release list stays put");
+    let link_y = hits.borrow()[&6352].top;
+    click(6401);
+    draw(1440, &mut desktop);
+    assert_eq!(ui.get_release_notes().selected_index, 1);
+    assert_eq!(ui.get_release_notes().entry_title, "Nexus Launcher 0.6.0");
+    assert!(hits.borrow()[&6352].top > link_y, "opening another release resets the reader");
     click(6362);
     draw(1440, &mut desktop);
     assert_eq!(ui.get_release_notes().rows.row_count(), 1);
     assert_eq!(ui.get_release_notes().entry_title, "Nexus Backend 0.2.21");
     assert_eq!(ui.get_release_notes().badge, "Installed");
+    assert!(ui.get_release_notes().installed);
+    assert_eq!(ui.get_release_notes().rows.row_data(0).unwrap().source, "backend");
 
     window.set_size(PhysicalSize::new(1280, 800));
     ui.set_pad(true);
@@ -8175,4 +9906,1207 @@ fn compiled_queue_localizes_status_phase_and_preview_without_touching_data() {
             local("Waiting to start", "Oczekiwanie na rozpoczęcie")
         );
     }
+}
+
+#[test]
+fn compiled_library_scopes_header_and_density() {
+    use serde_json::json;
+    use slint::Model;
+    let window=MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    let clock=Rc::new(Cell::new(Duration::ZERO));
+    slint::platform::set_platform(Box::new(ScenePlatform{window:window.clone(),clock:clock.clone()})).unwrap();
+    let ui=crate::generated::App::new().unwrap();
+    window.set_size(PhysicalSize::new(1520,1080));ui.show().unwrap();
+    let ctrl=Rc::new(RefCell::new(Controller::new(crate::i18n::Lang::new("en"))));
+    let rects=Rc::new(RefCell::new(Vec::new()));let collected=rects.clone();
+    ui.global::<crate::generated::Focus>().on_publish(move|generation,id,layer,x,y,width,height,enabled|collected.borrow_mut().push(FocusRectDto{generation,id,layer,x,y,width,height,enabled}));
+    let (wire, _requests)=crate::wire::Wire::capturing_for_tests();
+    let state=ctrl.clone();let weak=ui.as_weak();ui.on_intent(move|action,target,value|{
+        if let Some(ui)=weak.upgrade(){state.borrow_mut().intent(&ui,&wire,"fixture",&crate::domain::connection::Connection::Ready,&action,&target,&value);}
+    });
+    let frame=||{
+        let size=window.size();let mut pixels=vec![Rgb8Pixel::default();(size.width*size.height) as usize];
+        for _ in 0..5 {clock.set(clock.get()+Duration::from_millis(35));slint::platform::update_timers_and_animations();window.draw_if_needed(|r|{r.render(&mut pixels,size.width as usize);});}
+        let mut c=ctrl.borrow_mut();for rect in rects.borrow_mut().drain(..){c.publish_geometry(rect);}c.flush_geometry();
+    };
+    let capture = std::env::var_os("NEXUS_LIBRARY_CAPTURE").map(std::path::PathBuf::from);
+    let save = |name: &str| {
+        if let Some(dir) = &capture {
+            let shot = ui.window().take_snapshot().unwrap();
+            image::RgbaImage::from_raw(shot.width(), shot.height(), shot.as_bytes().to_vec()).unwrap().save(dir.join(format!("{name}.png"))).unwrap();
+        }
+    };
+    let click = |id| {
+        let rect = { let mut c = ctrl.borrow_mut(); c.focus_moved(&ui,id); c.activation_rect(id,c.paint_generation,&ui).unwrap_or_else(||panic!("missing {id}")) };
+        crate::app::activate_scene_control(&ui,id,rect);
+        frame();
+    };
+    let cards = || ui.get_library_rows().iter().flat_map(|r|r.cards.iter().map(|c|c.key.to_string()).collect::<Vec<_>>()).collect::<Vec<_>>();
+    let mut games = vec![];
+    for (i,title) in ["A Game About Digging a Hole", "Age of Mythology: Retold", "Forza Horizon 5", "Forza Horizon 6", "Gears of War: E-Day", "Grounded", "Minecraft Dungeons", "Sea of Thieves"].iter().enumerate() {
+        let mut game = json!({"id":i.to_string(),"title":title,"installState":if i==0 {"imported"} else {"ready"}});
+        if [2,4,5,7].contains(&i) { game["lastPlayed"]=json!(format!("2026-11-0{}T10:00:00Z", if i==5 {9} else {i})); }
+        if let Some(dir) = &capture {
+            let url = format!("fixture:{i}");
+            game["coverUrl"] = json!(url);
+            let image = slint::Image::load_from_path(&dir.join(format!("{i}.png"))).unwrap();
+            ctrl.borrow_mut().images().insert_fixture(format!("nexus-thumb:{url}"), image);
+            if i==5 { ctrl.borrow_mut().images().insert_fixture(format!("nexus-blur:{url}"), slint::Image::load_from_path(&dir.join("ambient.png")).unwrap()); }
+        }
+        games.push(game);
+    }
+    {
+        let mut c=ctrl.borrow_mut();
+        c.implemented.extend(["account-library","import-game","check-game-updates"].map(str::to_owned));
+        let feed = |indices: &[usize]| crate::domain::json::Json::from_value(&json!({"products":indices.iter().map(|&i|json!({
+            "productId":format!("AAA{i:09}"),"title":games[i]["title"],"posterUrl":games[i]["coverUrl"],"installability":"supported"
+        })).collect::<Vec<_>>()}));
+        c.apply_snapshot(&ui,&json!({"settings":{"firstRunCompleted":true},"auth":{"stored":true,"username":"Demo"},"credentialStore":{"provider":"portable"},"games":games,
+            "gameUpdates":{"5":{"available":true}},"downloads":[{"id":"transfer","gameId":"2","title":"Forza Horizon 5","status":"running","progress":62}]}));
+        c.store.chart_indices = vec![0,1,2];
+        c.store.featured = Some(feed(&[3,6,4,0,1,7]));
+        c.store.browse = Some(feed(&[0,1,2,5,7]));
+        c.gamepass.shelf = Some(feed(&[1,2,5,3,7,0]));
+        c.paint(&ui);
+    }
+    frame();
+    assert_eq!(ui.get_recent_games().row_count(),3);
+    for page in ["home","store","settings","library"] {
+        ctrl.borrow_mut().navigate(&ui,page); frame(); save(page);
+        if page != "settings" {
+            let rect = ctrl.borrow().registry.rect(1060).unwrap();
+            let focus = ui.global::<crate::generated::Focus>();
+            focus.set_keyboard(true); focus.set_focused(1060); frame(); save(&format!("{page}-focus"));
+            focus.set_keyboard(false); focus.set_focused(0); frame();
+            assert!(((rect.left+rect.right)/2.-1448.).abs() < 2. && ((rect.top+rect.bottom)/2.-110.).abs() < 2., "{page}: {rect:?}");
+        }
+    }
+    assert_eq!(ui.get_library_columns(),4);
+    assert_eq!(cards().len(),8);
+    let first = ui.get_library_rows().row_data(0).unwrap().cards;
+    assert_eq!(first.row_data(2).unwrap().transfer_percent,62.);
+    assert!(first.row_data(0).unwrap().status.is_empty());
+    let focus = ui.global::<crate::generated::Focus>();
+    for (id,name) in [(2201,"check"),(2203,"import")] {
+        assert!(ctrl.borrow().registry.rect(id).is_some());
+        focus.set_keyboard(true); focus.set_focused(id); frame(); save(name);
+    }
+    focus.set_keyboard(false); focus.set_focused(0); frame();
+    click(2217); assert_eq!(cards(), ["5","7","4","2"]); save("recent");
+    click(2216); assert!(cards().contains(&"0".into())); save("installed");
+    focus.set_keyboard(true); focus.set_focused(2221); frame(); save("installed-focus");
+    focus.set_keyboard(false); focus.set_focused(0); frame();
+    if capture.is_some() {
+        window.set_size(PhysicalSize::new(1436,904));
+        frame(); save("desktop");
+        focus.set_keyboard(true); focus.set_focused(2221); frame(); save("desktop-focus");
+        focus.set_keyboard(false); focus.set_focused(0);
+        window.set_size(PhysicalSize::new(1520,1080)); frame();
+    }
+    click(2218); assert_eq!(ui.get_library_scope(),2);
+    click(2225); assert!(ui.get_library_columns()>4);
+    click(2224); click(2222); assert!(ui.get_library_expanded()); save("expanded"); click(2222);
+    window.set_size(PhysicalSize::new(800,720)); ui.set_narrow_page(true); ui.set_narrow_sidebar(true);
+    ctrl.borrow_mut().paint(&ui); frame(); save("narrow");
+    click(2217); assert_eq!(cards().len(),4);
+    click(1060); assert!(ui.get_social_open());
+}
+
+#[test]
+fn compiled_ambient_search_and_editable_diagnostic() {
+    use serde_json::json;
+    use slint::{LogicalPosition, Model, platform::{PointerEventButton, WindowEvent}};
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    let clock = Rc::new(Cell::new(Duration::ZERO));
+    slint::platform::set_platform(Box::new(ScenePlatform { window: window.clone(), clock: clock.clone() })).unwrap();
+    let ui = crate::generated::App::new().unwrap();
+    window.set_size(PhysicalSize::new(1520, 1000));
+    ui.show().unwrap();
+    let capture = std::env::var_os("NEXUS_LIBRARY_CAPTURE").map(std::path::PathBuf::from);
+    let (wire, frames) = crate::wire::Wire::capturing_for_tests();
+    let mut c = Controller::new(crate::i18n::Lang::new("en"));
+    let rects = Rc::new(RefCell::new(Vec::new()));
+    let out = rects.clone();
+    let focus = ui.global::<crate::generated::Focus>();
+    focus.on_publish(move |generation,id,layer,x,y,width,height,enabled| out.borrow_mut().push(FocusRectDto{generation,id,layer,x,y,width,height,enabled}));
+    let frame = |c: &mut Controller, name: &str| {
+        let size = window.size();
+        let mut pixels = vec![Rgb8Pixel::default(); (size.width * size.height) as usize];
+        ui.window().request_redraw();
+        for _ in 0..6 {
+            clock.set(clock.get() + Duration::from_millis(40));
+            slint::platform::update_timers_and_animations();
+            window.draw_if_needed(|r| { r.render(&mut pixels, size.width as usize); });
+        }
+        for r in rects.borrow_mut().drain(..) { c.publish_geometry(r); }
+        c.flush_geometry();
+        if let Some(dir) = capture.as_ref().filter(|_| !name.is_empty()) {
+            let shot = ui.window().take_snapshot().unwrap();
+            image::save_buffer(dir.join(format!("{name}.png")), shot.as_bytes(), shot.width(), shot.height(), image::ColorType::Rgba8).unwrap();
+        }
+    };
+    c.implemented.extend(["create-diagnostic-report", "save-diagnostic-report"].map(str::to_owned));
+    c.page = "settings".into();
+    if let Some(dir) = &capture {
+        for i in 0..8 {
+            c.images().insert_fixture(format!("nexus-thumb:fixture:{i}"), slint::Image::load_from_path(&dir.join(format!("{i}.png"))).unwrap());
+        }
+        c.images().insert_fixture("nexus-blur:fixture:0".into(), slint::Image::load_from_path(&dir.join("ambient.png")).unwrap());
+    }
+    c.apply_snapshot(&ui, &json!({"settings":{"firstRunCompleted":true},"games":[{"id":"demo","title":"Demo","installState":"ready","coverUrl":"fixture:0","lastPlayed":"2026-01-01T10:00:00Z"}]}));
+    frame(&mut c, "");
+    let r = c.registry.rect(1010).unwrap();
+    let position = LogicalPosition::new(r.left + 90., (r.top+r.bottom)/2.);
+    let button = PointerEventButton::Left;
+    ui.window().dispatch_event(WindowEvent::PointerMoved { position });
+    ui.window().dispatch_event(WindowEvent::PointerPressed { position, button });
+    ui.window().dispatch_event(WindowEvent::PointerReleased { position, button });
+    frame(&mut c, "search-settings");
+    assert!(ui.get_editing_search());
+    c.search = "call of".into(); c.search_open = true;
+    let products = ["Winter", "The Wild", "Night", "The Valley", "The Sky", "The River", "The Mountains", "The Ocean"]
+        .iter().enumerate().map(|(i, s)| json!({"productId":format!("AAA{i:09}"),"title":format!("Call of {s}"),"publisher":"Example Studio","posterUrl":format!("fixture:{i}")})).collect::<Vec<_>>();
+    c.global_suggestions = Some(crate::domain::json::Json::from_value(&json!({"products":products})));
+    c.paint(&ui); frame(&mut c, "search-results");
+    assert_eq!(ui.get_search_results().row_count(), 8);
+    assert!(ui.get_show_search_all() && ui.get_search_open());
+    focus.set_keyboard(true); focus.set_focused(14102); frame(&mut c, "search-focus");
+    window.set_size(PhysicalSize::new(600, 520)); ui.set_narrow_page(true); ui.set_narrow_sidebar(true);
+    c.paint(&ui); focus.set_keyboard(true); focus.set_focused(14099); frame(&mut c, "search-narrow");
+    focus.set_keyboard(false); focus.set_focused(0); c.search.clear(); c.search_open = false; c.global_suggestions = None;
+    window.set_size(PhysicalSize::new(1520, 1000)); ui.set_narrow_page(false); ui.set_narrow_sidebar(false);
+    c.paint(&ui);
+    let ready = crate::domain::connection::Connection::Ready;
+    c.intent(&ui, &wire, "fixture", &ready, "settings-diagnostic-select", "1", "Demo");
+    c.intent(&ui, &wire, "fixture", &ready, "settings-diagnostic-report", "", "");
+    let req: serde_json::Value = serde_json::from_slice(&frames.try_recv().unwrap()[4..]).unwrap();
+    assert_eq!(req["method"], "create-diagnostic-report");
+    let id = req["id"].as_str().unwrap(); assert!(wire.complete_request(id));
+    let content = (0..100).map(|i| format!("{i:03}  Demo  |  Synthetic event {i}  |  No user data")).collect::<Vec<_>>().join("\n");
+    c.response(&ui, &wire, id, true, &json!({"content":content,"name":"nexus-diagnostics-demo.txt","exportToken":"00000000-0000-0000-0000-000000000000"}), None);
+    frame(&mut c, "diagnostic");
+    assert_eq!(ui.get_dialog_title(), "Game diagnostic preview");
+    assert!(ui.get_dialog_editor_note().contains("4 MiB"));
+    assert!(ui.get_dialog_report_editor() && ui.get_dialog_confirm_enabled());
+    let r = c.registry.rect(8820).unwrap();
+    assert!(r.bottom - r.top > 560., "The report should use the spare height: {r:?}");
+    window.set_size(PhysicalSize::new(600, 520)); ui.set_narrow_page(true); ui.set_narrow_sidebar(true);
+    c.paint(&ui); frame(&mut c, "diagnostic-narrow");
+    let editor = c.registry.rect(8820).unwrap();
+    let save = c.registry.rect(8830).unwrap();
+    assert!(editor.bottom <= save.top && save.bottom <= 520.);
+}
+
+#[test]
+fn compiled_selected_surfaces_keep_actions_and_scroll() {
+    use crate::domain::json::{Fields,Json};
+    use serde_json::{json,Value};
+    use slint::{LogicalPosition, Model, platform::WindowEvent};
+    let window=MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    let clock=Rc::new(Cell::new(Duration::ZERO));
+    slint::platform::set_platform(Box::new(ScenePlatform{window:window.clone(),clock:clock.clone()})).unwrap();
+    let ui=crate::generated::App::new().unwrap();
+    window.set_size(PhysicalSize::new(1820,1080));ui.show().unwrap();
+    let rects=Rc::new(RefCell::new(Vec::new()));let collected=rects.clone();
+    ui.global::<crate::generated::Focus>().on_publish(move|generation,id,layer,x,y,width,height,enabled|collected.borrow_mut().push(FocusRectDto{generation,id,layer,x,y,width,height,enabled}));
+    let capture=std::env::var_os("NEXUS_LIBRARY_CAPTURE").map(std::path::PathBuf::from);
+    let frame=|c:&mut Controller,name:&str| {
+        let size=window.size();let mut pixels=vec![Rgb8Pixel::default();(size.width*size.height) as usize];
+        for _ in 0..6 {clock.set(clock.get()+Duration::from_millis(40));slint::platform::update_timers_and_animations();window.draw_if_needed(|r|{r.render(&mut pixels,size.width as usize);});}
+        for rect in rects.borrow_mut().drain(..){c.publish_geometry(rect);}c.flush_geometry();
+        if let Some(dir)=capture.as_ref().filter(|_|!name.is_empty()) {
+            let shot=ui.window().take_snapshot().unwrap();
+            image::RgbaImage::from_raw(shot.width(),shot.height(),shot.as_bytes().to_vec()).unwrap().save(dir.join(format!("{name}-selected.png"))).unwrap();
+        }
+    };
+    let (wire,frames)=crate::wire::Wire::capturing_for_tests();
+    let mut c=Controller::new(crate::i18n::Lang::new("en"));
+    c.implemented.extend(crate::core_party::METHODS.iter().copied().chain([crate::core_social::PARTY_ACTIVE,crate::core_social::PARTY_INVITES,"xbox-social-friends","xbox-social-people","account-library","store-access","install-plan","start-install","pause-download","resume-download","cancel-download","clear-finished-downloads","remove-download",crate::domain::wire::DOWNLOAD_FOLDER,"update-settings"]).map(str::to_owned));
+    let pid=|i:usize|format!("AAA{i:09}");
+    let mut games=vec![];
+    for (i,title) in ["A Game About Digging a Hole","Age of Mythology: Retold","Forza Horizon 5","Forza Horizon 6","Gears of War: E-Day","Grounded","Minecraft Dungeons","Sea of Thieves"].iter().enumerate(){
+        let mut game=json!({"id":i.to_string(),"title":title,"installState":"ready"});
+        if matches!(i,2|5){game["storeId"]=json!(pid(i));}
+        if let Some(rank)=[6,3,4,5,7].iter().position(|v|*v==i){game["lastPlayed"]=json!((chrono::Utc::now()-chrono::Duration::days(rank as i64)).to_rfc3339());}
+        if let Some(dir)=&capture {
+            let load=|name:String|slint::Image::load_from_path(&dir.join(name)).unwrap();
+            let url=format!("fixture:{i}");game["coverUrl"]=json!(url);
+            c.images().insert_fixture(format!("nexus-thumb:{url}"),load(format!("{i}.png")));
+            c.images().insert_fixture(format!("nexus-blur:{url}"),load("ambient.png".into()));
+            if let Some(name)=match i{3=>Some("forza"),4=>Some("gears"),6=>Some("dungeons"),_=>None}{
+                let url=format!("fixture:hero:{i}");game["heroUrl"]=json!(url);
+                c.images().insert_fixture(format!("nexus-blur:{url}"),load("ambient.png".into()));
+                c.images().insert_fixture(url,load(format!("{name}-hero.png")));
+            }
+        }
+        games.push(game);
+    }
+    c.page="store".into();
+    c.apply_snapshot(&ui,&json!({"settings":{"firstRunCompleted":true,"market":"US"},"editableSettings":["verboseLogs","parallelDownloads","interfaceLanguage"],"auth":{"stored":true,"username":"fixture","player":"Demo","gamertag":"Demo"},"credentialStore":{"provider":"portable"},"partyVoice":{"phase":"idle","session":"1"},"games":games,
+        "downloads":[{"id":"paused","gameId":"6","title":games[6]["title"],"status":"paused","progress":27,"canPause":true,"canCancel":true},
+        {"id":"live","gameId":"3","title":games[3]["title"],"status":"running","phase":"downloading","progress":62,"canPause":true,"canCancel":true,"downloadedBytes":62000000000_u64,"totalBytes":100000000000_u64,"transferRate":"21.60 MiB/s"},
+        {"id":"next","gameId":"7","title":games[7]["title"],"status":"queued","canCancel":true},
+        {"id":"failed","gameId":"1","title":games[1]["title"],"status":"failed"},{"id":"done","gameId":"4","title":games[4]["title"],"status":"complete"},
+        {"id":"patch","gameId":"2","title":games[2]["title"],"status":"running","kind":"update"}]}));
+    let feed=|indices:&[usize]|Json::from_value(&json!({"products":indices.iter().map(|&i|json!({"productId":pid(i),"title":games[i]["title"],"publisher":"Xbox Game Studios","posterUrl":games[i]["coverUrl"],"heroUrl":games[i]["heroUrl"],"purchasePrice":if i==0{""}else{"$29.99"},"includedWith":if i==1||i==7{"Game Pass"}else{""},"installability":if i==4{"unsupported"}else{"supported"}})).collect::<Vec<_>>()}));
+    c.store.chart_indices = vec![0,1,2];
+    // Keep a full scroll page after Home excludes installed and unsupported products.
+    let mut featured = feed(&[3,6,4,2,1,7,0,5,4]);
+    let mut products = featured.items("products").to_vec();
+    products.extend((8..12).map(|i| Json::from_value(&json!({"productId":pid(i),"title":format!("New game {i}"),"posterUrl":games[i-8]["coverUrl"]}))));
+    featured.set("products",Some(Json::List(products)));
+    c.store.featured=Some(featured);c.gamepass.shelf=Some(feed(&[1,2,5,3,7,0]));
+    c.request_store_access(&ui,&wire,&[1,2,4,5].map(pid));
+    let req:Value=serde_json::from_slice(&frames.try_recv().unwrap()[4..]).unwrap();
+    let id=req["id"].as_str().unwrap();assert!(wire.complete_request(id));
+    c.response(&ui,&wire,id,true,&json!({"account":"fixture","configuredMarket":"US","expiresAtMs":chrono::Utc::now().timestamp_millis()+60000,"accessByProductId":{(pid(1)):"gamepass",(pid(2)):"owned",(pid(4)):"owned",(pid(5)):"owned"}}),None);
+    c.paint(&ui);frame(&mut c,"store");
+    assert_eq!(ui.get_store_columns(),6);
+    let cards=ui.get_store_rows().row_data(0).unwrap().cards;
+    let card=|i|cards.row_data(i).unwrap();
+    assert!(card(0).installed && !card(0).action_enabled);
+    assert!(card(1).install_action && card(1).action_enabled);
+    assert!(!card(2).install_action && card(2).action_enabled && !card(2).included_with.is_empty());
+    assert!(!card(5).install_action && card(5).action_enabled && card(5).support_tone=="warn");
+    let focus=ui.global::<crate::generated::Focus>();
+    focus.set_keyboard(true);focus.set_focused(card(3).action_id);frame(&mut c,"store-focus");
+    assert!(c.registry.rect(card(3).action_id).is_some());
+    focus.set_keyboard(false);focus.set_focused(0);
+    window.set_size(PhysicalSize::new(1520,1080));c.navigate(&ui,"home");frame(&mut c,"home");
+    assert_eq!(ui.get_home_secondary().iter().map(|card|card.key.to_string()).collect::<Vec<_>>(),[3,6,1,7,0,8,9,10,11].map(pid));
+    let point=|x,y|ui.window().dispatch_event(WindowEvent::PointerMoved{position:LogicalPosition::new(x,y)});
+    point(1100.,570.);frame(&mut c,"");
+    for (id,name) in [(1062,"arrow-next"),(1061,"arrow-prev")] {
+        let r=c.registry.rect(id).unwrap();
+        let position=LogicalPosition::new((r.left+r.right)/2.,(r.top+r.bottom)/2.);
+        point(position.x,position.y);frame(&mut c,name);
+        let button=slint::platform::PointerEventButton::Left;
+        ui.window().dispatch_event(WindowEvent::PointerPressed{position,button});
+        ui.window().dispatch_event(WindowEvent::PointerReleased{position,button});
+        frame(&mut c,"");frame(&mut c,"");
+        assert_eq!(ui.get_home_picks_first()>0,id==1062);
+    }
+    c.navigate(&ui,"downloads");frame(&mut c,"downloads");
+    let rows=ui.get_queue_rows();let live=rows.row_data(0).unwrap();
+    assert!(live.featured && live.id=="live" && live.pause_id==5101);
+    assert_eq!(rows.row_data(1).unwrap().id,"paused");
+    assert_eq!(rows.iter().filter(|r|r.featured).count(),1);
+    c.queue_updates=true;c.paint(&ui);frame(&mut c,"updates");
+    assert!(ui.get_queue_rows().iter().any(|r|r.id=="patch" && r.featured));
+    assert_eq!(ui.get_queue_rows().iter().filter(|r|r.featured).count(),1);
+    c.queue_updates=false;c.navigate(&ui,"library");c.social_open=true;c.social.identity=Some("Demo".into());c.social.tab="friends".into();
+    c.social.friends=Some(Json::from_value(&json!(["JuniperVale","CopperQuill","MossRelay","OrbitFinch","LunarSprig","TidalWren"].iter().enumerate().map(|(i,name)|json!({"xuid":(1000000000000000u64+i as u64).to_string(),"gamertag":name,"online":i<3,"presence":if i<3{"Online"}else{"Offline"}})).collect::<Vec<_>>())));
+    c.paint(&ui);c.party_reads.active=Some(0);
+    c.paint(&ui);frame(&mut c,"social");assert_eq!(ui.get_social_tab(),"friends");c.social_open=false;
+    c.navigate(&ui,"settings");frame(&mut c,"settings");
+    window.set_size(PhysicalSize::new(800,720));ui.set_narrow_page(true);ui.set_narrow_sidebar(true);c.paint(&ui);frame(&mut c,"settings-narrow");
+    let social=c.registry.rect(1060).unwrap();
+    assert!(social.bottom<=62. && social.left>c.registry.rect(1010).unwrap().right);
+    let last=c.registry.rect(6190).unwrap();assert!(last.top>720.);
+    let position=LogicalPosition::new(390.,490.);
+    ui.window().dispatch_event(WindowEvent::PointerMoved{position});
+    ui.window().dispatch_event(WindowEvent::PointerScrolled{position,delta_x:0.,delta_y:-last.top});frame(&mut c,"settings-end");
+    let end=c.registry.rect(6190).unwrap();assert!(end.top>0. && end.bottom<=720.,"{end:?}");
+    assert_eq!(c.registry.rect(1060).unwrap().bottom,social.bottom);
+    assert!(c.scroll_pad_view(&ui,-320.));frame(&mut c,"");
+    assert!(c.registry.rect(6190).unwrap().top>end.top+100.);
+    if capture.is_some() {
+        assert!(c.scroll_pad_view(&ui,-last.top));frame(&mut c,"");
+        let position=LogicalPosition::new(165.,245.);
+        let button=slint::platform::PointerEventButton::Left;
+        point(position.x,position.y);
+        ui.window().dispatch_event(WindowEvent::PointerPressed{position,button});
+        ui.window().dispatch_event(WindowEvent::PointerReleased{position,button});
+        frame(&mut c,"settings-languages");
+    }
+}
+
+#[test]
+fn compiled_library_mouse_density_and_scroll() {
+    use serde_json::json;
+    use slint::{Model, LogicalPosition, platform::{PointerEventButton::Left, WindowEvent}};
+    use std::time::Instant;
+    let window=MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer);
+    let clock=Rc::new(Cell::new(Duration::ZERO));
+    slint::platform::set_platform(Box::new(ScenePlatform{window:window.clone(),clock:clock.clone()})).unwrap();
+    let ui=crate::generated::App::new().unwrap();
+    window.set_size(PhysicalSize::new(2300,1130));ui.show().unwrap();
+    let ctrl=Rc::new(RefCell::new(Controller::new(crate::i18n::Lang::new("en"))));
+    let reports=Rc::new(RefCell::new(Vec::new()));let out=reports.clone();
+    ui.global::<crate::generated::Focus>().on_publish(move|generation,id,layer,x,y,width,height,enabled|out.borrow_mut().push(FocusRectDto{generation,id,layer,x,y,width,height,enabled}));
+    let (wire,_requests)=crate::wire::Wire::capturing_for_tests();
+    let state=ctrl.clone();let weak=ui.as_weak();
+    ui.on_intent(move|action,target,value|{
+        if let Some(ui)=weak.upgrade(){state.borrow_mut().intent(&ui,&wire,"fixture",&crate::domain::connection::Connection::Ready,&action,&target,&value);}
+    });
+    let art=slint::Image::from_rgb8(slint::SharedPixelBuffer::new(256,256));
+    let mut c=ctrl.borrow_mut();c.page="library".into();
+    c.images().insert_fixture("nexus-thumb:fixture:cover".into(),art.clone());
+    c.images().insert_fixture("nexus-blur:fixture:cover".into(),art);drop(c);
+    for (width,height,count) in [(1436,904,48),(2300,1130,48),(2300,1130,320),(800,720,48)] {
+        window.set_size(PhysicalSize::new(width,height));ui.set_narrow_page(width==800);ui.set_narrow_sidebar(width==800);
+        let games=(0..count).map(|i|json!({"id":format!("game-{i}"),"title":format!("Game {i:03}"),"coverUrl":"fixture:cover","installState":"ready","lastPlayed":"2026-11-02T10:00:00Z"})).collect::<Vec<_>>();
+        ctrl.borrow_mut().apply_snapshot(&ui,&json!({"settings":{"firstRunCompleted":true},"games":games}));
+        let mut pixels=vec![Rgb8Pixel::default();(width*height) as usize];
+        let mut frame=||{
+            clock.set(clock.get()+Duration::from_millis(80));slint::platform::update_timers_and_animations();
+            let start=Instant::now();window.draw_if_needed(|r|{r.render(&mut pixels,width as usize);});let render=start.elapsed();
+            let mut c=ctrl.borrow_mut();let n=reports.borrow().len();for rect in reports.borrow_mut().drain(..){c.publish_geometry(rect);}c.flush_geometry();(n,render)
+        };
+        for _ in 0..4 {frame();}
+        if width == 1436 {
+            ui.invoke_intent("library-scope".into(), "".into(), "installed".into());
+            ui.invoke_intent("library-filters".into(), "".into(), "".into());
+            for _ in 0..3 {frame();}
+            assert!(ui.get_library_expanded());
+            assert_eq!(ui.get_library_scope(), 0);
+            let titles = || ui.get_library_rows().iter().flat_map(|row|
+                row.cards.iter().map(|card| card.title.to_string()).collect::<Vec<_>>()
+            ).collect::<Vec<_>>();
+            let mut expected = (0..count).map(|i| format!("Game {i:03}")).collect::<Vec<_>>();
+            assert_eq!(titles(), expected);
+            assert_eq!(ui.get_library_order_label(), "A–Z");
+            for label in ["Z–A", "A–Z"] {
+                let r = ctrl.borrow().registry.rect(2223).unwrap();
+                let position = LogicalPosition::new((r.left+r.right)/2., (r.top+r.bottom)/2.);
+                for event in [WindowEvent::PointerMoved{position}, WindowEvent::PointerPressed{position,button:Left}, WindowEvent::PointerReleased{position,button:Left}] {
+                    ui.window().dispatch_event(event);
+                }
+                for _ in 0..3 {frame();}
+                expected.reverse();
+                assert_eq!(titles(), expected, "active={}", ui.get_library_alphabetical());
+                assert_eq!(ui.get_library_order_label(), label);
+            }
+            ui.invoke_intent("library-filters".into(), "".into(), "".into());
+            ui.invoke_intent("library-scope".into(), "".into(), "all".into());
+            for _ in 0..3 {frame();}
+        }
+        let mut click=|compact:bool|{
+            let r=ctrl.borrow().registry.rect(if compact {2225} else {2224}).unwrap();
+            let position=LogicalPosition::new((r.left+r.right)/2.,(r.top+r.bottom)/2.);
+            for event in [WindowEvent::PointerMoved{position},WindowEvent::PointerPressed{position,button:Left},WindowEvent::PointerReleased{position,button:Left}]{ui.window().dispatch_event(event);}
+            for _ in 0..3 {frame();}
+            assert_eq!(ui.get_library_compact(),compact);
+            let cards=ui.get_library_rows().row_data(0).unwrap().cards;
+            assert!(cards.row_data(0).unwrap().loaded);
+            cards.row_count()
+        };
+        let compact=click(true);assert_eq!(click(true),compact);
+        let large=click(false);assert_eq!(click(false),large);click(true);
+        assert!(large<compact);
+        assert!(ui.get_ambient_loaded());
+        eprintln!("width={width} games={count} large={large} compact={compact}");
+        let start=Instant::now();for _ in 0..10 {ctrl.borrow_mut().paint_artwork(&ui);}let paints=start.elapsed();
+        frame();frame();let before=ctrl.borrow().paint_generation;
+        let start=Instant::now();let mut geometry=0;let mut rendering=Duration::ZERO;
+        for i in 0..16 {
+            ui.window().dispatch_event(WindowEvent::PointerScrolled{position:LogicalPosition::new(width as f32*0.6,580.),delta_x:0.,delta_y:if i<8{-116.}else{116.}});
+            let (n,d)=frame();geometry+=n;rendering+=d;
+        }
+        eprintln!("paint10={paints:?} scroll16={:?} render={rendering:?} geometry={geometry} generations={}",start.elapsed(),ctrl.borrow().paint_generation-before);
+        assert_eq!(ctrl.borrow().paint_generation,before);
+        assert!(geometry>0);
+        assert!(ui.get_library_rows().row_data(0).unwrap().cards.row_data(0).unwrap().loaded);
+        ctrl.borrow_mut().library.compact=false;ctrl.borrow_mut().paint(&ui);
+    }
+}
+
+#[test]
+fn compiled_library_large_grid_keeps_focus_on_product_and_action_after_filtering() {
+    use serde_json::{json, Value};
+    use slint::Model;
+    let window=MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    slint::platform::set_platform(Box::new(ScenePlatform{window,clock:Rc::new(Cell::new(Duration::ZERO))})).unwrap();
+    let ui=crate::generated::App::new().unwrap();
+    let (wire,requests)=crate::wire::Wire::capturing_for_tests();
+    let mut c=Controller::new(crate::i18n::Lang::new("en"));
+    c.page="library".into();
+    c.implemented.push("account-library".into());
+    let games=(0..201).map(|i|json!({"id":format!("local-{i}"),"title":format!("Local {i:03}"),"installState":"ready"})).collect::<Vec<_>>();
+    c.apply_snapshot(&ui,&json!({"settings":{"firstRunCompleted":true},"auth":{"stored":true,"username":"fixture"},
+        "credentialStore":{"provider":"portable"},"games":games}));
+    let reply=|c:&mut Controller, data:Value| {
+        let msg:Value=serde_json::from_slice(&requests.try_recv().unwrap()[4..]).unwrap();
+        assert_eq!(msg["method"],"account-library");
+        let id=msg["id"].as_str().unwrap();wire.complete_request(id);c.response(&ui,&wire,id,true,&data,None);
+    };
+    c.library_load(&ui,&wire,false);
+    let product=|i:usize|json!({"productId":format!("AAA{i:09}"),"title":format!("Product {i:03}"),"installability":if i==199 {"unsupported"}else{"supported"}});
+    reply(&mut c,json!({"cursor":"next","products":(0..200).map(product).collect::<Vec<_>>() }));
+    c.library.title_order=Some(crate::controller::TitleOrder::Ascending);
+    c.advance_library_search(&ui,&wire);
+    reply(&mut c,json!({"products":[product(200)]}));
+    let cards=||ui.get_library_rows().iter().flat_map(|row|row.cards.iter().collect::<Vec<_>>()).collect::<Vec<_>>();
+    let all=cards();assert_eq!(all.len(),402);
+    let mut ids=std::collections::HashSet::from([2990]);
+    for card in &all {
+        assert!(card.focus_id>0 && ids.insert(card.focus_id));
+        if !card.product {assert!(card.menu_id>0 && ids.insert(card.menu_id));}
+        else if card.key=="AAA000000199" {assert!(card.action_id>0 && ids.insert(card.action_id));}
+        else {assert_eq!(card.action_id,0);}
+    }
+    for action in [false,true] {
+        let key=if action {"AAA000000199"}else{"AAA000000200"};
+        let target=all.iter().find(|card|card.key==key).unwrap();
+        let part=|card:&crate::generated::GameCard|if action {card.action_id}else{card.focus_id};
+        c.focused=part(target);
+        c.library.query=target.title.to_string();c.paint(&ui);
+        let filtered=cards();assert_eq!(filtered.len(),1);assert_eq!(filtered[0].key,target.key);
+        assert_ne!(part(target),part(&filtered[0]));assert_eq!(c.focused,part(&filtered[0]));
+        c.library.query.clear();c.paint(&ui);assert_eq!(c.focused,part(target));
+    }
+}
+
+#[test]
+fn compiled_library_full_sort_access_and_account_history() {
+    use serde_json::{json, Value};
+    use slint::Model;
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    let clock = Rc::new(Cell::new(Duration::ZERO));
+    slint::platform::set_platform(Box::new(ScenePlatform {window,clock})).unwrap();
+    let ui = crate::generated::App::new().unwrap();
+    let (wire,requests) = crate::wire::Wire::capturing_for_tests();
+    let mut c = Controller::new(crate::i18n::Lang::new("en"));
+    c.page = "library".into();
+    c.implemented.extend(["account-library","xbox-social-people"].map(str::to_owned));
+    let mut snapshot = json!({"settings":{"firstRunCompleted":true},"auth":{"stored":true,"username":"fixture"},
+        "credentialStore":{"provider":"portable"},"games":[{"id":"local","title":"Local","storeId":"AAA000000001","installState":"ready","lastPlayed":"2026-11-02T10:00:00Z"},{"id":"import","title":"Import","installState":"imported"}]});
+    c.apply_snapshot(&ui,&snapshot);
+    let keys = ||ui.get_library_rows().iter().flat_map(|r|r.cards.iter().map(|card|card.key.to_string()).collect::<Vec<_>>()).collect::<Vec<_>>();
+    let send = |c:&mut Controller,action:&str,value:&str|c.intent(&ui,&wire,"fixture",&crate::domain::connection::Connection::Ready,action,"",value);
+    let reply = |c:&mut Controller,method:&str,data:Value| {
+        let msg:Value=serde_json::from_slice(&requests.try_recv().unwrap()[4..]).unwrap();
+        assert_eq!(msg["method"],method);
+        let id=msg["id"].as_str().unwrap(); wire.complete_request(id); c.response(&ui,&wire,id,true,&data,None);
+    };
+    c.library_load(&ui,&wire,false);
+    reply(&mut c,"account-library",json!({"cursor":"next","products":[{"productId":"AAA000000002","title":"Zebra"}]}));
+    send(&mut c,"library-order",""); assert!(ui.get_library_count().is_empty());
+    c.advance_library_search(&ui,&wire);
+    reply(&mut c,"account-library",json!({"products":[{"productId":"AAA000000003","title":"Apple"},{"productId":"AAA000000001","title":"Duplicate"}]}));
+    assert_eq!(keys(),["AAA000000003","import","local","AAA000000002"]);
+    assert_eq!(ui.get_library_count(),"4 games");
+    send(&mut c,"library-order","");
+    assert_eq!(keys(),["AAA000000002","local","import","AAA000000003"]);
+    send(&mut c,"library-order","");
+    assert_eq!(keys(),["import","local","AAA000000002","AAA000000003"]);
+    send(&mut c,"library-access","gamepass");
+    let pass = json!({"accessByProductId":{"AAA000000001":"gamepass"},
+        "products":[{"productId":"AAA000000002","title":"Zebra"},{"productId":"AAA000000003","title":"Apple"}],
+        "recentProductIds":["AAA000000002","AAA000000003","AAA000000001"]});
+    reply(&mut c,"account-library",pass.clone());
+    send(&mut c,"library-sort","recent-gamepass");
+    reply(&mut c,"account-library",pass);
+    assert_eq!(keys(),["AAA000000002","AAA000000003","local"]);
+    send(&mut c,"library-order","");
+    assert_eq!(keys(),["AAA000000003","local","AAA000000002"]);
+    send(&mut c,"library-order","");
+    assert_eq!(keys(),["AAA000000002","local","AAA000000003"]);
+    send(&mut c,"library-order","");
+    assert_eq!(keys(),["AAA000000002","AAA000000003","local"]);
+    send(&mut c,"library-scope","installed"); assert_eq!(keys(),["import","local"]);
+    reply(&mut c,"account-library",json!({"products":[]}));
+    send(&mut c,"library-access","owned");
+    reply(&mut c,"account-library",json!({"accessByProductId":{"AAA000000001":"owned"}}));
+    assert_eq!(keys(),["local"]);
+    send(&mut c,"library-scope","recent");
+    reply(&mut c,"xbox-social-people",json!({"items":[{"titleId":"1234","name":"Other","lastPlayed":"2026-12-01T10:00:00Z"}]}));
+    assert_eq!(keys(),["xbox-recent:1234","local"]);
+    send(&mut c,"library-order","");
+    assert_eq!(keys(),["xbox-recent:1234","local"]);
+    snapshot["auth"]=json!({"stored":false}); c.apply_snapshot(&ui,&snapshot);
+    assert_eq!(keys(),["local"]);
+    snapshot["games"]=json!([]); c.apply_snapshot(&ui,&snapshot);
+    assert!(keys().is_empty() && !ui.get_library_empty_note().is_empty());
+}
+
+#[test]
+fn compiled_notification_clear_and_outside_press() {
+    use crate::domain::connection::Connection::Ready;
+    use crate::generated::Focus;
+    use serde_json::json;
+    use slint::{LogicalPosition, Model, platform::{Key, PointerEventButton::Left, WindowEvent}};
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    let clock = Rc::new(Cell::new(Duration::ZERO));
+    slint::platform::set_platform(Box::new(ScenePlatform {window:window.clone(),clock:clock.clone()})).unwrap();
+    let ui = crate::generated::App::new().unwrap();
+    window.set_size(PhysicalSize::new(1436,904));
+    ui.show().unwrap();
+    let hits = Rc::new(RefCell::new(std::collections::HashMap::new()));
+    let rects = hits.clone();
+    ui.global::<Focus>().on_publish(move|_,id,_,x,y,w,h,_|{rects.borrow_mut().insert(id,LogicalPosition::new(x+w/2.,y+h/2.));});
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let out = events.clone();
+    ui.on_intent(move|a,k,v|out.borrow_mut().push((a,k,v)));
+    let draw = |name:&str| {
+        let size=window.size();
+        let mut pixels=vec![Rgb8Pixel::default();(size.width*size.height) as usize];
+        for _ in 0..8 {
+            clock.set(clock.get()+Duration::from_millis(40)); slint::platform::update_timers_and_animations();
+            window.draw_if_needed(|r|{r.render(&mut pixels,size.width as usize);});
+        }
+        if let Some(dir)=std::env::var_os("NEXUS_PALETTE_CAPTURE").filter(|_|!name.is_empty()) {
+            let shot=ui.window().take_snapshot().unwrap();
+            image::RgbaImage::from_raw(shot.width(),shot.height(),shot.as_bytes().to_vec()).unwrap()
+                .save(std::path::PathBuf::from(dir).join(format!("120-{name}.png"))).unwrap();
+        }
+    };
+    let (wire,frames)=crate::wire::Wire::capturing_for_tests();
+    let mut c=Controller::new(crate::i18n::Lang::new("en"));
+    c.companion_note.clear();
+    c.implemented.extend(["check-game-updates","xbox-social-inbox"].map(str::to_owned));
+    let mut data=json!({"settings":{"firstRunCompleted":true},"games":[],"gameUpdates":{}});
+    for (i,title) in ["Age of Mythology: Retold","Forza Horizon 5","Gears of War: E-Day","Grounded","Minecraft Dungeons",
+        "Sea of Thieves","Hollow Knight","Ori and the Blind Forest","Psychonauts 2","Pentiment","Halo Infinite"].iter().enumerate() {
+        data["games"].as_array_mut().unwrap().push(json!({"id":i.to_string(),"title":title,"installState":"ready","path":format!("/inert/{i}")}));
+        data["gameUpdates"][i.to_string()]=json!({"available":true,"latestVersion":format!("1.{i}.124.0")});
+    }
+    c.apply_snapshot(&ui,&data);
+    draw("");
+    let click=|c:&mut Controller,id| {
+        let position=hits.borrow()[&id];
+        ui.window().dispatch_event(WindowEvent::PointerMoved{position});
+        c.notification_pointer_down(&ui,&wire,position.x,position.y);
+        ui.window().dispatch_event(WindowEvent::PointerPressed{position,button:Left});
+        ui.window().dispatch_event(WindowEvent::PointerReleased{position,button:Left});
+        let mut actions=events.borrow_mut();
+        assert_eq!(actions.len(),1,"unexpected activation at {id}");
+        let (a,k,v)=actions.pop().unwrap();
+        c.intent(&ui,&wire,"fixture",&Ready,&a,&k,&v);
+        draw("");
+        a
+    };
+    assert_eq!(click(&mut c,1002),"notifications-toggle");
+    assert!(ui.get_notifications_open());
+    assert_eq!(ui.get_unread_count(),11);
+    assert_eq!(ui.get_notices_clear_label(),"Clear all notifications");
+    assert_eq!(crate::i18n::Lang::new("cs").t("notifications.clear_all"),"Odebrat všechna oznámení");
+    assert_eq!(crate::i18n::Lang::new("de").t("notifications.clear_all"),"Clear all notifications");
+    draw("eleven");
+    click(&mut c,1002);
+    assert!(!ui.get_notifications_open());
+    click(&mut c,1002);
+    let esc:slint::SharedString=Key::Escape.into();
+    c.key(&ui,&wire,&esc,false,false,false,false); draw("");
+    assert!(!ui.get_notifications_open());
+    click(&mut c,1002);
+    c.pad_action(&ui,&wire,crate::input::PadAction::Back); draw("");
+    assert!(!ui.get_notifications_open());
+    click(&mut c,1002);
+    assert_eq!(click(&mut c,1070),"notifications-close");
+    click(&mut c,1002);
+    assert_eq!(click(&mut c,1003),"navigate");
+    assert_eq!(ui.get_page(),"downloads");
+    assert!(!ui.get_notifications_open());
+    click(&mut c,1002);
+    assert_eq!(ui.get_unread_count(),11);
+    let before=hits.borrow()[&15100].y;
+    ui.window().dispatch_event(WindowEvent::PointerScrolled{position:LogicalPosition::new(355.,420.),delta_x:0.,delta_y:-410.});
+    draw("scroll");
+    assert!(hits.borrow()[&15100].y < before);
+    assert!(ui.get_notifications_open());
+    ui.window().dispatch_event(WindowEvent::PointerMoved{position:hits.borrow()[&1071]});
+    draw("tooltip");
+    assert_eq!(click(&mut c,1071),"notice-dismiss-all");
+    assert!(ui.get_notifications_open());
+    assert_eq!((ui.get_notices().row_count(),ui.get_unread_count()),(0,0));
+    draw("empty");
+    c.notification_pointer_down(&ui,&wire,340.,110.);
+    assert!(ui.get_notifications_open());
+    c.notification_pointer_down(&ui,&wire,340.,420.);
+    assert!(!ui.get_notifications_open());
+    draw(""); click(&mut c,1002);
+    assert_eq!(ui.get_notices().row_count(),0);
+    data["gameUpdates"]["0"]["latestVersion"]=json!("2.0.0.0");
+    c.apply_snapshot(&ui,&data); draw("new");
+    assert_eq!((ui.get_notices().row_count(),ui.get_unread_count()),(1,1));
+    assert_eq!(click(&mut c,21000),"notice-dismiss");
+    assert!(ui.get_notifications_open());
+    assert_eq!(ui.get_notices().row_count(),0);
+    assert!(frames.try_recv().is_err());
+}
+
+#[test]
+fn compiled_notifications_and_game_popup() {
+    use crate::domain::{connection::Connection::Ready, json::Json, wire::{GAME_FOLDER, SAVE_FOLDER}};
+    use serde_json::json;
+    use slint::{Model, LogicalPosition, platform::{PointerEventButton::Left, WindowEvent}};
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    let clock = Rc::new(Cell::new(Duration::ZERO));
+    slint::platform::set_platform(Box::new(ScenePlatform {window:window.clone(),clock:clock.clone()})).unwrap();
+    let ui = crate::generated::App::new().unwrap();
+    window.set_size(PhysicalSize::new(1436,904)); ui.show().unwrap();
+    let capture = std::env::var_os("NEXUS_PALETTE_CAPTURE").map(std::path::PathBuf::from);
+    let hits = Rc::new(RefCell::new(std::collections::HashMap::new()));
+    let rects = hits.clone();
+    ui.global::<crate::generated::Focus>().on_publish(move|_,id,_,x,y,w,h,_|{rects.borrow_mut().insert(id,(x,y,w,h));});
+    let frame = |name:&str| {
+        let size=window.size(); let mut pixels=vec![Rgb8Pixel::default();(size.width*size.height) as usize];
+        for _ in 0..6 {
+            clock.set(clock.get()+Duration::from_millis(40)); slint::platform::update_timers_and_animations();
+            window.draw_if_needed(|r|{r.render(&mut pixels,size.width as usize);});
+        }
+        if let Some(dir)=capture.as_ref().filter(|_|!name.is_empty()) {
+            let shot=ui.window().take_snapshot().unwrap();
+            image::RgbaImage::from_raw(shot.width(),shot.height(),shot.as_bytes().to_vec()).unwrap().save(dir.join(format!("097-{name}.png"))).unwrap();
+        }
+    };
+    let (wire,frames)=crate::wire::Wire::capturing_for_tests();
+    let mut c=Controller::new(crate::i18n::Lang::new("en")); c.page="library".into(); c.companion_note.clear();
+    c.implemented.extend(["update-game","account-library","game-content","check-game-updates","create-game-shortcut","remove-game",GAME_FOLDER,SAVE_FOLDER,"create-diagnostic-report","xbox-social-inbox"].map(str::to_owned));
+    let mut data=json!({"auth":{"stored":true,"username":"fixture","player":"Demo"},"credentialStore":{"provider":"portable"},"settings":{"firstRunCompleted":true},"games":[],"gameUpdates":{}});
+    let texture=|width| {
+        let mut buf=slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(width,width);
+        for (i,p) in buf.make_mut_slice().iter_mut().enumerate() {
+            let (x,y)=(i%width as usize*12/width as usize,i/width as usize*12/width as usize);
+            let color=match (x,y) {
+                (4|7,5..=6)=>[36,40,58,255], (3..=8,4..=8)|(2|9,5..=7)|(3|8,2..=3)=>[245,214,161,255],
+                _=>[80,114,155,255],
+            };
+            *p=slint::Rgba8Pixel{r:color[0],g:color[1],b:color[2],a:color[3]};
+        }
+        slint::Image::from_rgba8(buf)
+    };
+    for (i,name) in ["A Game About Digging a Hole","Age of Mythology: Retold","Forza Horizon 5","Forza Horizon 6","Gears of War: E-Day","Grounded","Minecraft Dungeons","Sea of Thieves"].iter().enumerate() {
+        let id=i.to_string(); let url=format!("fixture:{i}");
+        let mut g=json!({"id":id,"title":name,"installState":"ready","storeId":format!("AAA{i:09}"),"path":format!("/inert/{i}")});
+        if i!=7 {
+            g["coverUrl"]=json!(url);
+            let pic=capture.as_ref().and_then(|d|slint::Image::load_from_path(&d.join(format!("{i}.png"))).ok()).unwrap_or_else(||texture(48));
+            c.images().insert_fixture(format!("nexus-thumb:{url}"),pic);
+            if let Some(bg)=capture.as_ref().and_then(|d|slint::Image::load_from_path(&d.join("ambient.png")).ok()) { c.images().insert_fixture(format!("nexus-blur:{url}"),bg); }
+        }
+        data["games"].as_array_mut().unwrap().push(g);
+        data["gameUpdates"][id]=json!({"available":true,"latestVersion":format!("1.{i}.124.0")});
+    }
+    c.apply_snapshot(&ui,&data);
+    let sender="1234567890123456";
+    let inbox=json!([{"type":"OneToOne","participants":[sender],"unread":true,"lastMessage":{"id":"a"},"gamertag":"Raven"},
+        {"type":"OneToOne","participants":["1234567890123458"],"unread":true,"lastMessage":{"id":"b"},"gamertag":"Mira North"}]);
+    c.notifications.inbox=Some(Json::from_value(&inbox));
+    c.notifications.friends=Some(Json::from_value(&json!([{"xuid":"1234567890123457","gamertag":"Raven","avatarUrl":"fixture:other"},
+        {"xuid":sender,"gamertag":"Raven","avatarUrl":"fixture:peer"}])));
+    c.images().insert_fixture("nexus-thumb:nexus-avatar:fixture:other".into(),texture(24));
+    c.notifications_open=true; c.paint(&ui);
+    let row=|i|ui.get_notices().row_data(i).unwrap();
+    assert!(!row(0).loaded); assert_eq!(ui.get_message_count(),2);
+    c.images().insert_fixture("nexus-thumb:nexus-avatar:fixture:peer".into(),texture(60));
+    c.notifications.reads=ui.get_notices().iter().skip(6).map(|r|r.key.to_string()).collect();
+    c.paint_artwork(&ui);frame("notifications");
+    assert_eq!(row(0).picture.size().width,60); assert!(!row(1).loaded);
+    assert!(row(2).loaded && !row(9).loaded && !row(9).unread); assert_eq!(ui.get_unread_count(),6);
+    let events=Rc::new(RefCell::new(Vec::new())); let out=events.clone();
+    ui.on_intent(move|a,k,v|out.borrow_mut().push((a.to_string(),k.to_string(),v.to_string())));
+    let click=|id| {
+        let (x,y,w,h)=hits.borrow()[&id]; let position=LogicalPosition::new(x+w/2.,y+h/2.);
+        ui.window().dispatch_event(WindowEvent::PointerMoved{position});
+        ui.window().dispatch_event(WindowEvent::PointerPressed{position,button:Left});
+        ui.window().dispatch_event(WindowEvent::PointerReleased{position,button:Left});
+        events.borrow_mut().pop().unwrap()
+    };
+    let first=row(0);
+    assert_eq!(click(first.focus_id).0,"notice-pick");
+    let (a,k,v)=click(first.dismiss_id); assert_eq!(a,"notice-dismiss");assert_eq!(k,first.key.as_str());
+    c.intent(&ui,&wire,"fixture",&Ready,&a,&k,&v); assert!(ui.get_notifications_open() && !ui.get_social_open());
+    assert_eq!(row(0).title,"Mira North");assert!(!row(0).loaded);
+    data["auth"]["player"]=json!("Next"); c.apply_snapshot(&ui,&data);
+    c.notifications.inbox=Some(Json::from_value(&inbox)); c.notifications_open=true; c.paint(&ui);
+    assert!(!row(0).loaded,"a new owner must not inherit the previous friend's avatar");
+    c.notifications_open=false; c.paint(&ui);
+    c.intent(&ui,&wire,"fixture",&Ready,"library-card-menu","1","645,226");
+    assert!(ui.get_game_popup()); let menu=ui.get_menu_items();
+    assert_eq!(menu.iter().map(|r|r.action.to_string()).collect::<Vec<_>>(),["settings","content","check-update","browse","browse-saves","desktop","applications","steam","vc","diagnostic-report","remove"]);
+    let settings=menu.row_data(0).unwrap(); let content=menu.row_data(1).unwrap(); let remove=menu.row_data(10).unwrap();
+    assert!(settings.enabled && content.enabled && remove.danger && remove.enabled);
+    let focus=ui.global::<crate::generated::Focus>(); focus.set_keyboard(true); focus.set_focused(settings.focus_id);frame("menu");
+    assert_eq!(hits.borrow()[&settings.focus_id].1,hits.borrow()[&content.focus_id].1);
+    assert_eq!(click(settings.focus_id).1,settings.key.as_str()); assert_eq!(click(content.focus_id).1,content.key.as_str());
+    window.set_size(PhysicalSize::new(600,500));frame("");
+    focus.set_focused(remove.focus_id);frame("small");
+    let (x,y,w,h)=hits.borrow()[&remove.focus_id]; assert!(x>=8. && y>=8. && x+w<=592. && y+h<=492.,"{x},{y},{w},{h}");
+    let (a,k,v)=click(remove.focus_id);assert_eq!(k,remove.key.as_str());
+    c.intent(&ui,&wire,"fixture",&Ready,&a,&k,&v);
+    assert_eq!(c.dialog.as_ref().unwrap().kind,"remove"); assert_eq!(c.dialog.as_ref().unwrap().target,"1");
+    assert!(frames.try_recv().is_err(),"opening confirmation must not remove anything");
+}
+
+#[test]
+fn compiled_install_panorama_many_addons() {
+    use crate::generated::{Focus, InstallContentRow};
+    use slint::{LogicalPosition,platform::WindowEvent};
+    use crate::input::{Direction,PadAction};
+    let window=MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    let clock=Rc::new(Cell::new(Duration::ZERO));
+    slint::platform::set_platform(Box::new(ScenePlatform{window:window.clone(),clock:clock.clone()})).unwrap();
+    let ui=crate::generated::App::new().unwrap();window.set_size(PhysicalSize::new(800,720));ui.show().unwrap();
+    let mut c=Controller::new(crate::i18n::Lang::new("en"));
+    let (wire,frames)=crate::wire::Wire::capturing_for_tests();
+    c.page="library".into(); c.apply_snapshot(&ui,&serde_json::json!({"settings":{"firstRunCompleted":true},"games":[]}));
+    let image=|name:&str|std::env::var_os("NEXUS_INSTALL_ART").map(|dir|slint::Image::load_from_path(&std::path::PathBuf::from(dir).join(format!("{name}-cover.png"))).unwrap()).unwrap_or_default();
+    let cards=[("grounded","Grounded"),("sea","Sea of Thieves"),("forza","Forza Horizon 6")].into_iter().enumerate().map(|(i,(key,title))|crate::generated::GameCard{
+        key:key.into(),title:title.into(),art:image(key),loaded:true,product:true,badge_tone:"ok".into(),
+        focus_id:25000+4*i as i32,..Default::default()
+    }).collect();
+    ui.set_library_rows(crate::ui::models::model(vec![crate::generated::LibraryRow{cards:crate::ui::models::model(cards),..Default::default()}]));
+    ui.set_library_scope(2);ui.set_library_columns(3);ui.set_library_count("3 games".into());ui.set_library_unavailable_note("".into());ui.set_booting(false);c.pad_mode=true;ui.set_pad(true);ui.global::<Focus>().set_pad(true);
+    let reports=Rc::new(RefCell::new(Vec::new()));let out=reports.clone();
+    ui.global::<Focus>().on_publish(move|generation,id,layer,x,y,width,height,enabled|out.borrow_mut().push(FocusRectDto{generation,id,layer,x,y,width,height,enabled}));
+    let mut pixels=vec![Rgb8Pixel::default();1436*904];
+    let mut draw=|c:&mut Controller,name:&str|{
+        let size=ui.window().size();let w=size.width as usize;
+        for _ in 0..8 {clock.set(clock.get()+Duration::from_millis(35));slint::platform::update_timers_and_animations();
+            window.draw_if_needed(|r|{r.render(&mut pixels[..w*size.height as usize],w);});
+            for rect in reports.borrow_mut().drain(..){c.publish_geometry(rect);}c.flush_geometry();}
+        if !name.is_empty(){if let Some(dir)=std::env::var_os("NEXUS_PALETTE_CAPTURE"){
+            let rgb:Vec<_>=pixels[..w*size.height as usize].iter().flat_map(|p|[p.r,p.g,p.b]).collect();
+            image::save_buffer(std::path::PathBuf::from(dir).join(format!("098-{name}.png")),&rgb,size.width,size.height,image::ColorType::Rgb8).unwrap();
+        }}
+    };
+    window.set_size(PhysicalSize::new(1436,904));c.prepare_input_frame(&ui);c.finish_input_frame(&ui);draw(&mut c,"");
+    c.focus_moved(&ui,25000);draw(&mut c,"library");
+    let card=c.registry.rect(25000).unwrap();assert!(c.registry.rect(25001).is_none());
+    assert!(card.left>=0. && card.right<=1436. && card.bottom<=904.-ui.get_pad_bottom_inset());
+    c.pad_action(&ui,&wire,PadAction::Direction(Direction::Right));assert_eq!(c.focused,25004);
+    c.pad_action(&ui,&wire,PadAction::Direction(Direction::Left));assert_eq!(c.focused,25000);
+    window.set_size(PhysicalSize::new(800,720));
+    c.dialog=Some(DialogState{kind:"package-content".into(),target:"fixture".into(),title:String::new(),detail:String::new(),cancel:"Cancel".into(),confirm:Some("Next".into()),danger:None,busy:false});
+    ui.set_install_content_open(true);ui.set_install_base_count(1);ui.set_install_game("Grounded".into());ui.set_install_art(image("grounded"));
+    ui.set_install_content_label("Game content".into());ui.set_install_location_label("Game library".into());
+    ui.set_dialog_title("Step 1 of 2: Choose what to install".into());ui.set_dialog_detail("The base game is required. Only add-ons with current Store access and a matching PC package can be selected.".into());
+    ui.set_dialog_confirm("Next".into());ui.set_dialog_cancel("Cancel".into());ui.set_dialog_show_confirm(true);ui.set_dialog_confirm_enabled(true);
+    ui.set_install_content_summary("Minimum disk space: 821.3 MiB\nSelected add-ons: 0".into());
+    let fill=|n|ui.set_install_content_items(crate::ui::models::model((0..=n).map(|i|if i==0 {
+        InstallContentRow{title:"Grounded (Required)".into(),detail:"Store reports: 821.3 MiB · Total size unavailable".into(),enabled:false,checked:true,..Default::default()}
+    } else {InstallContentRow{title:format!("Appearance pack {i:02}").into(),content_id:format!("addon{i}").into(),detail:"Download: 12 MiB · Installed: 20 MiB".into(),checked:false,enabled:i!=3}}).collect()));
+    fill(40);c.prepare_input_frame(&ui);c.finish_input_frame(&ui);draw(&mut c,"first");assert_eq!(c.focused,11901);
+    let first=c.registry.rect(11901).unwrap();let footer=c.registry.rect(11899).unwrap();assert!(first.top>160. && footer.bottom<720.);
+    ui.window().dispatch_event(WindowEvent::PointerScrolled{position:LogicalPosition::new(330.,first.top+30.),delta_x:0.,delta_y:-390.});draw(&mut c,"");
+    assert!(c.registry.rect(11901).unwrap().top<first.top-30.);assert_eq!(footer.top,c.registry.rect(11899).unwrap().top);
+    for i in (2..=40).filter(|i|*i!=3){c.pad_action(&ui,&wire,PadAction::Direction(Direction::Down));assert_eq!(c.focused,11900+i);}
+    draw(&mut c,"last");let last=c.registry.rect(11940).unwrap();assert!(last.top>=first.top-1. && last.bottom< footer.top-42.);
+    assert_eq!(footer.top,c.registry.rect(11899).unwrap().top);
+    let activated=Rc::new(RefCell::new(Vec::new()));let events=activated.clone();
+    ui.global::<Focus>().on_request(|id,_|{crate::scene_input::focus_requested(id);});
+    ui.on_intent(move|action,target,_|{
+        if crate::scene_input::intent_allowed(){events.borrow_mut().push((action.to_string(),target.to_string()));}
+    });
+    let Some(UiInput::Activate(id,generation))=c.pad_action(&ui,&wire,PadAction::Accept) else {panic!("last add-on not actionable")};
+    assert_eq!(id,11940);
+    crate::app::activate_scene_control(&ui,id,c.activation_rect(id,generation,&ui).unwrap());
+    assert_eq!(&*activated.borrow(),&[("install-addon-toggle".to_string(),"addon40".to_string())]);
+    ui.set_pad(false);ui.global::<Focus>().set_pad(false);
+    let tab:slint::SharedString=slint::platform::Key::Tab.into();
+    for (reverse,expected) in [(false,11898),(false,11899),(false,11901),(true,11899),(true,11898),(true,11940)] {
+        c.keyboard_input(&ui,&wire,tab.as_str(),false,reverse,false,false);draw(&mut c,"");
+        assert_eq!(c.focused,expected);
+        if expected>=11900 {let r=c.registry.rect(expected).unwrap();assert!(r.top>=first.top-1. && r.bottom<footer.top-42.);}
+    }
+    assert_eq!(activated.borrow().len(),1,"Tab traversal cannot submit the plan");
+    let key:slint::SharedString=slint::platform::Key::UpArrow.into();
+    for _ in 0..38 {c.keyboard_input(&ui,&wire,key.as_str(),false,false,false,false);}
+    draw(&mut c,"");assert_eq!(c.focused,11901);assert_eq!(first.top,c.registry.rect(11901).unwrap().top);
+    fill(2);c.prepare_input_frame(&ui);c.finish_input_frame(&ui);draw(&mut c,"short");let short=c.registry.rect(11899).unwrap().bottom;assert!(short<footer.bottom);
+    fill(0);c.prepare_input_frame(&ui);c.finish_input_frame(&ui);draw(&mut c,"base");assert!(c.registry.rect(11899).unwrap().bottom<short);
+    ui.set_install_location_step(true);ui.set_dialog_title("Step 2 of 2: Installation location".into());ui.set_dialog_cancel("Back".into());ui.set_dialog_confirm("Install".into());
+    ui.set_dialog_detail("Select a game library. Existing games and saves stay where they are.".into());ui.set_install_content_summary("".into());
+    ui.set_install_content_items(crate::ui::models::model(["SSD","HDD"].into_iter().map(|drive|InstallContentRow{title:drive.into(),content_id:drive.into(),detail:format!("/mnt/{drive}/Nexus/Games\nFree space: 186.4 GiB").into(),checked:drive=="SSD",enabled:true}).collect()));
+    c.dialog.as_mut().unwrap().kind="package-location".into();c.prepare_input_frame(&ui);c.finish_input_frame(&ui);draw(&mut c,"locations");
+    assert!(c.registry.rect(11901).unwrap().bottom<c.registry.rect(11898).unwrap().top);assert!(frames.try_recv().is_err());
+}
+
+#[test]
+fn compiled_game_dialogs_with_poster() {
+    use serde_json::{json, Value};
+    use slint::{LogicalPosition, Model, platform::WindowEvent};
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    let clock = Rc::new(Cell::new(Duration::ZERO));
+    slint::platform::set_platform(Box::new(ScenePlatform { window: window.clone(), clock: clock.clone() })).unwrap();
+    let ui = crate::generated::App::new().unwrap();
+    window.set_size(PhysicalSize::new(1440, 960));
+    ui.show().unwrap();
+    let mut c = Controller::new(crate::i18n::Lang::new("en"));
+    c.page = "library".into();
+    c.implemented.extend(["game-locales", "update-game", "install-game-content", "account-library"].map(str::to_owned));
+    let mut snapshot = json!({
+        "settings":{"firstRunCompleted":true,"interfaceLanguage":"en"},
+        "runtime":{"variants":[{"id":"nexus","cloudSaveDisableSupported":true}]},
+        "games":[{"id":"game-099","title":"Gears of War: E-Day","storeId":"AAA000000001","installState":"ready","path":"/inert",
+            "launchTools":{"launchOptions":"gamemoderun %command%"}}]
+    });
+    if let Some(path) = std::env::var_os("NEXUS_GAME_DIALOG_ART").map(std::path::PathBuf::from) {
+        for (field, file) in [("coverUrl", "gears-cover.png"), ("heroUrl", "gears-hero.png")] {
+            let url = format!("fixture-099:{file}");
+            let image = slint::Image::load_from_path(&path.join(file)).unwrap();
+            c.images().insert_fixture(url.clone(), image.clone());
+            c.images().insert_fixture(format!("nexus-thumb:{url}"), image);
+            snapshot["games"][0][field] = url.into();
+        }
+    }
+    let capture = std::env::var_os("NEXUS_PALETTE_CAPTURE").map(std::path::PathBuf::from);
+    let render = |name: &str, width: u32, height: u32| {
+        if ui.window().size() != PhysicalSize::new(width, height) { window.set_size(PhysicalSize::new(width, height)); }
+        let mut pixels = vec![Rgb8Pixel::default(); (width * height) as usize];
+        ui.window().request_redraw();
+        for _ in 0..8 {
+            clock.set(clock.get() + Duration::from_millis(40));
+            slint::platform::update_timers_and_animations();
+            window.draw_if_needed(|renderer| { renderer.render(&mut pixels, width as usize); });
+        }
+        let rgb: Vec<_> = pixels.iter().flat_map(|p| [p.r, p.g, p.b]).collect();
+        if let Some(dir) = &capture {
+            image::save_buffer(dir.join(format!("099-{name}.png")), &rgb, width, height, image::ColorType::Rgb8).unwrap();
+        }
+        rgb
+    };
+    let (wire, frames) = crate::wire::Wire::capturing_for_tests();
+    c.apply_snapshot(&ui, &snapshot);
+    c.open_game_settings(&ui, &wire, "game-099");
+    let locales: Value = serde_json::from_slice(&frames.try_recv().unwrap()[4..]).unwrap();
+    assert_eq!(locales["method"], "game-locales");
+    let id = locales["id"].as_str().unwrap();
+    wire.complete_request(id);
+    c.response(&ui, &wire, id, true, &json!(["en-US", "cs-CZ"]), None);
+    c.paint(&ui);
+    assert!(ui.get_game_settings_cloud_saves_detail().contains("Xbox Game Saves"));
+    assert_eq!(ui.get_game_settings_launch_tools().dual_sense.value, "Use global default");
+    assert_eq!(ui.get_game_settings_launch_tools().dual_shock.options.row_count(), 3);
+    if std::env::var_os("NEXUS_GAME_DIALOG_ART").is_some() { assert!(ui.get_game_settings_poster().size().width > 0); }
+    render("settings", 1440, 960);
+    let tools = &mut c.game_settings.as_mut().unwrap().launch_tools;
+    tools.gamescope = true;
+    tools.gamescope_args = "-f".into();
+    c.paint(&ui);
+    assert_eq!(ui.get_game_settings_launch_tools().launch_options, "gamemoderun %command%");
+    let before = render("settings-narrow", 800, 720);
+    let position = LogicalPosition::new(110., 300.);
+    ui.window().dispatch_event(WindowEvent::PointerMoved { position });
+    ui.window().dispatch_event(WindowEvent::PointerScrolled { position, delta_x: 0., delta_y: -1600. });
+    let after = render("settings-end", 800, 720);
+    assert!(before[100 * 2400..600 * 2400] != after[100 * 2400..600 * 2400]);
+    assert!(before[650 * 2400..] == after[650 * 2400..], "scroll displaced fixed footer");
+    c.game_settings = None;
+    c.dialog = None;
+    c.content.open = true;
+    c.content.game_id = "game-099".into();
+    c.content.loading = true;
+    c.paint(&ui);
+    assert!(ui.get_content_loading() && ui.get_content_items().row_count() == 0);
+    render("loading", 1440, 960);
+    render("loading-narrow", 800, 720);
+    ui.set_content_loading_label(format!("{} ", ui.get_content_loading_label()).repeat(4).into());
+    render("loading-wrapped", 800, 720);
+    c.content.loading = false;
+    let mut plan = json!({"gameId":"game-099","runtimeSupported":true,"items":[
+        {"productId":"AAA000000002","title":"Map pack","installable":true,"access":"owned","status":"available","downloadBytes":446693376},
+        {"productId":"AAA000000003","title":"Czech voice pack","access":"gamepass","status":"installed"},
+        {"productId":"AAA000000004","title":"Veteran badge","access":"owned","status":"license-only","note":"No download required. The game must verify this license through the runtime."},
+        {"productId":"AAA000000005","title":"Weapon skin","access":"gamepass","status":"license-only","note":"No download required. The game must verify this license through the runtime."},
+        {"productId":"AAA000000006","title":"Pre-order bonus","status":"unavailable","note":"No active account license was verified."},
+        {"productId":"AAA000000007","title":"Character pack","status":"unavailable","note":"No active account license was verified."}
+    ]});
+    c.content.plan = Some(crate::domain::json::Json::from_value(&plan));
+    c.paint(&ui);
+    let items = ui.get_content_items();
+    assert_eq!(items.row_count(), 6);
+    assert!(items.row_data(0).unwrap().action_enabled);
+    assert!(items.row_data(0).unwrap().detail.contains("426.0 MiB"));
+    assert!(items.iter().skip(1).all(|row| row.action.is_empty() && !row.action_enabled));
+    assert_eq!(items.row_data(2).unwrap().status, "No download required");
+    assert_eq!(items.row_data(2).unwrap().detail, "The game must verify this license through the runtime.");
+    assert_eq!(items.row_data(4).unwrap().access, "License not verified");
+    assert_eq!(items.row_data(4).unwrap().status, "Unavailable");
+    render("content", 1440, 960);
+    render("content-narrow", 800, 720);
+    c.content.loading = true;
+    c.paint(&ui);
+    assert_eq!(ui.get_content_items().row_count(), 6);
+    assert!(ui.get_content_items().iter().all(|row| !row.action_enabled));
+    render("refresh", 800, 720);
+    c.content.loading = false;
+    plan["runtimeSupported"] = false.into();
+    c.content.plan = Some(crate::domain::json::Json::from_value(&plan));
+    c.paint(&ui);
+    assert!(ui.get_content_items().iter().all(|row| !row.action_enabled && row.action.is_empty()));
+}
+
+#[test]
+fn compiled_update_history_scope_rollback_and_delayed_results() {
+    use serde_json::{json, Value};
+    use slint::{
+        platform::{PointerEventButton, WindowEvent},
+        ComponentHandle, LogicalPosition, Model,
+    };
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    let clock = Rc::new(Cell::new(Duration::ZERO));
+    slint::platform::set_platform(Box::new(ScenePlatform {
+        window: window.clone(),
+        clock: clock.clone(),
+    }))
+    .unwrap();
+    let ui = crate::generated::App::new().unwrap();
+    window.set_size(PhysicalSize::new(1440, 950));
+    ui.show().unwrap();
+    let ctrl = Rc::new(RefCell::new(Controller::new(crate::i18n::Lang::new("en"))));
+    let positions = Rc::new(RefCell::new(Vec::<FocusRectDto>::new()));
+    let capture = positions.clone();
+    ui.global::<crate::generated::Focus>()
+        .on_publish(move |generation, id, layer, x, y, width, height, enabled| {
+            capture.borrow_mut().push(FocusRectDto {
+                generation,
+                id,
+                layer,
+                x,
+                y,
+                width,
+                height,
+                enabled,
+            })
+        });
+    let (wire, requests) = crate::wire::Wire::capturing_for_tests();
+    let c = ctrl.clone();
+    let w = wire.clone();
+    let weak = ui.as_weak();
+    ui.on_intent(move |action, target, value| {
+        if let Some(ui) = weak.upgrade() {
+            c.borrow_mut().intent(
+                &ui,
+                &w,
+                "fixture",
+                &crate::domain::connection::Connection::Ready,
+                &action,
+                &target,
+                &value,
+            );
+        }
+    });
+    let mut pixels = vec![Rgb8Pixel::default(); 1440 * 950];
+    let mut draw = || {
+        for _ in 0..6 {
+            clock.set(clock.get() + Duration::from_millis(35));
+            slint::platform::update_timers_and_animations();
+            window.draw_if_needed(|r| {
+                let size = ui.window().size();
+                r.render(&mut pixels[..(size.width * size.height) as usize], size.width as usize);
+            });
+        }
+        let mut c = ctrl.borrow_mut();
+        for rect in positions.borrow_mut().drain(..) {
+            c.publish_geometry(rect);
+        }
+        c.flush_geometry();
+    };
+    let click = |id| {
+        let rect = ctrl
+            .borrow()
+            .registry
+            .rect(id)
+            .unwrap_or_else(|| panic!("Missing live control {id}"));
+        let position = LogicalPosition::new((rect.left + rect.right) / 2., (rect.top + rect.bottom) / 2.);
+        for event in [
+            WindowEvent::PointerMoved { position },
+            WindowEvent::PointerPressed {
+                position,
+                button: PointerEventButton::Left,
+            },
+            WindowEvent::PointerReleased {
+                position,
+                button: PointerEventButton::Left,
+            },
+        ] {
+            ui.window().dispatch_event(event);
+        }
+    };
+    use crate::core_queue_history::{owner_tag, review};
+    use sha2::Digest;
+    let completed = |i, account: &str, stamp: &str| {
+        let id = format!("update-{i:032x}");
+        let key = format!("{:x}", sha2::Sha256::digest(account.as_bytes()));
+        json!({"id":id,"kind":"update","title":if i==0 {"Sea of Thieves".into()} else {format!("Fixture {i}")},
+            "productId":"AAA000000001","status":"completed","historyVersion":stamp,"historyOwner":owner_tag(&id,stamp,&key)})
+    };
+    let mut rows: Vec<_> = (0..16).map(|i| completed(i, "first", "1")).collect();
+    rows.extend([
+        completed(17, "second", "1"),
+        json!({"kind":"install","id":"download","title":"Download","status":"completed"}),
+        json!({"kind":"update","id":"legacy","title":"Legacy","status":"cancelled","preTransferHistory":true}),
+    ]);
+    let mut state =
+        json!({"auth":{"stored":true,"username":"first"},"settings":{"firstRunCompleted":true},"downloads":rows});
+    {
+        let mut c = ctrl.borrow_mut();
+        c.page = "downloads".into();
+        c.queue_updates = true;
+        c.implemented.extend([
+            "remove-download".into(),
+            "clear-finished-downloads".into(),
+            "start-install".into(),
+        ]);
+        c.apply_snapshot(&ui, &state);
+    }
+    let shot = |tag: &str| {
+        if let Some(base) = std::env::var_os("NEXUS_QUEUE_CARD_CAPTURE_DIR") {
+            let px = ui.window().take_snapshot().unwrap();
+            image::RgbaImage::from_raw(px.width(), px.height(), px.as_bytes().to_vec())
+                .unwrap()
+                .save(std::path::PathBuf::from(base).join(format!("updates-{tag}.png")))
+                .unwrap();
+        }
+    };
+    let request = || serde_json::from_slice::<Value>(&requests.try_recv().unwrap()[4..]).unwrap();
+    let reply = |req: &Value, ok, count| {
+        let id = req["id"].as_str().unwrap();
+        wire.complete_request(id);
+        ctrl.borrow_mut()
+            .response(&ui, &wire, id, ok, &json!({"removed":count,"keptFiles":true}), None);
+    };
+    draw();
+    shot("before");
+    assert!(ui.get_queue_clear_enabled());
+    let clear = ctrl.borrow().registry.rect(5099).unwrap();
+    assert!(clear.left > ctrl.borrow().registry.rect(5098).unwrap().right);
+    let assert_disabled = || {
+        assert!(ui.get_queue_show_clear() && !ui.get_queue_clear_enabled());
+        assert!(ctrl.borrow().registry.rect(5099).is_none());
+        // Check the actual rendered label: the old toolbar hid the whole
+        // control despite the presenter still advertising show-clear.
+        let px = ui.window().take_snapshot().unwrap();
+        let stride = px.width() as usize * 4;
+        let ink = (clear.top as usize..clear.bottom as usize).map(|y| {
+            px.as_bytes()[y*stride + clear.left as usize*4..y*stride + clear.right as usize*4]
+                .chunks_exact(4).filter(|pixel| pixel[0] > 80).count()
+        }).sum::<usize>();
+        assert!(ink > 60, "disabled history label must remain visible");
+        let position = LogicalPosition::new((clear.left+clear.right)/2., (clear.top+clear.bottom)/2.);
+        for event in [WindowEvent::PointerPressed { position, button: PointerEventButton::Left },
+                      WindowEvent::PointerReleased { position, button: PointerEventButton::Left }] {
+            ui.window().dispatch_event(event);
+        }
+        assert!(requests.try_recv().is_err());
+    };
+    let mut busy = state.clone();
+    busy["ownedInstallActive"] = json!(true);
+    ctrl.borrow_mut().apply_snapshot(&ui, &busy);
+    draw();
+    assert_disabled();
+    ctrl.borrow_mut().apply_snapshot(&ui, &state);
+    draw();
+    let target = ui.get_queue_rows().row_data(0).unwrap();
+    assert!(target.show_remove);
+    let start = std::time::Instant::now();
+    click(target.remove_id);
+    assert_eq!(ui.get_queue_rows().row_count(), 17);
+    eprintln!(
+        "[history] native pointer to model without a reply: {:?}",
+        start.elapsed()
+    );
+    let req = request();
+    assert_eq!(req["method"], "remove-download");
+    assert_eq!(req["args"][0], target.id.as_str());
+    assert!(ctrl.borrow().toast.is_none());
+    ctrl.borrow_mut().apply_snapshot(&ui, &state);
+    assert_eq!(
+        ui.get_queue_rows().row_count(),
+        17,
+        "an old snapshot during persistence cannot flicker"
+    );
+    reply(&req, false, 0);
+    draw();
+    assert_eq!(ui.get_queue_rows().row_count(), 18);
+    assert_eq!(ctrl.borrow().toast.as_ref().unwrap().0, "error");
+    click(5099);
+    let req = request();
+    assert_eq!(req["method"], "clear-finished-downloads");
+    assert_eq!(
+        req["args"],
+        json!(["updates", review(&ctrl.borrow().update_history(None))])
+    );
+    assert_eq!(ui.get_queue_rows().row_count(), 2);
+    assert!(!ui.get_queue_rows().row_data(0).unwrap().show_remove);
+    assert!(ui.get_queue_rows().row_data(1).unwrap().show_remove);
+    reply(&req, true, 0);
+    draw();
+    assert_eq!(ui.get_queue_rows().row_count(), 18);
+    assert_eq!(ctrl.borrow().toast.as_ref().unwrap().0, "error");
+    click(5099);
+    let late = request();
+    state["auth"]["username"] = json!("second");
+    ctrl.borrow_mut().apply_snapshot(&ui, &state);
+    assert_eq!(ui.get_queue_rows().row_count(), 18);
+    state["auth"]["username"] = json!("first");
+    ctrl.borrow_mut().apply_snapshot(&ui, &state);
+    draw();
+    click(5099);
+    let req = request();
+    reply(&late, true, 16);
+    assert!(ctrl.borrow().queue_cleanup_pending());
+    assert_eq!(ui.get_queue_rows().row_count(), 2);
+    state["downloads"].as_array_mut().unwrap().drain(..16);
+    state["downloads"]
+        .as_array_mut()
+        .unwrap()
+        .push(completed(0, "first", "2"));
+    ctrl.borrow_mut().apply_snapshot(&ui, &state);
+    assert_eq!(ui.get_queue_rows().row_count(), 3, "replacement version stays visible");
+    reply(&req, true, 16);
+    draw();
+    assert_eq!(ctrl.borrow().toast.as_ref().unwrap().0, "success");
+    assert_eq!(ui.get_queue_rows().row_count(), 3);
+    use crate::input::{Direction, PadAction};
+    ctrl.borrow_mut().input_mode_changed(&ui, true);
+    draw();
+    ctrl.borrow_mut().focus_moved(&ui, 5098);
+    ctrl.borrow_mut().pad_action(&ui, &wire, PadAction::Direction(Direction::Right));
+    assert_eq!(ctrl.borrow().focused, 5099);
+    let effect = ctrl.borrow_mut().pad_action(&ui, &wire, PadAction::Accept);
+    let Some(UiInput::Activate(5099, generation)) = effect else { panic!("pad must activate Clear") };
+    let rect = ctrl.borrow().activation_rect(5099, generation, &ui).unwrap();
+    crate::app::activate_scene_control(&ui, 5099, rect);
+    let req = request();
+    assert_eq!(req["method"], "clear-finished-downloads");
+    assert_eq!(req["args"][0], "updates");
+    state["downloads"].as_array_mut().unwrap().pop();
+    ctrl.borrow_mut().apply_snapshot(&ui, &state);
+    reply(&req, true, 1);
+    draw();
+    shot("after");
+    assert_disabled();
+    ctrl.borrow_mut().focus_moved(&ui, 5098);
+    ctrl.borrow_mut().pad_action(&ui, &wire, PadAction::Direction(Direction::Right));
+    assert_ne!(ctrl.borrow().focused, 5099);
+    ctrl.borrow_mut().input_mode_changed(&ui, false);
+    draw();
+    assert_eq!(ui.get_queue_rows().row_count(), 2);
+    click(5097);
+    draw();
+    assert_eq!(ui.get_queue_rows().row_count(), 1);
+    assert_eq!(ui.get_queue_rows().row_data(0).unwrap().id, "download");
+    click(5098);
+    window.set_size(PhysicalSize::new(520, 680));
+    ui.set_narrow_page(true);
+    ui.set_narrow_sidebar(true);
+    state["auth"]["username"] = json!("second");
+    ctrl.borrow_mut().apply_snapshot(&ui, &state);
+    draw();
+    let stacked = ctrl.borrow().registry.rect(5099).unwrap();
+    assert!(stacked.top >= ctrl.borrow().registry.rect(5098).unwrap().bottom && stacked.right <= 520.);
+    shot("narrow");
+    ctrl.borrow_mut().input_mode_changed(&ui, true);
+    draw();
+    ctrl.borrow_mut().focus_moved(&ui, 5098);
+    ctrl.borrow_mut().pad_action(&ui, &wire, PadAction::Direction(Direction::Down));
+    assert_eq!(ctrl.borrow().focused, 5099);
+    ctrl.borrow_mut().input_mode_changed(&ui, false);
+    state["downloads"] = json!([]);
+    ctrl.borrow_mut().apply_snapshot(&ui, &state);
+    draw();
+    assert!(ui.get_queue_show_clear() && !ui.get_queue_clear_enabled());
+    shot("empty");
+    assert_eq!(
+        crate::i18n::Lang::new("cs").t("downloads.clear_completed_updates"),
+        "Odebrat všechny dokončené aktualizace"
+    );
+    assert_eq!(
+        crate::i18n::Lang::new("de").t("downloads.clear_completed_updates"),
+        "Clear all completed updates"
+    );
 }

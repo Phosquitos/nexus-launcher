@@ -16,6 +16,7 @@ pub(super) enum Region {
     Featured,
     Grid,
     Footer,
+    SettingsIndex,
     Settings,
     Body,
 }
@@ -98,6 +99,11 @@ impl Layout {
     }
     pub(super) fn region(&self, id: i32) -> Region {
         self.areas.get(&id).copied().unwrap_or(Region::Body)
+    }
+    pub(super) fn sibling(&self, id: i32, part: u8) -> Option<i32> {
+        let mut address=self.address(id);
+        address.card.as_mut()?.part=part;
+        Some(self.resolve(&address)).filter(|&next|next>0)
     }
     pub(super) fn tile_action(&self, id: i32) -> bool {
         self.cards.get(&id).is_some_and(|c| {
@@ -182,9 +188,20 @@ impl Layout {
             }
             beam(&matches).or_else(|| nearest(&matches))
         };
+        if region == SettingsIndex {
+            return match direction {
+                Left => sidebar(),
+                // Enter the first visible field, not a row aligned with the
+                // outline button (which may belong to a different section).
+                Right => matching(&|r| r == Settings).into_iter()
+                    .find(|(_, rect)| rect.top >= 62.).map(|p| p.0),
+                Up => rows(&local()).or_else(|| first(Topbar)),
+                Down => rows(&local()),
+            };
+        }
         if region == Sidebar {
-            // Primary nav is ordered, not inferred from slightly overlapping
-            // widget bounds. Unlike shortcuts in the sidebar, these are routes.
+            // Routes, recent shortcuts and footer follow model order, not
+            // potentially overlapping widget bounds in a scrolled viewport.
             if let Some(index) = self.primary_sidebar.iter().position(|id| *id == focus) {
                 let neighbor = match direction {
                     Up => index.checked_sub(1),
@@ -230,17 +247,36 @@ impl Layout {
                 _ => None,
             };
         }
-        // Home's large tile overlaps both stacked recent cards. The strict
-        // beam rejects that unequal-height geometry, so wire this crossing.
+        // The two alternatives sit beside or below the hero. Only move to
+        // aligned cards; prefer the first preview when both are equally near.
+        if region == Featured {
+            let mut cards = local();
+            cards.sort_by_key(|p| p.0);
+            return navigation_beam(*from, &cards, direction, false).or_else(|| match direction {
+                Left => sidebar(),
+                Down => cross(Grid),
+                Up => first(Topbar),
+                Right => None,
+            });
+        }
+        // Home's two smaller games share a row on wide windows and stack
+        // on narrow ones. Prefer the actual adjacent card before the lead.
         if region == Hero && matches!(direction, Left | Right) {
+            // The primary button is inside the lead card, not to its left.
+            if direction == Left && focus == 1021 {
+                return sidebar();
+            }
             if direction == Right && matches!(focus, 1020 | 1021) {
-                return matching(&|r| r == Hero)
-                    .into_iter()
-                    .find(|(id, _)| !matches!(id, 1020 | 1021 | 1023))
-                    .map(|p| p.0);
+                let mut games = matching(&|r| r == Hero);
+                games.retain(|(id, _)| !matches!(id, 1020 | 1021 | 1023));
+                return beam(&games).or_else(|| games.first().map(|p| p.0));
             }
             if direction == Left && !matches!(focus, 1020 | 1021 | 1023) {
-                return exists(1021);
+                let previous = matching(&|r| r == Hero)
+                    .into_iter()
+                    .filter(|(id, r)| !matches!(id, 1020 | 1021 | 1023) && r.right <= from.left + 1.)
+                    .collect::<Vec<_>>();
+                return beam(&previous).or_else(|| exists(1021));
             }
         }
         // Cards and arrows share the carousel's horizontal order. At either
@@ -277,6 +313,13 @@ impl Layout {
         if within.is_some() {
             return within;
         }
+        if region == Settings {
+            return match direction {
+                Left => cross(SettingsIndex).or_else(sidebar),
+                Up => first(Topbar),
+                _ => None,
+            };
+        }
         if direction == Left {
             return sidebar();
         }
@@ -289,7 +332,7 @@ impl Layout {
                 .or_else(|| cross(Header)),
             (Grid, Down) => cross(Footer),
             (Filters, Up) => cross(Header),
-            (Filters, Down) | (Featured, Down) | (Footer, Up) => cross(Grid),
+            (Filters, Down) | (Footer, Up) => cross(Grid),
             (Hero, Down) => cross(Picks).or_else(|| cross(GamePass)),
             (Hero, Up) => cross(Header),
             (Header, Down) => cross(Filters)

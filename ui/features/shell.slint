@@ -1,16 +1,30 @@
 import { PadScrollHook, PadScrollLayer } from "../primitives.slint";
-import { KeyboardTextInput } from "../primitives.slint";
+import { SearchField } from "../primitives.slint";
 // App shell (ui-inventory S-01): 242px sidebar (82px below 1100), 62px topbar,
 // page router slot, social toggle, toasts and pad hints. Home is the only page
 // without a page header.
 
 import { ScrollView } from "std-widgets.slint";
+import { Tooltip } from "overlays.slint";
 import { Tokens } from "../tokens.slint";
 import { PrimaryButton, SecondaryButton, IconButton, Ring, Kind, Focus, Spinner, StatusDot, ProgressBar } from "../primitives.slint";
 import { GameArt, AccountAvatar, Gamerpic, Pill } from "../components.slint";
 import { NavRow, RecentRow, Notice, QueuePreviewRow, SocialTab } from "../models.slint";
 
 // ---------------------------------------------------------------- sidebar
+
+// Selection, hover, keyboard focus and pointer input share one full-width row.
+component SidebarSelection inherits Rectangle {
+    in property <bool> selected;
+    background: @linear-gradient(90deg, selected ? #36373b : #313236, #22232600);
+}
+
+component PrimaryMarker inherits Rectangle {
+    x: 0px;
+    width: 3px;
+    height: 32px;
+    background: #f6f7f8;
+}
 
 export component NavItem inherits Rectangle {
     in property <NavRow> nav-row;
@@ -19,53 +33,52 @@ export component NavItem inherits Rectangle {
     in property <bool> compact: false;
     in property <image> icon;
     callback activated;
-    height: compact ? 56px : Tokens.nav-item-height;
+    height: compact ? 56px : 46px;
     horizontal-stretch: 1.0;
-    border-radius: 7px;
-    background: area.has-hover ? Tokens.nav-hover : (root.active ? Tokens.nav-active : transparent);
+    accessible-role: tab;
+    accessible-label: nav-row.label;
+    accessible-item-selectable: true;
+    accessible-item-selected: root.active;
+    accessible-action-default => { root.activated(); }
 
-
-    Rectangle {
-        visible: root.local-marker && root.active && !compact;
-        x: 0px;
-        y: (parent.height - 25px) / 2;
-        width: 3px;
-        height: 25px;
-        background: Tokens.nav-bar;
+    if (root.active && root.local-marker) || (!root.active && (Focus.pad ? ring.active : area.has-hover)): SidebarSelection { selected: root.active; }
+    if root.active && root.local-marker && !root.compact: PrimaryMarker {
+        y: (parent.height - self.height) / 2;
     }
     Image {
         source: root.icon;
-        x: compact ? (parent.width - 20px) / 2 : 13px;
+        colorize: root.active ? #f6f7f8 : #d0d2d6;
+        x: compact ? (parent.width - 20px) / 2 : 26px;
         y: compact ? 8px : (parent.height - 20px) / 2;
         width: 20px;
         height: 20px;
     }
     Text {
         visible: !compact;
-        x: 49px;
-        width: parent.width - 60px;
+        x: 62px;
+        width: parent.width - 86px;
         height: parent.height;
         text: nav-row.label;
-        color: #f2f3f4;
-        font-size: 14px;
-        font-weight: 600;
+        color: root.active ? #f6f7f8 : #d0d2d6;
+        font-size: 15px;
+        font-weight: root.active ? 670 : 500;
         vertical-alignment: center;
         overflow: elide;
     }
     Text {
         visible: compact;
-        x: 2px;
-        width: parent.width - 4px;
+        x: 15px;
+        width: parent.width - 30px;
         y: 30px;
         height: 18px;
         text: nav-row.label;
-        color: #f2f3f4;
+        color: root.active ? #f6f7f8 : #d0d2d6;
         font-size: 10px;
         horizontal-alignment: center;
         vertical-alignment: center;
         overflow: elide;
     }
-    ring := Ring { id: nav-row.focus-id;  radius: 7px; }
+    ring := Ring { navigation: true; id: nav-row.focus-id; inset: true; radius: root.border-radius; }
     area := TouchArea {
         clicked => { Focus.request(nav-row.focus-id, Kind.Button); root.activated(); }
     }
@@ -84,19 +97,13 @@ component QueueMeter inherits Rectangle {
     }
 }
 
-component PrimaryMarker inherits Rectangle {
-    x: 0px;
-    width: 3px;
-    height: 25px;
-    background: Tokens.nav-bar;
-}
-
 export component Sidebar inherits Rectangle {
     in property <[NavRow]> nav;
     in property <bool> show-active-page: true;
     in property <bool> reduce-motion: false;
     private property <int> active-primary-row: root.nav.length == 3
         ? (root.nav[0].active ? 0 : root.nav[1].active ? 1 : root.nav[2].active ? 2 : -1) : -1;
+    private property <bool> settings-active: root.bottom-nav.length == 1 && root.bottom-nav[0].active;
     in property <[image]> nav-icons;
     in property <[NavRow]> bottom-nav;
     in property <[image]> bottom-icons;
@@ -125,22 +132,31 @@ export component Sidebar inherits Rectangle {
     callback account-clicked;
     callback nav-activated(string);
     callback recent-activated(string);
+    callback capacity-changed(int);
     callback bell-clicked;
+    out property <{left: length, top: length, right: length, bottom: length}> bell-bounds: {
+        left: bell.absolute-position.x, right: bell.absolute-position.x + bell.width,
+        top: bell.absolute-position.y, bottom: bell.absolute-position.y + bell.height,
+    };
     callback queue-clicked;
 
-    background: Tokens.sidebar;
+    background: @linear-gradient(180deg, #222326, #131417);
+    Rectangle {
+        x: parent.width; width: 11px; height: parent.height;
+        background: @linear-gradient(90deg, #0000002d, #0000000b 50%, transparent);
+    }
 
     pad := Rectangle {
-        x: 13px;
+        x: 0px;
         y: 18px;
-        width: parent.width - 26px;
+        width: parent.width;
         height: parent.height - 32px;
         background: transparent;
-        // Account header: 36px avatar, 13px name, membership line, bell.
+        // Account header: avatar, name, membership line and bell.
         Rectangle {
-            x: 0px;
+            x: 13px;
             y: 0px;
-            width: parent.width;
+            width: parent.width - 26px;
             height: root.compact ? 96px : 58px;
             background: transparent;
             account-button := Rectangle {
@@ -148,32 +164,25 @@ export component Sidebar inherits Rectangle {
                 y: 0px;
                 width: root.compact ? 44px : parent.width - 48px;
                 height: root.compact ? 44px : 58px;
-                background: account-area.has-hover ? #30343a : transparent;
-                border-radius: 4px;
+                background: account-area.has-hover ? Tokens.dark-hover : transparent;
+                border-radius: 12px;
                 AccountAvatar {
-                    x: compact ? (parent.width - 36px) / 2 : 8px;
-                    y: (parent.height - 36px) / 2;
+                    avatar-size: root.compact ? 36px : 40px;
+                    x: compact ? (parent.width - self.width) / 2 : 8px;
+                    y: (parent.height - self.height) / 2;
                     picture: root.avatar;
                     loaded: root.avatar-loaded;
                 }
                 if !root.compact : VerticalLayout {
-                    x: 54px;
-                    width: parent.width - 62px;
+                    x: 60px;
+                    width: parent.width - 66px;
                     y: (parent.height - self.height) / 2;
                     height: self.preferred-height;
                     spacing: 2px;
-                    Text { text: root.account-name; color: Tokens.text; font-size: 13px; font-weight: 650; overflow: elide; }
-                    Rectangle {
-                        visible: root.membership-badge;
-                        width: membership-text.preferred-width + 6px;
-                        height: 12px;
-                        horizontal-stretch: 0.0;
-                        background: #e6e8eb;
-                        membership-text := Text { text: root.membership; color: #202327; font-size: 8px; font-weight: 800; vertical-alignment: center; horizontal-alignment: center; }
-                    }
-                    Text { visible: !root.membership-badge && root.membership != ""; text: root.membership; color: Tokens.muted; font-size: 10px; overflow: elide; }
+                    Text { text: root.account-name; color: Tokens.text; font-size: 14px; font-weight: 650; overflow: elide; }
+                    Text { visible: root.membership != ""; text: root.membership; color: #b9c3c0; font-size: 11px; font-weight: root.membership-badge ? 550 : 400; overflow: elide; }
                 }
-                ring1 := Ring { id: root.account-id;  radius: 4px; }
+                ring1 := Ring { id: root.account-id; radius: parent.border-radius; }
                 account-area := TouchArea { clicked => { Focus.request(root.account-id, Kind.Button); root.account-clicked(); } }
             }
             bell := Rectangle {
@@ -181,30 +190,59 @@ export component Sidebar inherits Rectangle {
                 y: root.compact ? 48px : (parent.height - self.height) / 2;
                 width: 44px;
                 height: 44px;
-                border-radius: 4px;
-                background: bell-area.has-hover ? #3a3e44 : transparent;
+                border-radius: 22px;
+                background: bell-area.has-hover ? Tokens.dark-hover : transparent;
                 Image { source: @image-url("../../assets/icons/bell.svg"); x: 12px; y: 12px; width: 19px; height: 19px; }
                 Rectangle {
                     visible: root.unread-count > 0;
                     x: parent.width - 20px;
                     y: 3px;
-                    width: max(15px, badge-text.preferred-width + 6px);
-                    height: 15px;
-                    border-radius: 4px;
-                    background: #378a39;
+                    width: max(19px, badge-text.preferred-width + 8px);
+                    height: 19px;
+                    border-radius: 9px;
+                    background: Tokens.dark-selected;
                     border-width: 1px;
                     border-color: #272a30;
-                    badge-text := Text { text: root.unread-count > 9 ? "9+" : root.unread-count; color: #ffffff; font-size: 10px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                    badge-text := Text { text: root.unread-count > 9 ? "9+" : root.unread-count; color: Tokens.dark-ink; font-size: 11px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
                 }
-                ring2 := Ring { id: root.bell-id;  radius: 4px; }
+                ring2 := Ring { id: root.bell-id; radius: parent.border-radius; }
                 bell-area := TouchArea { clicked => { Focus.request(root.bell-id, Kind.Button); root.bell-clicked(); } }
             }
         }
         // Primary navigation.
+        if !root.compact: Rectangle { x: 20px; y: 65px; width: parent.width - 40px; height: 1px; background: Tokens.line; }
+        // Keep a single marker across both groups. Only selection animates;
+        // resizing and a changing queue height always use the live row centres.
+        if root.show-active-page && (root.active-primary-row >= 0 || root.settings-active || root.queue-selected): rail := Rectangle {
+            x: 0px; y: 0px; width: parent.width; height: parent.height;
+            property <length> pitch: (primary-links.height + primary-links.spacing) / 3;
+            property <length> home: primary-links.y + (self.pitch - primary-links.spacing) / 2;
+            property <length> settings: bottom-links.y + bottom-links.height / 2;
+            property <length> queue: queue-button.y + queue-button.height / 2;
+            property <length> normal-height: self.pitch - primary-links.spacing;
+            if !root.reduce-motion: SidebarSelection {
+                selected: true;
+                height: rail.normal-height + shortcut * (queue-button.height - rail.normal-height);
+                if !root.compact: PrimaryMarker { y: (parent.height - self.height) / 2; }
+                property <float> primary-step: max(0, root.active-primary-row);
+                property <float> footer: root.settings-active || root.queue-selected ? 1 : 0;
+                property <float> shortcut: root.queue-selected ? 1 : 0;
+                animate primary-step, footer, shortcut { duration: Tokens.route-motion-duration; easing: ease-out; }
+                y: rail.home + primary-step * rail.pitch + footer * (rail.settings - rail.home)
+                    + shortcut * (rail.queue - rail.settings) - self.height / 2;
+            }
+            if root.reduce-motion: SidebarSelection {
+                selected: true;
+                height: root.queue-selected ? queue-button.height : rail.normal-height;
+                if !root.compact: PrimaryMarker { y: (parent.height - self.height) / 2; }
+                y: (root.queue-selected ? rail.queue : root.settings-active ? rail.settings
+                    : rail.home + root.active-primary-row * rail.pitch) - self.height / 2;
+            }
+        }
         primary-links := VerticalLayout {
             x: 0px;
-            y: (root.compact ? 96px : 58px) + 13px;
-            height: root.nav.length * (Tokens.nav-item-height + self.spacing);
+            y: root.compact ? 109px : 78px;
+            height: self.preferred-height;
             width: parent.width;
             spacing: 2px;
             for item[i] in root.nav : NavItem {
@@ -216,63 +254,93 @@ export component Sidebar inherits Rectangle {
                 activated => { root.nav-activated(item.key); }
             }
         }
-        // Mount only while a primary row is active, so returning from detail,
-        // compact layout or a bottom link never animates from a hidden target.
-        if root.show-active-page && !root.compact && root.active-primary-row >= 0: Rectangle {
-            x: primary-links.x;
-            y: primary-links.y;
-            width: 3px;
-            height: primary-links.height;
-            property <length> marker-y: root.active-primary-row * (Tokens.nav-item-height + primary-links.spacing)
-                + (Tokens.nav-item-height - 25px) / 2;
-            if !root.reduce-motion: PrimaryMarker {
-                y: parent.marker-y;
-                animate y { duration: Tokens.route-motion-duration; easing: ease-out; }
-            }
-            if root.reduce-motion: PrimaryMarker { y: parent.marker-y; }
-        }
         // Recents (hidden in compact mode and when empty).
-        Text {
+        recent-heading := Text {
             visible: !root.compact && root.recents.length > 0;
-            x: 8px;
-            y: 58px + 13px + root.nav.length * 53px + 11px;
+            x: 21px;
+            y: primary-links.y + primary-links.height + 20px;
+            width: min(self.preferred-width, parent.width - 42px);
+            height: 24px; vertical-alignment: center; overflow: elide;
             text: root.recents-label;
-            color: #b0b4ba;
+            color: #b9c3c0;
             font-size: 13px;
             font-weight: 600;
         }
-        Rectangle {
+        if recent-heading.visible: Rectangle {
+            x: recent-heading.x + recent-heading.width + 12px;
+            y: recent-heading.y + 12px; height: 1px;
+            width: max(0px, parent.width - self.x - 21px); background: Tokens.line;
+        }
+        recent-list := Rectangle {
             visible: !root.compact;
-            x: 0px; y: 58px + 13px + root.nav.length * 53px + 36px;
-            width: parent.width;
-            height: min(root.recents.length * 86px, max(0px, parent.height - self.y - 132px));
+            x: 13px; y: recent-heading.y + 40px;
+            width: parent.width - 26px;
+            property <length> row-step: 86px;
+            property <length> first-step: 124px;
+            property <length> gap: 4px;
+            property <length> available: max(0px, bottom-links.y - self.y - 12px);
+            // Keep the five scrollable shortcuts on short windows. Count only
+            // complete additional rows; the final row needs no trailing gap.
+            property <int> capacity: root.compact || (root.height > 0px && self.available == 0px) ? 0
+                : max(5, 1 + Math.floor((self.available - self.first-step + self.gap) / self.row-step));
+            init => { root.capacity-changed(self.capacity); }
+            changed capacity => { root.capacity-changed(self.capacity); }
+            property <length> content-height: root.recents.length == 0 ? 0px : self.first-step + (root.recents.length - 1) * self.row-step - self.gap;
+            height: min(self.content-height, self.available);
             clip: true; background: transparent;
-            Flickable {
+            recent-scroll := Flickable {
                 width: parent.width; height: parent.height;
-                viewport-width: self.width; viewport-height: root.recents.length * 86px;
+                content-width: self.width; content-height: recent-list.content-height;
+                property <length> end-offset: min(0px, self.height - self.content-height);
+                changed end-offset => { if self.content-y < self.end-offset { self.content-y = self.end-offset; } }
                 for entry[i] in root.recents : recent := Rectangle {
-                    y: i * 86px; height: 82px; width: parent.width; clip: true;
-                    border-radius: 5px; background: recent-area.has-hover ? #30343a : transparent;
-                    GameArt { x: 4px; y: 10px; width: 60px; height: 60px; source: entry.art; loaded: entry.loaded; fit: true; border-radius: 5px; }
+                    property <bool> featured: i == 0;
+                    x: self.featured ? 3px : 0px; width: parent.width - 2 * self.x;
+                    y: self.featured ? 0px : recent-list.first-step + (i - 1) * recent-list.row-step;
+                    height: self.featured ? 112px : recent-list.row-step - recent-list.gap; clip: true;
+                    property <length> reveal-height: (Focus.pad || Focus.keyboard) && Focus.focused == entry.focus-id ? recent-list.height : 0px;
+                    changed reveal-height => {
+                        if self.reveal-height > 0px {
+                            if self.y + recent-scroll.content-y < 0px { recent-scroll.content-y = -self.y; }
+                            else if self.y + self.height + recent-scroll.content-y > self.reveal-height {
+                                recent-scroll.content-y = self.reveal-height - self.y - self.height;
+                            }
+                        }
+                    }
+                    background: recent-area.has-hover ? Tokens.dark-hover : transparent;
+                    accessible-role: button; accessible-label: entry.title;
+                    accessible-action-default => { root.recent-activated(entry.id); }
+                    GameArt {
+                        x: recent.featured ? 0px : 4px; y: (parent.height - self.height) / 2;
+                        width: recent.featured ? parent.width : 60px; height: recent.featured ? parent.height : self.width;
+                        source: entry.art; loaded: entry.loaded; fit: !recent.featured;
+                        border-radius: 0px;
+                    }
+                    if recent.featured: Rectangle {
+                        background: @linear-gradient(180deg, #090e1000, #090e1099 50%, #090e10f5);
+                        border-width: recent-area.has-hover ? 1px : 0px; border-color: #d0d2d6;
+                    }
                     recent-title := Text {
-                        x: 76px; y: 10px; width: parent.width - 80px; height: min(40px, self.preferred-height);
-                        text: entry.title; color: Tokens.text; font-size: 14px; font-weight: 650;
+                        x: recent.featured ? 12px : 76px; width: parent.width - self.x - (recent.featured ? 12px : 4px);
+                        height: min(recent.featured ? 42px : 40px, self.preferred-height);
+                        y: recent.featured ? parent.height - self.height - 30px : (parent.height - self.height - 20px) / 2;
+                        text: entry.title; color: Tokens.text; font-size: recent.featured ? 15px : 14px; font-weight: 650;
                         wrap: word-wrap; overflow: elide; vertical-alignment: top;
                     }
                     Text {
-                        x: recent-title.x; y: recent-title.y + recent-title.height + 4px; width: recent-title.width; height: 18px;
-                        text: entry.detail; color: #b7bdc4; font-size: 12px; overflow: elide;
+                        x: recent-title.x; y: recent-title.y + recent-title.height + 2px; width: recent-title.width; height: 18px;
+                        text: entry.detail; color: recent.featured ? Tokens.text : #b9c3c0; font-size: 12px; overflow: elide;
                     }
-                    Ring { id: entry.focus-id; radius: 5px; }
+                    Ring { id: entry.focus-id; radius: recent.border-radius; inset: true; }
                     recent-area := TouchArea { clicked => { Focus.request(entry.focus-id, Kind.Button); root.recent-activated(entry.id); } }
                 }
             }
         }
         // Bottom: divider, Settings, queue shortcut.
         Rectangle {
-            x: 0px;
+            x: 13px;
             y: bottom-links.y - 6px;
-            width: parent.width;
+            width: parent.width - 26px;
             height: 1px;
             background: Tokens.line;
         }
@@ -285,6 +353,7 @@ export component Sidebar inherits Rectangle {
             for item[i] in root.bottom-nav : NavItem {
                 nav-row: item;
                 active: root.show-active-page && item.active;
+                local-marker: root.bottom-nav.length != 1;
                 compact: root.compact;
                 icon: root.bottom-icons[i];
                 activated => { root.nav-activated(item.key); }
@@ -295,18 +364,9 @@ export component Sidebar inherits Rectangle {
             y: parent.height - (root.queue-busy ? 62px : 50px);
             width: parent.width;
             height: root.queue-busy ? 62px : 50px;
-            border-radius: 4px;
-            background: root.queue-selected ? #303d30 : (queue-area.has-hover ? #30343a : transparent);
-            Rectangle {
-                visible: root.queue-selected && !root.compact;
-                x: 0px;
-                y: (parent.height - 25px) / 2;
-                width: 3px;
-                height: 25px;
-                background: Tokens.green;
-            }
+            if !root.queue-selected && (Focus.pad ? ring4.active : queue-area.has-hover): SidebarSelection { }
             if root.queue-busy: GameArt {
-                x: root.compact ? (parent.width - 44px) / 2 : 8px;
+                x: root.compact ? (parent.width - 44px) / 2 : 21px;
                 y: root.compact ? 5px : 9px;
                 width: 44px; height: 44px;
                 source: root.queue-head.cover; loaded: root.queue-head.cover-loaded;
@@ -314,25 +374,26 @@ export component Sidebar inherits Rectangle {
             }
             if !root.queue-busy: Image {
                 source: @image-url("../../assets/icons/download.svg");
-                x: root.compact ? (parent.width - 20px) / 2 : 13px;
+                colorize: root.queue-selected ? #f6f7f8 : #d0d2d6;
+                x: root.compact ? (parent.width - 20px) / 2 : 26px;
                 y: (parent.height - 20px) / 2;
                 width: 20px; height: 20px;
             }
             if !root.compact: VerticalLayout {
-                x: root.queue-busy ? 60px : 49px;
-                width: parent.width - (root.queue-busy ? 68px : 60px);
+                x: root.queue-busy ? 73px : 62px;
+                width: parent.width - (root.queue-busy ? 94px : 86px);
                 y: (parent.height - self.preferred-height) / 2;
                 height: self.preferred-height;
                 spacing: 3px;
-                Text { text: root.queue-title; color: Tokens.text; font-size: 14px; font-weight: 600; overflow: elide; }
+                Text { text: root.queue-title; color: root.queue-selected ? #f6f7f8 : #d0d2d6; font-size: 14px; font-weight: root.queue-selected ? 670 : 500; overflow: elide; }
                 Text { text: root.queue-detail; color: Tokens.muted; font-size: 11px; overflow: elide; }
                 if root.queue-busy: QueueMeter { height: 13px; entry: root.queue-head; }
             }
             if root.compact && root.queue-busy: ProgressBar {
-                x: 6px; width: parent.width - 12px; y: parent.height - 8px; height: 4px;
+                x: 19px; width: parent.width - 38px; y: parent.height - 8px; height: 4px;
                 value: root.queue-head.progress; indeterminate: root.queue-head.indeterminate;
             }
-            ring4 := Ring { id: root.queue-id;  radius: 4px; }
+            ring4 := Ring { navigation: true; id: root.queue-id; inset: true; radius: parent.border-radius; }
             queue-area := TouchArea { clicked => { Focus.request(root.queue-id, Kind.Button); root.queue-clicked(); } }
         }
     }
@@ -344,24 +405,32 @@ export component QueuePreview inherits Rectangle {
     in property <int> entries;
     in property <length> available-height;
     in property <string> more-label;
-    private property <int> shown: min(rows.length, Math.floor(max(0px, root.available-height - 42px) / 76px));
+    private property <int> shown: min(rows.length, Math.floor(max(0px, root.available-height - (entries * 84px + 10px <= root.available-height ? 10px : 35px)) / 84px));
     private property <bool> has-more: shown < entries;
-    height: shown * 76px + 10px + (has-more ? 25px : 0px);
-    background: #292c31;
-    border-color: #45494f; border-width: 1px; border-radius: 12px;
+    height: shown * 84px + 10px + (has-more ? 25px : 0px);
+    background: #1b2425;
+    border-color: #445350; border-width: 1px; border-radius: 14px;
+    drop-shadow-blur: 20px; drop-shadow-color: #00000066; drop-shadow-offset-y: 4px;
     clip: true;
     for row[i] in root.rows: row-item := Rectangle {
         visible: i < root.shown;
-        x: 14px; y: 5px + i * 76px; width: parent.width - 28px; height: 76px;
-        GameArt { x: 0px; y: 9px; width: 56px; height: 56px; border-radius: 8px;
+        x: 15px; y: 5px + i * 84px; width: max(0px, parent.width - 32px); height: 84px;
+        property <length> start: self.width >= 300px ? 79px : 0px;
+        property <length> space: self.width - self.start;
+        if row-item.start > 0px: GameArt { x: 0px; y: 10px; width: 64px; height: 64px; border-radius: 8px;
             source: row.cover; loaded: row.cover-loaded; }
-        Text { x: 68px; y: 8px; width: parent.width - 68px; height: 20px;
-            text: row.title; color: Tokens.text; font-size: 13px; font-weight: 650; overflow: elide; }
-        Text { x: 68px; y: 29px; width: parent.width - 68px; height: 17px;
-            text: row.detail; color: Tokens.muted; font-size: 12px; overflow: elide; }
-        QueueMeter { x: 68px; y: 49px; width: parent.width - 68px; height: 18px; entry: row; }
+        Text { x: parent.start; y: 8px; width: max(0px, parent.space - percent.width - 8px); height: 22px;
+            text: row.title; color: Tokens.text; font-size: 17px; font-weight: 600; vertical-alignment: center; overflow: elide; }
+        percent := Text { x: parent.width - self.width; y: 8px; width: min(parent.space, self.preferred-width); height: 22px;
+            text: row.percent; color: #b7e7b0; font-size: 17px; font-weight: 600; vertical-alignment: center; }
+        Text { x: parent.start; y: 35px; width: max(0px, parent.space - amount.width - 8px); height: 22px;
+            text: row.state; color: #b7e7b0; font-size: 14px; vertical-alignment: center; overflow: elide; }
+        amount := Text { x: parent.width - self.width; y: 35px; width: min(parent.space * 0.6, self.preferred-width); height: 22px;
+            text: row.detail; color: #d3dad9; font-size: 14px; vertical-alignment: center; overflow: elide; }
+        ProgressBar { x: parent.start; y: 66px; width: parent.space; height: 6px; value: row.progress;
+            indeterminate: row.indeterminate; fill-color: #93d383; background: #ffffff33; }
     }
-    Text { visible: root.has-more; x: 14px; width: parent.width - 28px; y: root.shown * 76px + 6px;
+    Text { visible: root.has-more; x: 14px; width: parent.width - 28px; y: root.shown * 84px + 6px;
         height: 21px; text: root.more-label; color: Tokens.muted; font-size: 11px; overflow: elide; }
 }
 
@@ -369,6 +438,10 @@ export component QueuePreview inherits Rectangle {
 
 export component NotificationPanel inherits Rectangle {
     in property <[Notice]> notices;
+    in property <int> unread;
+    in property <int> message-count;
+    in property <string> messages;
+    in property <string> updates;
     in property <string> title;
     in property <string> empty;
     in property <string> failed;
@@ -377,35 +450,60 @@ export component NotificationPanel inherits Rectangle {
     in property <int> close-id: 0;
     in property <length> panel-max-height: 560px;
     in property <string> dismiss-label;
+    in property <string> clear-label;
+    in property <int> clear-id;
+    callback cleared;
     callback picked(string);
     callback dismissed(string);
     callback closed;
 
-    width: 420px;
+    width: 468px;
     height: max(96px, min(panel-max-height, header.height + (notices.length > 0 ? notice-rows.preferred-height + 16px : 48px) + (failed != "" ? 30px : 0px) + (unsupported != "" ? 30px : 0px)));
-    background: #25292e;
+    background: #1c1e22;
     border-width: 1px;
-    border-color: #4b5058;
-    border-radius: 7px;
+    border-color: #404348;
+    border-radius: 14px;
     clip: true;
 
+    // Blank panel space must not activate controls behind the popover.
+    TouchArea { }
     header := Rectangle {
         x: 0px; y: 0px;
         width: parent.width;
-        height: 48px;
+        height: 68px;
         background: transparent;
-        Rectangle { y: parent.height - 1px; width: parent.width; height: 1px; background: #3d4248; }
-        Text { x: 14px; y: 0px; height: parent.height; text: root.title; color: Tokens.text; font-size: 17px; font-weight: 650; vertical-alignment: center; }
+        Image { x: 23px; width: 23px; height: 23px; source: @image-url("../../assets/icons/bell.svg"); }
+        heading := Text { x: 60px; width: max(0px, min(self.preferred-width, parent.width - (root.notices.length > 0 ? 230px : 166px))); height: parent.height;
+            text: root.title; color: Tokens.text; font-size: 23px; font-weight: 700; vertical-alignment: center; overflow: elide; }
+        if root.unread > 0: Rectangle {
+            x: heading.x + heading.width + 12px; height: 26px; width: max(29px, count.preferred-width + 14px);
+            background: #383b40; border-radius: 13px;
+            count := Text { text: root.unread; font-size: 14px; font-weight: 650; color: Tokens.text; horizontal-alignment: center; vertical-alignment: center; }
+        }
         close-button := Rectangle {
-            x: parent.width - 44px;
-            y: 2px;
+            x: parent.width - 58px;
+            y: 12px;
             width: 44px;
             height: 44px;
-            border-radius: 3px;
-            background: close-area.has-hover ? #3a3e44 : transparent;
+            accessible-role: button; accessible-label: root.close-label;
+            accessible-action-default => { root.closed(); }
+            border-radius: 8px;
+            background: close-area.pressed ? Tokens.dark-pressed : close-area.has-hover ? Tokens.dark-hover : transparent;
             Image { source: @image-url("../../assets/icons/x.svg"); x: 13px; y: 13px; width: 17px; height: 17px; }
-            ring5 := Ring { id: root.close-id;  radius: 3px; }
+            ring5 := Ring { id: root.close-id; radius: close-button.border-radius; }
             close-area := TouchArea { clicked => { Focus.request(root.close-id, Kind.Button); root.closed(); } }
+        }
+        if root.notices.length > 0: Rectangle {
+            x: close-button.x - 48px; y: close-button.y;
+            width: 44px; height: 44px; border-radius: 8px;
+            accessible-role: button; accessible-label: root.clear-label;
+            accessible-action-default => { root.cleared(); }
+            background: clear-area.pressed ? Tokens.dark-pressed : clear-area.has-hover ? Tokens.dark-hover : transparent;
+            Image { source: @image-url("../../assets/icons/trash-2.svg"); width: 19px; height: 19px; }
+            Ring { id: root.clear-id; radius: 8px; }
+            clear-area := TouchArea { clicked => { root.cleared(); } }
+            Tooltip { text: clear-area.has-hover || ((Focus.pad || Focus.keyboard) && Focus.focused == root.clear-id) ? root.clear-label : "";
+                x: parent.width - self.width; y: parent.height + 4px; }
         }
     }
     Text {
@@ -425,28 +523,48 @@ export component NotificationPanel inherits Rectangle {
         content-width: self.visible-width; content-height: notice-rows.preferred-height;
     notice-rows := VerticalLayout {
         width: notice-list.visible-width; height: self.preferred-height;
-        spacing: 8px;
-        for notice[i] in root.notices : row := Rectangle {
-            height: max(56px, notice-copy.preferred-height + 20px);
+        spacing: 0px;
+        for notice[i] in root.notices : entry := Rectangle {
+            private property <length> group-height: i == 0 || i == root.message-count ? 36px : 0px;
+            height: row.height + self.group-height;
             width: parent.width;
-            horizontal-stretch: 1.0;
-            border-radius: 4px;
-            background: notice-area.has-hover ? (notice.unread ? #3a4936 : #393f47) : (notice.unread ? #30382f : transparent);
-            notice-kind-icon := Image {
-                source: notice.kind == "update" ? @image-url("../../assets/icons/arrow-down-to-line.svg") : notice.kind == "cloud" ? @image-url("../../assets/icons/circle-alert.svg") : @image-url("../../assets/icons/message-circle.svg");
-                x: 10px;
-                y: 18px;
-                width: 20px;
-                height: 20px;
+            if entry.group-height > 0px: Rectangle {
+                x: 16px; y: 0px; width: parent.width - 32px; height: entry.group-height;
+                section := Text { x: 0px; height: parent.height; width: min(self.preferred-width, parent.width - 48px);
+                    text: notice.kind == "message" ? root.messages : root.updates;
+                    color: #d1d4d7; font-size: 15px; font-weight: 650; vertical-alignment: center; overflow: elide; }
+                Text { x: section.width + 10px; height: parent.height; color: #acb0b7; font-size: 14px; vertical-alignment: center;
+                    text: notice.kind == "message" ? root.message-count : root.notices.length - root.message-count; }
+            }
+            row := Rectangle {
+            y: entry.group-height;
+            height: max(70px, notice-copy.preferred-height + 20px);
+            width: parent.width;
+            border-radius: 8px;
+            background: notice-area.has-hover ? #35383d : transparent;
+            if notice.kind == "message" && notice.loaded: Gamerpic {
+                x: 16px; picture: notice.picture; loaded: true; gamerpic-size: 49px;
+            }
+            if notice.kind != "message" || !notice.loaded: Rectangle {
+                x: 16px; width: 49px; height: 49px; clip: true;
+                border-radius: notice.kind == "message" ? 25px : 7px; background: #35383d;
+                if notice.loaded: Image { source: notice.picture; width: 49px; height: 49px; image-fit: cover; }
+                if !notice.loaded: Image { width: 24px; height: 24px;
+                    source: notice.kind == "message" ? @image-url("../../assets/icons/circle-user-round.svg") : @image-url("../../assets/icons/arrow-down-to-line.svg"); }
             }
             notice-copy := VerticalLayout {
-                x: 41px;
+                x: 79px;
                 height: self.preferred-height;
-                width: parent.width - (notice.dismiss-id != 0 ? 94px : 62px);
+                width: parent.width - (notice.dismiss-id != 0 ? 138px : 103px);
                 y: (parent.height - self.preferred-height) / 2;
                 spacing: 5px;
-                Text { text: notice.title; color: Tokens.text; font-size: 13px; font-weight: 650; wrap: word-wrap; }
-                Text { text: notice.detail; color: #bac0c7; font-size: 12px; wrap: word-wrap; }
+                Text { text: notice.title; color: notice.unread ? Tokens.text : #c2c5ca; font-size: 16px; font-weight: notice.unread ? 670 : 480; wrap: word-wrap; }
+                HorizontalLayout {
+                    spacing: 6px;
+                    Image { width: 15px; height: 15px; colorize: #acb0b7;
+                        source: notice.kind == "message" ? @image-url("../../assets/icons/message-circle.svg") : @image-url("../../assets/icons/arrow-down-to-line.svg"); }
+                    Text { text: notice.detail; color: #acb0b7; font-size: 13px; wrap: word-wrap; horizontal-stretch: 1; }
+                }
             }
             Rectangle {
                 visible: notice.unread;
@@ -455,19 +573,20 @@ export component NotificationPanel inherits Rectangle {
                 width: 6px;
                 height: 6px;
                 border-radius: 3px;
-                background: #83cc6b;
+                background: #7ab58a;
             }
-            ring6 := Ring { id: notice.focus-id;  radius: 4px; }
+            ring6 := Ring { id: notice.focus-id; x: 0px; width: notice-area.width; radius: 8px; }
             notice-area := TouchArea { x: 0px; y: 0px; width: parent.width - (notice.dismiss-id != 0 ? 34px : 0px); height: parent.height; clicked => { Focus.request(notice.focus-id, Kind.Button); root.picked(notice.key); } }
             if notice.dismiss-id != 0: Rectangle {
                 x: parent.width - 34px; y: (parent.height - 32px) / 2;
                 width: 32px; height: 32px; border-radius: 4px;
-                background: remove-hit.has-hover ? #424850 : transparent;
+                background: remove-hit.pressed ? Tokens.dark-pressed : remove-hit.has-hover ? Tokens.dark-hover : transparent;
                 accessible-role: button; accessible-label: root.dismiss-label;
                 accessible-action-default => { root.dismissed(notice.key); }
                 Image { x: 9px; y: 9px; width: 14px; height: 14px; source: @image-url("../../assets/icons/x.svg"); }
                 Ring { id: notice.dismiss-id; radius: 4px; }
                 remove-hit := TouchArea { clicked => { root.dismissed(notice.key); } }
+            }
             }
         }
     }
@@ -479,7 +598,7 @@ export component NotificationPanel inherits Rectangle {
 // ---------------------------------------------------------------- topbar
 
 export component GlobalSearch inherits Rectangle {
-    out property <bool> editing: input.has-focus;
+    out property <bool> editing: input.editing;
     in property <bool> loading: false;
     in property <string> query;
     in property <string> placeholder;
@@ -495,10 +614,6 @@ export component GlobalSearch inherits Rectangle {
     callback cleared;
 
     height: Tokens.control-height;
-    border-radius: Tokens.control-radius;
-    background: Tokens.input-background;
-    border-width: 1px;
-    border-color: input.has-focus && !Focus.pad ? Tokens.focus-ring : Tokens.control-border;
     changed query => {
         if input.text != root.query { input.text = root.query; }
         results-scroll.content-y = 0px;
@@ -511,50 +626,30 @@ export component GlobalSearch inherits Rectangle {
         }
     }
 
-    Image { source: @image-url("../../assets/icons/search.svg"); x: 14px; y: (parent.height - self.height) / 2; width: 18px; height: 18px; }
-    input := KeyboardTextInput {
-        keyboard-id: root.focus-id;
-        x: 40px;
-        y: 0px;
-        width: parent.width - (root.query != "" ? 78px : 50px);
-        height: parent.height;
+    input := SearchField {
+        width: parent.width;
+        focus-id: root.focus-id;
+        trailing-space: root.query != "" ? 38px : 14px;
         text: root.query;
-        single-line: true;
-        color: Tokens.text;
-        font-size: Tokens.control-font-size;
-        vertical-alignment: center;
-        edited => { root.edited(self.text); }
-        accepted => { root.submitted(); }
-    }
-    Text {
-        visible: input.text == "";
-        x: 40px;
-        y: 0px;
-        width: parent.width - 50px;
-        height: parent.height;
-        text: root.placeholder;
-        color: Tokens.muted;
-        font-size: Tokens.control-font-size;
-        vertical-alignment: center;
-        overflow: elide;
+        placeholder: root.placeholder;
+        edited(value) => { root.edited(value); }
+        submitted => { root.submitted(); }
     }
     Rectangle {
         visible: root.query != "";
         x: parent.width - 38px;
-        y: 3px;
+        y: (parent.height - self.height) / 2;
         width: 28px;
         height: 28px;
-        border-radius: 4px;
-        background: clear-area.has-hover ? #3a3e44 : transparent;
+        border-radius: 14px;
+        background: clear-area.pressed ? Tokens.dark-pressed : clear-area.has-hover ? Tokens.dark-hover : transparent;
         Image { source: @image-url("../../assets/icons/x.svg"); x: 7px; y: 7px; width: 15px; height: 15px; }
-        Ring {id:14098;enabled:root.query!="";radius:4px;}
+        Ring {id:14098;enabled:root.query!="";radius:14px;bright:true;}
         clear-area := TouchArea {
             x: 0px; y: 0px; width: parent.width; height: parent.height;
             clicked => {Focus.request(14098,Kind.Button); input.text = ""; root.cleared(); input.focus(); }
         }
     }
-    ring := Ring { id: root.focus-id;  radius: Tokens.control-radius; }
-    // Native text input receives caret/selection events directly.
 
     // `search-results`: top 43px, same width, max 8 rows plus the Search row.
     results-box := Rectangle {
@@ -564,18 +659,18 @@ export component GlobalSearch inherits Rectangle {
         width: parent.width;
         property <length> full-height: 16px + root.results.length * 52px + max(0,root.results.length - 1) * 8px + (root.show-search-all ? 60px : 0px);
         height: min(self.full-height, root.max-results-height);
-        background: #2e333a;
+        background: #16181b;
         border-width: 1px;
-        border-color: Tokens.control-border;
-        border-radius: Tokens.control-radius;
+        border-color: #ffffff29;
+        border-radius: 18px;
         clip: true;
         results-scroll := ScrollView {
-            width: parent.width; height: parent.height;
+            y: 6px; width: parent.width; height: max(0px, parent.height - 12px);
             content-width: self.visible-width;
-            content-height: results-box.full-height;
+            content-height: results-box.full-height - 12px;
             suggestions := VerticalLayout {
                 x: 8px;
-                y: 8px;
+                y: 2px;
                 width: parent.width - 16px;
                 height: self.preferred-height;
                 spacing: 8px;
@@ -587,7 +682,8 @@ export component GlobalSearch inherits Rectangle {
                     changed viewport => { if self.focus-top >= 0px { root.reveal-result(self.focus-top, self.height); } }
                     height: 52px;
                     horizontal-stretch: 1.0;
-                    background: result-area.has-hover ? #373b40 : transparent;
+                    border-radius: 12px;
+                    background: result-area.has-hover ? #323438 : transparent;
                     GameArt { x: 6px; y: 6px; width: 40px; height: 40px; source: result.art; loaded: result.loaded; }
                     VerticalLayout {
                         x: 56px;
@@ -595,10 +691,10 @@ export component GlobalSearch inherits Rectangle {
                         y: (parent.height - self.preferred-height) / 2;
                         height: self.preferred-height;
                         spacing: 3px;
-                        Text { text: result.title; color: Tokens.text; font-size: 12px; font-weight: 650; overflow: elide; }
-                        Text { text: result.detail; color: Tokens.muted; font-size: 10px; overflow: elide; }
+                        Text { text: result.title; color: Tokens.text; font-size: 14px; font-weight: 650; overflow: elide; }
+                        Text { text: result.detail; color: #bbbdc2; font-size: 12px; overflow: elide; }
                     }
-                    Ring {id:result.focus-id;radius:4px;enabled:root.open;}
+                    Ring {id:result.focus-id;radius:12px;enabled:root.open;bright:true;inset:true;}
                     result-area := TouchArea { clicked => {Focus.request(result.focus-id,Kind.Card);root.picked(result.id);} }
                 }
             }
@@ -609,15 +705,15 @@ export component GlobalSearch inherits Rectangle {
                 changed viewport => { if self.focus-top >= 0px { root.reveal-result(self.focus-top, self.height); } }
                 visible: root.show-search-all;
                 x: 8px;
-                y: 8px + root.results.length * 52px + max(0,root.results.length - 1) * 8px + (root.results.length > 0 ? 8px : 0px);
+                y: 2px + root.results.length * 52px + max(0,root.results.length - 1) * 8px + (root.results.length > 0 ? 8px : 0px);
                 width: parent.width - 16px;
                 height: 52px;
-                background: search-all-area.has-hover ? #373b40 : transparent;
-                if root.results.length > 0: Rectangle { x:0px; y:0px; width: parent.width; height:1px; background:Tokens.line; }
+                border-radius: 12px;
+                background: search-all-area.has-hover ? #38393d : #242528;
                 if root.loading: Spinner {x:10px;y:16px;spinner-size:20px;}
                 if !root.loading: Image { source: @image-url("../../assets/icons/search.svg"); x: 10px; y: 16px; width: 20px; height: 20px; }
-                Text { x: 42px; y: 0px; height: parent.height; text: root.search-label; color: Tokens.text; font-size: 12px; vertical-alignment: center; }
-                Ring {id:14099;radius:4px;enabled:root.open&&root.show-search-all;}
+                Text { x: 42px; y: 0px; width: parent.width - 54px; height: parent.height; text: root.search-label; color: Tokens.text; font-size: 14px; overflow: elide; vertical-alignment: center; }
+                Ring {id:14099;radius:12px;enabled:root.open&&root.show-search-all;bright:true;inset:true;}
                 search-all-area := TouchArea { clicked => {Focus.request(14099,Kind.Button);root.submitted();} }
             }
         }
@@ -628,6 +724,7 @@ export component TopStatus inherits Rectangle {
     in property <string> label;
     in property <string> tooltip;
     in property <bool> visible-notice;
+    in property <bool> update-available;
     in property <int> focus-id: 0;
     callback clicked;
     width: notice-text.preferred-width + 52px;
@@ -635,9 +732,10 @@ export component TopStatus inherits Rectangle {
     border-radius: 4px;
     visible: visible-notice;
     horizontal-stretch: 0.0;
-    background: notice-area.has-hover ? #2d4531 : #25382a;
-    Image { source: @image-url("../../assets/icons/arrow-down-to-line.svg"); x: 14px; y: (parent.height - self.height) / 2; width: 18px; height: 18px; }
-    notice-text := Text { x: 34px; y: 0px; height: parent.height; text: root.label; color: #83c975; font-size: 12px; font-weight: 650; vertical-alignment: center; }
+    background: update-available ? (notice-area.has-hover ? Tokens.xbox-action-hover : Tokens.xbox-action)
+        : notice-area.has-hover ? #2d4531 : #25382a;
+    Image { source: @image-url("../../assets/icons/arrow-down-to-line.svg"); colorize: root.update-available ? Tokens.primary-text : transparent; x: 14px; y: (parent.height - self.height) / 2; width: 18px; height: 18px; }
+    notice-text := Text { x: 34px; y: 0px; height: parent.height; text: root.label; color: root.update-available ? Tokens.primary-text : #83c975; font-size: 12px; font-weight: 650; vertical-alignment: center; }
     ring := Ring {enabled:root.visible; id: root.focus-id;  radius: 4px; }
     notice-area := TouchArea { clicked => { Focus.request(root.focus-id, Kind.Button); root.clicked(); } }
 }
@@ -654,6 +752,7 @@ export component Topbar inherits Rectangle {
     in property <length> search-popup-bottom;
     in property <bool> narrow: false;
     in property <bool> show-update;
+    in property <bool> update-available;
     in property <string> update-label;
     in property <string> update-tooltip;
     in property <int> search-id: 0;
@@ -686,6 +785,7 @@ export component Topbar inherits Rectangle {
     }
     component-notice := TopStatus {
         visible-notice: root.show-update;
+        update-available: root.update-available;
         label: root.update-label;
         tooltip: root.update-tooltip;
         focus-id: root.update-id;
@@ -696,6 +796,32 @@ export component Topbar inherits Rectangle {
 }
 
 // ----------------------------------------------------- social drawer toggle
+
+export component HeaderAction inherits Rectangle {
+    in property <string> label;
+    in property <int> focus-id: Focus.pad ? 1065 : 1060;
+    // Re-publish even when an input handoff does not change the bounds.
+    changed focus-id => { ring.publish-now(); }
+    in property <image> icon: @image-url("../../assets/icons/users.svg");
+    in property <bool> enabled: true;
+    in property <bool> busy;
+    in property <bool> grouped;
+    callback clicked;
+    width: 64px; height: 52px; border-radius: 26px;
+    accessible-role: button; accessible-label: root.label;
+    background: hit.has-hover && enabled ? #ffffff22 : grouped ? transparent : #10151899;
+    border-width: ring.active ? 2px : grouped ? 0px : 1px;
+    border-color: ring.active ? white : #ffffff28;
+    Image { visible: !root.busy; opacity: root.enabled ? 1 : 0.45; source: root.icon; width: 22px; height: 22px; }
+    if busy: Spinner { spinner-size: 20px; }
+    ring := Ring { id: root.focus-id; enabled: root.enabled && !root.busy; radius: 26px; }
+    hit := TouchArea { enabled: root.enabled && !root.busy; clicked => { Focus.request(root.focus-id, Kind.Button); root.clicked(); } }
+    if hit.has-hover || ring.active: Rectangle {
+        x: -self.width - 14px - (root.grouped ? root.x : 0px); width: tip.preferred-width + 36px; height: 38px;
+        background: #101316; border-radius: 7px;
+        tip := Text { text: root.label; color: Tokens.text; font-size: 13px; font-weight: 600; }
+    }
+}
 
 export component SocialToggle inherits Rectangle {
     in property <bool> open;
@@ -755,7 +881,7 @@ export component Toast inherits Rectangle {
         width: 32px;
         height: 32px;
         border-radius: 3px;
-        background: close-area.has-hover ? #ffffff14 : transparent;
+        background: close-area.pressed ? Tokens.dark-pressed : close-area.has-hover ? Tokens.dark-hover : transparent;
         accessible-role: button;
         accessible-label: root.close-label;
         accessible-action-default => { root.closed(); }

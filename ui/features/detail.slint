@@ -8,9 +8,9 @@ import { PadScrollHook, PadScrollLayer } from "../primitives.slint";
 
 import { ScrollView } from "std-widgets.slint";
 import { Tokens } from "../tokens.slint";
-import { DesktopSelect, PrimaryButton, SecondaryButton, IconButton, PageBackLink, FlatRefreshButton, TextAction, Ring, Kind, Focus, Spinner, ProgressBar } from "../primitives.slint";
+import { PrimaryButton, SecondaryButton, IconButton, PageBackLink, FlatRefreshButton, TextAction, Ring, Kind, Focus, Spinner, ProgressBar, TouchTapArea } from "../primitives.slint";
 import { GameArt, Pill } from "../components.slint";
-import { GameCard, AchievementRow, GalleryThumb, FactRow } from "../models.slint";
+import { GameCard, AchievementRow, GalleryThumb, FactRow, UpdateMeter } from "../models.slint";
 
 // One gallery thumbnail (`.gd-gallery button img`, zoom on hover).
 export component GalleryThumbCard inherits Rectangle {
@@ -48,24 +48,25 @@ export component GalleryThumbCard inherits Rectangle {
     thumb-hit := TouchArea { clicked => { Focus.request(thumb.focus-id, Kind.Card); root.clicked(); } }
 }
 
-// `.achievement-card`: 52px icon, name/description/points, state and progress.
+// A single frameless preview or a row in the achievements drawer.
 export component AchievementCard inherits Rectangle {
     in property <AchievementRow> achievement;
     in property <bool> compact: false;
-    in property <bool> backdrop-card: false;
+    in property <bool> separator: false;
     in property <string> reveal-label;
     callback reveal(string);
-    private property <length> card-padding: root.compact ? 10px : 14px;
-    private property <length> artwork-size: root.compact ? 44px : 52px;
-    min-height: max(root.artwork-size, copy.preferred-height) + 2 * root.card-padding;
+    private property <length> card-padding: root.compact ? 6px : 14px;
+    private property <length> artwork-size: root.compact ? (root.width >= 326px ? 76px : 56px) : 56px;
+    private property <bool> side-state: !root.compact && root.width >= 530px;
+    min-height: max(root.artwork-size, copy.preferred-height, status.preferred-height) + 2 * root.card-padding;
     preferred-height: self.min-height;
     horizontal-stretch: 1.0;
-    background: root.backdrop-card ? #1115186b : #242a30;
-    border-width: 1px;
-    border-color: root.backdrop-card ? (achievement.state == "Unlocked" ? #b9d1af50 : #ffffff24) : (achievement.state == "Unlocked" ? #53634d : #3c454e);
-    border-radius: 6px;
+    if root.separator: Rectangle {
+        x: -12px; y: root.card-padding; width: 1px; height: root.artwork-size;
+        background: #ffffff40;
+    }
     Rectangle {
-        x: root.card-padding;
+        x: 0px;
         y: root.card-padding;
         width: root.artwork-size;
         height: root.artwork-size;
@@ -76,28 +77,53 @@ export component AchievementCard inherits Rectangle {
         Image { visible: !achievement.icon-loaded; source: @image-url("../../assets/icons/trophy.svg"); x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; width: 25px; height: 25px; }
     }
     copy := VerticalLayout {
-        x: root.card-padding + root.artwork-size + 12px;
-        width: parent.width - self.x - root.card-padding;
+        x: root.artwork-size + 14px;
+        width: parent.width - self.x - (root.side-state ? status.width + 16px : 0px);
         y: root.card-padding;
         height: self.preferred-height;
-        spacing: 4px;
-        HorizontalLayout {
-            spacing: 8px;
-            Text { text: achievement.name; color: Tokens.text; font-size: 12px; font-weight: 650; horizontal-stretch: 1.0; overflow: elide; }
-            Text { text: achievement.points; color: #c4d2b9; font-size: 11px; }
+        spacing: 5px;
+        Text { text: achievement.name; color: Tokens.text; font-size: root.compact ? 16px : 18px; font-weight: 650; wrap: word-wrap; }
+        Text { text: achievement.description; color: #c1c6cf; font-size: root.compact ? 14px : 15px; wrap: word-wrap; }
+        if !root.side-state: HorizontalLayout {
+            spacing: 12px; alignment: start;
+            Text { text: achievement.state; color: Tokens.muted; font-size: 13px; wrap: word-wrap; }
+            Text { text: achievement.points; color: #eac78d; font-size: 14px; font-weight: 650; }
         }
-        Text { text: achievement.description; color: #b0bac4; font-size: 11px; wrap: word-wrap; }
-        Text { text: achievement.state; color: #aab99f; font-size: 10px; }
         if achievement.show-progress: ProgressBar { value: achievement.progress; height: 6px; }
         if achievement.secret && root.reveal-label != "": TextAction {
             label: root.reveal-label; icon: @image-url("../../assets/icons/eye.svg"); has-icon: true; focus-id: achievement.focus-id;
             clicked => { root.reveal(achievement.key); }
         }
     }
+    status := HorizontalLayout {
+        visible: root.side-state;
+        width: 200px; x: root.width - self.width;
+        height: self.preferred-height; y: (root.height - self.height) / 2;
+        spacing: 12px;
+        Text { text: achievement.state; color: Tokens.muted; font-size: 14px; wrap: word-wrap; horizontal-stretch: 1; }
+        Text { text: achievement.points; color: #eac78d; font-size: 15px; font-weight: 650; vertical-alignment: center; }
+    }
+}
+
+component AchievementFilter inherits SecondaryButton {
+    opacity: 1;
+    background: !self.enabled ? #414349 : transparent;
+    border-radius: self.height / 2;
+    accessible-role: button;
+    accessible-label: self.label;
+}
+
+component DetailIcon inherits IconButton {
+    in property <image> glyph;
+    in property <string> label;
+    accessible-role: button;
+    accessible-label: root.label;
+    border-radius: self.height / 2;
+    Image { source: root.glyph; width: 24px; height: 24px; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
 }
 
 export component AchievementsDialog inherits Rectangle {
-    in property <bool> pad: false;
+    in property <string> summary;
     in property <string> title;
     in property <string> game-title;
     in property <string> all-label;
@@ -113,7 +139,7 @@ export component AchievementsDialog inherits Rectangle {
     callback filtered(string);
     callback reveal(string);
 
-    background: #080b0fe8;
+    background: #080b0f80;
     TouchArea { clicked => { root.closed(); } }
     keys := FocusScope {
         width: parent.width;
@@ -124,42 +150,32 @@ export component AchievementsDialog inherits Rectangle {
             reject
         }
         panel := Rectangle {
-            x: (parent.width - self.width) / 2;
-            y: (parent.height - self.height) / 2;
-            width: min(parent.width - 40px, 780px);
-            height: min(parent.height - 40px, 700px);
-            background: #1e242b;
-            border-width: 1px;
-            border-color: #4a545f;
-            border-radius: 7px;
+            x: parent.width - self.width; y: 0px;
+            width: min(parent.width, 747px); height: parent.height;
+            background: #15171b;
             clip: true;
             TouchArea { }
             VerticalLayout {
-                padding: root.width <= 820px ? 18px : 24px;
+                padding: root.width <= 820px ? 18px : 36px;
                 spacing: 12px;
                 HorizontalLayout {
                     spacing: 12px;
                     alignment: space-between;
                     VerticalLayout {
                         spacing: 4px;
-                        Text { text: root.title; color: Tokens.text; font-size: 22px; font-weight: 650; }
-                        Text { text: root.game-title; color: Tokens.muted; font-size: 13px; overflow: elide; }
+                        Text { text: root.title; color: Tokens.text; font-size: 30px; font-weight: 650; overflow: elide; }
+                        Text { text: root.game-title; color: Tokens.muted; font-size: 16px; overflow: elide; }
                     }
-                    SecondaryButton { label: root.close-label; focus-id: 7420; clicked => { root.closed(); } }
+                    DetailIcon { glyph: @image-url("../../assets/icons/x.svg"); label: root.close-label; focus-id: 7420; clicked => { root.closed(); } }
                 }
-                if !root.pad: DesktopSelect { surface-background: #1e242b;
-                    height: Tokens.control-height; min-width: 0px; max-width: 280px;
-                    model: [root.all-label, root.unlocked-label, root.locked-label];
-                    current-value: root.filter == "unlocked" ? root.unlocked-label : root.filter == "locked" ? root.locked-label : root.all-label;
-                    selected(value) => { root.filtered(value == root.unlocked-label ? "unlocked" : value == root.locked-label ? "locked" : "all"); }
-                }
-                if root.pad: HorizontalLayout {
+                HorizontalLayout {
                     spacing: 8px;
                     alignment: start;
-                    SecondaryButton { label: root.all-label; enabled: root.filter != "all"; focus-id: 7421; clicked => { root.filtered("all"); } }
-                    SecondaryButton { label: root.unlocked-label; enabled: root.filter != "unlocked"; focus-id: 7422; clicked => { root.filtered("unlocked"); } }
-                    SecondaryButton { label: root.locked-label; enabled: root.filter != "locked"; focus-id: 7423; clicked => { root.filtered("locked"); } }
+                    AchievementFilter { label: root.all-label; enabled: root.filter != "all"; focus-id: 7421; clicked => { root.filtered("all"); } }
+                    AchievementFilter { label: root.unlocked-label; enabled: root.filter != "unlocked"; focus-id: 7422; clicked => { root.filtered("unlocked"); } }
+                    AchievementFilter { label: root.locked-label; enabled: root.filter != "locked"; focus-id: 7423; clicked => { root.filtered("locked"); } }
                 }
+                if root.summary != "": Text { text: root.summary; color: #eac78d; font-size: 15px; wrap: word-wrap; }
                 if root.note != "": Text { text: root.note; color: Tokens.amber; font-size: 12px; wrap: word-wrap; }
                 list := ScrollView {
                     PadScrollHook { layer: PadScrollLayer.achievements; advance(delta) => { list.content-y = max(min(0px, list.visible-height - list.content-height), min(0px, list.content-y - delta)); } }
@@ -203,40 +219,38 @@ export component GalleryLightbox inherits Rectangle {
     callback previous;
     callback next;
 
-    background: #090b0ff2;
-    panel := Rectangle {
-        width: min(1200px, parent.width - 40px);
-        height: min(850px, parent.height - 40px);
-        x: (parent.width - self.width) / 2;
-        y: (parent.height - self.height) / 2;
-        background: transparent;
-        HorizontalLayout {
-            x: 0px; y: 0px; width: parent.width;
-            height: 44px;
-            spacing: 16px;
-            alignment: space-between;
-            Text { text: root.title + "  " + (root.index + 1) + " / " + root.count + " " + root.source-label; color: Tokens.text; font-size: 14px; vertical-alignment: center; }
-            SecondaryButton { label: root.close-label; focus-id: 7100; clicked => { root.closed(); } }
-        }
-        Rectangle {
-            x: 0px;
-            y: 58px;
-            width: parent.width;
-            height: parent.height - 128px;
-            background: transparent;
-            Image { visible: root.current-loaded; source: root.current; x: 0px; y: 0px; width: parent.width; height: parent.height; image-fit: contain; }
-            Text { visible: !root.current-loaded; text: "…"; color: Tokens.muted; font-size: 24px; horizontal-alignment: center; vertical-alignment: center; }
-        }
-        HorizontalLayout {
-            x: 0px;
-            y: parent.height - 52px;
-            width: parent.width;
-            height: 44px;
-            spacing: 12px;
-            alignment: space-between;
-            SecondaryButton { label: root.previous-label; focus-id: 7101; clicked => { root.previous(); } }
-            SecondaryButton { label: root.next-label; focus-id: 7102; clicked => { root.next(); } }
-        }
+    background: #090b0ff7;
+    TouchArea { }
+    Text {
+        x: 24px; width: parent.width - 100px; y: 0px; height: 64px;
+        text: (root.index + 1) + " / " + root.count + "     " + root.source-label;
+        color: Tokens.text; font-size: 16px; vertical-alignment: center; overflow: elide;
+    }
+    DetailIcon {
+        x: parent.width - self.width - 16px; y: 10px;
+        glyph: @image-url("../../assets/icons/x.svg"); label: root.close-label;
+        focus-id: 7100; clicked => { root.closed(); }
+    }
+    Image {
+        visible: root.current-loaded; source: root.current; image-fit: contain;
+        x: 64px; y: 64px;
+        width: parent.width - 2 * self.x; height: parent.height - 2 * self.y;
+    }
+    Text { visible: !root.current-loaded; text: "…"; color: Tokens.muted; font-size: 24px; horizontal-alignment: center; vertical-alignment: center; }
+    DetailIcon {
+        x: 10px; y: (parent.height - self.height) / 2;
+        glyph: @image-url("../../assets/icons/chevron-left.svg"); label: root.previous-label;
+        focus-id: 7101; clicked => { root.previous(); }
+    }
+    DetailIcon {
+        x: parent.width - self.width - 10px; y: (parent.height - self.height) / 2;
+        glyph: @image-url("../../assets/icons/chevron-right.svg"); label: root.next-label;
+        focus-id: 7102; clicked => { root.next(); }
+    }
+    Text {
+        x: 24px; width: parent.width - 48px; y: parent.height - 64px; height: 64px;
+        text: root.title; color: Tokens.text; font-size: 18px; font-weight: 650;
+        vertical-alignment: center; horizontal-alignment: center; overflow: elide;
     }
 }
 
@@ -341,6 +355,8 @@ export component GameDetailPage inherits Rectangle {
 
     callback back;
     in property <string> update-label;
+    in property <UpdateMeter> update-meter;
+    private property <bool> show-update-button: root.update-label != "" && !root.update-meter.visible;
     in property <bool> update-enabled;
     callback update-clicked;
     callback play-clicked;
@@ -367,7 +383,7 @@ export component GameDetailPage inherits Rectangle {
     private property <length> banner-height: max(root.narrow ? 245px : 314px, min(560px, root.body-width * 0.24));
     // Rows follow the available width so cards and thumbnails keep roughly the
     // same size instead of stretching on a wide window.
-    private property <int> ach-cols: root.body-width >= 2250px ? 5 : root.body-width >= 1600px ? 4 : 3;
+    private property <int> ach-cols: root.body-width >= 1080px ? 4 : root.body-width >= 810px ? 3 : root.body-width >= 540px ? 2 : 1;
     private property <int> gal-cols: root.about-width >= 1530px ? 6
         : root.about-width >= 1250px ? 5
         : root.about-width >= 970px ? 4
@@ -453,16 +469,16 @@ export component GameDetailPage inherits Rectangle {
                                 IconButton {
                                     x: 0px; y: 4px; accessible-role: button; accessible-label: root.manage-label; focus-id: 7213;
                                     Image { x: 13px; y: 13px; width: 18px; height: 18px; source: @image-url("../../assets/icons/ellipsis.svg"); }
-                                    clicked => { root.manage-clicked(self.absolute-position.x + self.width - 215px, self.absolute-position.y + self.height + 6px); }
+                                    clicked => { root.manage-clicked(self.absolute-position.x, self.absolute-position.y + self.height + 6px); }
                                 }
                             }
                         }
                         extras := HorizontalLayout {
                             x: parent.separate-row || lead.width == 0px ? 0px : lead.width + 12px;
                             y: parent.separate-row ? lead.y + lead.height + 8px : 10px + max(0px, (lead.height - self.height) / 2);
-                            width: self.preferred-width; height: root.update-label != "" || root.store-enabled ? 44px : 0px;
+                            width: self.preferred-width; height: root.show-update-button || root.store-enabled ? 44px : 0px;
                             alignment: start; spacing: 10px;
-                            if root.update-label != "": SecondaryButton {
+                            if root.show-update-button: SecondaryButton {
                                 label: root.update-label; enabled: root.update-enabled; focus-id: 7214;
                                 clicked => { root.update-clicked(); }
                             }
@@ -497,6 +513,29 @@ export component GameDetailPage inherits Rectangle {
                             Ring { id: 7215; radius: 6px; enabled: cloud-control.visible; }
                             cloud-hit := TouchArea { clicked => { Focus.request(7215, Kind.Button); root.cloud-toggle(); } }
                         }
+                    }
+                    // This is still the queue shortcut, including its original focus ID.
+                    if root.update-meter.visible: meter := Rectangle {
+                        private property <bool> stacked: action.preferred-width + amount.preferred-width + percent.width + 76px > self.width;
+                        height: self.stacked ? 66px : 44px;
+                        border-radius: 6px;
+                        background: meter-hit.has-hover ? #ffffff14 : transparent;
+                        accessible-role: button;
+                        accessible-enabled: root.update-enabled;
+                        accessible-label: root.update-label + " " + root.update-meter.amount + " " + root.update-meter.percent;
+                        accessible-action-default => { if root.update-enabled { root.update-clicked(); } }
+                        Image { x: 0px; y: 5px; width: 16px; height: 16px; source: @image-url("../../assets/icons/refresh-cw.svg"); colorize: #b7e7b0; }
+                        action := Text { x: 24px; y: 2px; height: 22px; width: max(0px, min(self.preferred-width, parent.width - percent.width - 32px));
+                            text: root.update-label; color: #b7e7b0; font-size: 14px; font-weight: 600; vertical-alignment: center; overflow: elide; }
+                        amount := Text { x: meter.stacked ? 0px : action.x + action.width + 32px; y: meter.stacked ? 24px : 2px;
+                            width: max(0px, parent.width - self.x - (meter.stacked ? 0px : percent.width + 8px)); height: 22px;
+                            text: root.update-meter.amount; color: #d3dad9; font-size: 14px; vertical-alignment: center; overflow: elide; }
+                        percent := Text { x: parent.width - self.width; y: 2px; width: self.preferred-width; height: 22px;
+                            text: root.update-meter.percent; color: #b7e7b0; font-size: 17px; font-weight: 600; vertical-alignment: center; }
+                        ProgressBar { x: 0px; y: parent.height - 12px; width: parent.width; height: 6px; fill-color: #93d383; background: #ffffff33;
+                            value: root.update-meter.progress; indeterminate: root.update-meter.indeterminate && !root.reduce-motion; }
+                        Ring { id: 7214; radius: 6px; enabled: root.update-enabled; }
+                        meter-hit := TouchTapArea { enabled: root.update-enabled; tapped => { Focus.request(7214, Kind.Button); root.update-clicked(); } }
                     }
                     if root.activity-available: activity-row := Rectangle {
                         private property <bool> stacked: duration.preferred-width + 36px + last-played.preferred-width > self.width;
@@ -539,7 +578,6 @@ export component GameDetailPage inherits Rectangle {
                 }
             }
             Rectangle { height: 30px; background: transparent; }
-            Rectangle { height: 1px; background: Tokens.line; }
             if root.update-status != "": Text {
                 text: root.update-status;
                 color: root.update-tone == "error" ? Tokens.danger : root.update-tone == "ready" ? Tokens.green : Tokens.muted;
@@ -607,12 +645,13 @@ export component GameDetailPage inherits Rectangle {
                     // resizing can change widths before the host updates the model.
                     achievement-row := HorizontalLayout {
                         alignment: start;
-                        spacing: 12px;
-                        for a in root.achievements: AchievementCard {
+                        spacing: 24px;
+                        for a[i] in root.achievements: AchievementCard {
+                            visible: i < root.ach-cols;
                             achievement: a;
-                            backdrop-card: true;
+                            separator: i > 0;
                             compact: true;
-                            width: (content.width - (root.ach-cols - 1) * 12px) / root.ach-cols;
+                            width: (content.width - (root.ach-cols - 1) * 24px) / root.ach-cols;
                         }
                     }
                 }

@@ -236,20 +236,23 @@ pub(crate) fn automatic_prerequisite(game:&Path, context:&crate::core_runtime::C
 #[path = "core_game_compatibility.rs"]
 mod compatibility;
 
+#[cfg(test)]
 pub(crate) fn options(profile: &Path, game: &Value, isolated_runtime:bool) -> Value {
+    probe_options(profile, game, isolated_runtime, || crate::core::snapshot(profile).and_then(|s|launch_options_context(&s,game)))
+}
+pub(crate) fn probe_options(profile: &Path, game: &Value, isolated_runtime:bool,
+    capture: impl FnOnce() -> io::Result<crate::core_runtime::Context>) -> Value {
     let unavailable=|error:io::Error|json!({"vcStatus":"unavailable","vcInstall":false,"vcReason":error.to_string(),
         "cloudSaves":false,"cloudReason":"Manual cloud-save preview is not available.","cloudSync":"runtime-unverified"});
     let (id,path)=match crate::core_play::game_path(profile,game){
         Ok(game)=>game,
         Err(error)=>{let mut result=unavailable(error);result["cloudSync"]="installation-unverified".into();return result;}
     };
-    let checked=crate::core::snapshot(profile).and_then(|snapshot|launch_options_context(&snapshot,game));
+    let checked=capture();
     let elytra=crate::core_elytra::status(&path,checked.as_ref().ok(),isolated_runtime);
     let mut result=match checked {
         Ok(context)=>{
-            let cloud=if isolated_runtime {"isolated-runtime"}else{cloud_status(&context.runtime,||{
-                fs::metadata("/proc/self").is_ok_and(|m|crate::core_account::game_service(m.uid()).is_ok())
-            })};
+            let cloud=if isolated_runtime {"isolated-runtime"}else{shared_cloud_status(&context)};
             let mut result=runtime_options(&context,&path,!isolated_runtime).unwrap_or_else(unavailable);
             result["cloudSync"]=cloud.into();
             result
@@ -261,10 +264,13 @@ pub(crate) fn options(profile: &Path, game: &Value, isolated_runtime:bool) -> Va
     if let Some(observation)=compatibility::installed(profile,game,id,&path) {result["compatibility"]=observation;}
     result
 }
-fn launch_options_context(snapshot:&Value,game:&Value)->io::Result<crate::core_runtime::Context>{
+pub(crate) fn launch_options_context(snapshot:&Value,game:&Value)->io::Result<crate::core_runtime::Context>{
     let root=crate::core_runtime::root_for_game(snapshot,game)?;
     let data=crate::core_game_settings::prefix_root(game,&root)?;
-    crate::core_runtime::capture(&root,Some(&data),game)
+    crate::core_runtime::capture_installed(&root,Some(&data),game)
+}
+pub(crate) fn shared_cloud_status(context:&crate::core_runtime::Context)->&'static str {
+    cloud_status(&context.runtime,||fs::metadata("/proc/self").is_ok_and(|m|crate::core_account::game_service(m.uid()).is_ok()))
 }
 fn cloud_status(runtime:&crate::core_runtime::Resolved,service:impl FnOnce()->bool)->&'static str {
     use crate::core_runtime::CloudContract::*;
