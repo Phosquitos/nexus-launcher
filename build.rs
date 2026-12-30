@@ -12,22 +12,11 @@ use std::{
 
 include!("src/notification_cue_contract.rs");
 
-fn build_notification_cue() {
-    println!("cargo:rustc-check-cfg=cfg(nexus_notification_cue)");
-    println!("cargo:rerun-if-changed=private/audio/notification-017.pcm");
-    println!("cargo:rerun-if-changed=private/audio");
-    let path = PathBuf::from("private/audio/notification-017.pcm");
-    if !path.is_file() {
-        return;
-    }
-    let bytes = std::fs::read(&path).expect("read private notification cue");
-    if !matches(&bytes) {
-        panic!("private notification cue failed the size/hash contract");
-    }
-    let out = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"))
-        .join("notification-017.pcm");
-    std::fs::write(&out, &bytes).expect("write private notification cue to OUT_DIR");
-    println!("cargo:rustc-cfg=nexus_notification_cue");
+fn validate_notification_cue() {
+    let path = "assets/audio/notification-017.pcm";
+    println!("cargo:rerun-if-changed={path}");
+    let bytes = std::fs::read(path).expect("read bundled notification cue");
+    assert!(matches(&bytes), "notification cue size or digest mismatch");
 }
 
 fn build_party_media() {
@@ -122,7 +111,7 @@ fn main() {
         }
     }
     build_party_media();
-    build_notification_cue();
+    validate_notification_cue();
     // Absolute entry: relative imports then resolve against the entry's own
     // directory, which keeps `ui/` and `ui/features/` imports stable no matter
     // where cargo places the generated summary file.
