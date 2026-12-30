@@ -6390,6 +6390,20 @@ fn compiled_action_palette_distinguishes_updates_restart_and_play() {
         pixels
     };
     let count = |area: &[Rgb8Pixel], color: [u8; 3]| area.iter().filter(|p| [p.r, p.g, p.b] == color).count();
+    // Measure the actions themselves: unrelated dark inputs share their fill.
+    let hits = Rc::new(RefCell::new(std::collections::HashMap::new()));
+    let rects = hits.clone();
+    ui.global::<crate::generated::Focus>().on_publish(move |_, id, _, x, y, w, h, _| {
+        rects.borrow_mut().insert(id, (x, y, w, h));
+    });
+    let button_pixels = |pixels: &[Rgb8Pixel], id, color| {
+        let (x, y, w, h) = hits.borrow()[&id];
+        (y as usize..(y + h) as usize).map(|row| {
+            let start = row * 1520 + x as usize;
+            count(&pixels[start..start + w as usize], color)
+        }).sum::<usize>()
+    };
+    let dark_control = [22, 26, 28];
     let accent = [16, 124, 16];
     let top = 62 * 1520;
     c.page = "settings".into();
@@ -6398,7 +6412,9 @@ fn compiled_action_palette_distinguishes_updates_restart_and_play() {
     assert!(ui.get_update_available() && ui.get_settings_update_all_visible());
     assert!(count(&settings[..top], accent) > 3000);
     assert_eq!(count(&settings[top..], accent), 0);
-    assert!(count(&settings[top..], [83, 85, 90]) > 6000);
+    assert!(button_pixels(&settings, 6101, dark_control) > 3000);
+    assert!(button_pixels(&settings, 6122, dark_control) > 3000);
+    assert!(button_pixels(&settings, 6120, dark_control) > 3000);
     assert!(count(&settings[top..], [57, 121, 95]) > 500);
     assert!(count(&settings[top..], [36, 37, 40]) > 500);
     state["componentRestartRequired"] = true.into();
@@ -6414,13 +6430,13 @@ fn compiled_action_palette_distinguishes_updates_restart_and_play() {
     let home = render("play");
     assert!(!ui.get_show_update());
     assert_eq!(ui.get_spotlight_primary_mode(), "play");
-    assert!(count(&home[top..], accent) > 2000);
+    assert!(button_pixels(&home, 1020, accent) > 2000);
     state["gameOperation"] = json!({"gameId":"fixture","status":"running"});
     c.apply_snapshot(&ui, &state);
     let stop = render("stop");
     assert_eq!(ui.get_spotlight_primary_mode(), "stop");
     assert_eq!(count(&stop[top..], accent), 0);
-    assert!(count(&stop[top..], [83, 85, 90]) > 1000);
+    assert!(button_pixels(&stop, 1020, dark_control) > 1000);
 }
 
 #[test]
@@ -6959,9 +6975,9 @@ fn search_header_shares_the_tab_background_without_a_divider() {
             clock.set(clock.get()+Duration::from_millis(32));slint::platform::update_timers_and_animations();
             window.draw_if_needed(|r|{r.render(&mut pixels,W);});
         }
-        // Sample the canvas just inside the left edge, outside the buttons and cards.
-        for y in [16,60,61,62,70] {
-            assert_eq!(pixels[y*W+250],Rgb8Pixel{r:29,g:31,b:36},"{page} header row {y}");
+        // Without artwork the shared backdrop must continue across the 62px seam.
+        for y in 16..=70 {
+            assert_eq!(pixels[y*W+250],Rgb8Pixel{r:16,g:18,b:21},"{page} header row {y}");
         }
     }
 }

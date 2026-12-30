@@ -1026,7 +1026,14 @@ mod tests {
         let dungeon=all.iter().find(|g|g["id"]=="dungeon").unwrap();
         fs::write(profile.path().join(format!("{PREFIX}flight.json")),b"broken unrelated receipt").unwrap();
         let selected=|id|project_selected(profile.path(),&lease,owner,Some(id));
-        assert_eq!(selected("dungeon").unwrap().0,std::slice::from_ref(dungeon));
+        // Only a full inventory can establish that no separate content exists.
+        let mut expected = dungeon.clone();
+        let epoch = receipt_version(&lease, owner, "dungeon").unwrap();
+        assert_eq!(expected.as_object_mut().unwrap().remove("removalIdentity"), Some(json!(epoch)));
+        let (games, downloads) = selected("dungeon").unwrap();
+        assert_eq!(games, [expected]);
+        assert!(downloads.is_empty());
+        assert!(crate::core_play::matches_launch_row(&lease, owner, dungeon, &games[0]));
         assert!(selected("flight").is_err());
         assert!(projection(profile.path(),&lease,owner).is_err());
     }
