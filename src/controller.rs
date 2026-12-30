@@ -202,6 +202,13 @@ mod install_flow_tests {
         assert_eq!(c.detail_install_product(),base);assert_eq!(c.product_access(offer),None);
         c.snapshot.set("downloads",Some(Json::from_value(&json!([{"id":"fixture","productId":base,"status":"queued"}]))));
         assert!(c.detail_install_queued());assert!(!c.can_install_detail());
+        c.snapshot.set("downloads",None);
+        c.snapshot.set("games",Some(Json::from_value(&json!([{"id":"installed-base","storeId":base,"installState":"ready"}]))));
+        c.store_access.insert(offer.into(),rights("other","DE",now+60_000));
+        assert!(!c.bind_catalog_installation());
+        c.store_access.insert(offer.into(),rights("fixture","DE",now+60_000));
+        assert!(c.bind_catalog_installation());
+        assert_eq!(c.detail.id,"installed-base");
     }
     #[test]
     fn metro_bundle_store_option_requires_scoped_core_proof_and_is_not_direct_access() {
@@ -2430,7 +2437,10 @@ impl Controller {
         if method == "store-access" {
             if self.store_access_request.as_deref() != Some(id) { return; }
             self.store_access_request = None;
-            if ok { self.merge_store_access(result); }
+            if ok {
+                self.merge_store_access(result);
+                if self.bind_catalog_installation() { self.refresh_detail_runtime(ui, wire); }
+            }
             else if error.is_some_and(|e|e["retryable"]==true) {
                 let retry=std::time::Instant::now()+std::time::Duration::from_secs(3);
                 for product in &self.store_access_batch { self.store_access_attempts.insert(product.clone(),retry); }
@@ -3667,6 +3677,7 @@ impl Controller {
                 && row.text("gameId") == Some(&self.detail.id) && row.text("kind") == Some("update"))).map(str::to_owned);
         }
         self.snapshot = next;
+        self.bind_catalog_installation();
         if (self.library.page.is_some() || self.library_request.is_some()) &&
             (!self.library_available() || self.library.loaded_identity != self.library_identity()) {
             self.library.page = None;
@@ -5912,23 +5923,35 @@ impl Controller {
         self.library.page.as_ref()?.items("products").iter().find(|product| product.text("productId") == Some(product_id))
     }
 
+    // Installation and current-account subscription evidence can arrive in either order.
+    // Bind once, without reopening the page or redirecting an existing game action.
+    fn bind_catalog_installation(&mut self) -> bool {
+        let detail = &self.detail;
+        if !detail.open || detail.kind != "catalog" || !detail.id.is_empty() || detail.product_id.is_empty() {
+            return false;
+        }
+        let base = self.detail_subscription_base();
+        let Some(game) = self.snapshot.items("games").iter().filter_map(snapshot::GameVm::from_json).find(|game|
+            game.ready() && (game.matches_product(&detail.product_id) || base.is_some_and(|id| game.matches_product(id))))
+        else { return false; };
+        self.detail.id = game.id;
+        true
+    }
+
     fn open_catalog_detail(&mut self, ui: &App, wire: &Wire, product_id: &str) {
         let from_library = self.page == "library";
         if (from_library && self.library_product(product_id).is_none() && self.store_product(product_id).is_none())
             || (!from_library && self.store_product(product_id).is_none()) { return; }
-        let base=(!from_library).then(||self.subscription_base(product_id)).flatten();
-        let installed_id = snapshot::games(&self.snapshot).into_iter().find(|game|
-            game.ready() && (game.matches_product(product_id)||base.is_some_and(|id|game.matches_product(id)))).map(|game| game.id);
         self.detail = DetailState {
             open: true,
             kind: "catalog".into(),
-            id: installed_id.unwrap_or_default(),
             product_id: product_id.to_string(),
             xbox_auto_read: true,
             back_to: if from_library { "library" } else if self.page=="home"{"home"}else { "store" }.into(),
             ..DetailState::default()
         };
         if !from_library { self.store.selected = Some(product_id.to_string()); }
+        self.bind_catalog_installation();
         self.refresh_detail_runtime(ui, wire);
         // Optional panels only request channels the Core actually serves.
         self.detail_load_metadata(ui, wire);
@@ -8950,11 +8973,12 @@ impl Controller {
             }
             PadAction::Options => self.open_focused_menu(ui),
             PadAction::PreviousPage | PadAction::NextPage if self.focus_scope.starts_with("page:") => {
-                let pages = ["home", "library", "store"];
-                let current = pages.iter().position(|page| *page == self.page).unwrap_or(0) as i32;
+                let pages = ["home", "library", "store", "settings", "downloads"];
+                let current = pages.iter().position(|page| *page == self.page)? as i32;
                 let delta = if action == PadAction::NextPage { 1 } else { -1 };
                 let next = pages[((current + delta).rem_euclid(pages.len() as i32)) as usize];
                 self.navigate_live(ui, wire, next);
+                self.land_shoulder_focus(ui);
             }
             PadAction::Social|PadAction::PreviousPage|PadAction::NextPage=>(),
         }

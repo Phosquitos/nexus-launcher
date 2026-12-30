@@ -1935,7 +1935,8 @@ fn paint_detail(ctrl: &mut Controller, ui: &App) {
     ui.set_detail_open(detail.open);
     // Key the viewport to navigation, not to asynchronously refreshed metadata.
     ui.set_detail_view_key(if detail.open {
-        serde_json::json!([detail.kind, detail.id, detail.product_id]).to_string().into()
+        let game_id = if detail.kind == "catalog" { "" } else { detail.id.as_str() };
+        serde_json::json!([detail.kind, game_id, detail.product_id]).to_string().into()
     } else { Default::default() });
     ui.set_achievements_dialog_open(detail.open && detail.achievements_open);
     let cloud=if detail.open&&detail.kind=="game"{ctrl.detail_cloud.for_game(&snapshot,&detail.id)}else{None};
@@ -3409,6 +3410,9 @@ fn paint_overlays(ctrl: &mut Controller, ui: &App) {
             gamescope_label: t.t("ui.run_in_gamescope_58f2d35").into(),
             gamescope_args_label: t.t("ui.gamescope_options_cb81326").into(),
             launch_options_label: t.t("ui.launch_options_5dfe538").into(),
+            launch_options_example: t.t_values("ui.launch_options_example", &[
+                ("command", "PROTON_ENABLE_WAYLAND=1 gamemoderun %command% --launcher-skip"),
+            ]).into(),
             launch_options_help: t.text("NAME=value and wrappers before %command%, game arguments after it.").into(),
             dual_sense: controller_field(DUAL_SENSE, 5310, previous.dual_sense.options),
             dual_shock: controller_field(DUAL_SHOCK_4, 5311, previous.dual_shock.options),

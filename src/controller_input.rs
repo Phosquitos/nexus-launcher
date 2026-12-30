@@ -349,6 +349,13 @@ impl Controller{
     self.focus_moved(ui,tab.focus_id);
     true
   }
+  pub(super) fn land_shoulder_focus(&mut self, ui: &App) {
+      // Keep restored cards. On a fresh page the header may publish before
+      // the sidebar, so reserve the active row before geometry settles.
+      if self.focused == 0 && self.pad_mode && self.focus_scope.starts_with("page:") {
+          self.focus_moved(ui, self.focus_layout.active_sidebar);
+      }
+  }
   pub(super) fn back_to_sidebar(&mut self,ui:&App)->bool {
       if !self.pad_mode || !self.focus_scope.starts_with("page:") || self.detail.open
           || self.focus_layout.region(self.focused)==Region::Sidebar {return false;}

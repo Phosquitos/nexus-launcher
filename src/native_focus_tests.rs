@@ -8145,8 +8145,25 @@ fn store_detail_pad_primary_and_metadata_survive_a_busy_store_read() {
     assert_eq!(ctrl.borrow().detail_gallery(),["fixture://full"]);
     assert!(!ui.get_detail_metadata_loading());
 
-    ctrl.borrow_mut().pad_action(&ui,&wire,PadAction::Back);
+    let view = ui.get_detail_view_key();
+    snapshot["games"] = json!([{"id":"other","storeId":"AAA000000002","installState":"ready"},
+                               {"id":"partial","storeId":PRODUCT,"installState":"staged"}]);
+    for status in ["running", "failed", "cancelled", "completed"] {
+        snapshot["downloads"] = json!([{"id":"job","kind":"install","productId":PRODUCT,"status":status}]);
+        ctrl.borrow_mut().apply_snapshot(&ui,&snapshot);
+        assert_eq!(ui.get_detail_play_mode(),"install");
+        assert!(ctrl.borrow().detail.id.is_empty());
+    }
     snapshot["games"] = json!([{"id":"installed-fixture","storeId":PRODUCT,"title":"Fixture Store game","path":"/inert/game","installState":"ready"}]);
+    ctrl.borrow_mut().apply_snapshot(&ui,&snapshot);
+    assert_eq!(ctrl.borrow().detail.id,"installed-fixture");
+    assert_eq!(ui.get_detail_view_key(),view);
+    assert_eq!(ui.get_detail_play_mode(),"play");
+    assert!(ui.get_detail_play_visible() && ui.get_detail_play_enabled());
+    assert_eq!(ui.get_detail_description(),"Full Store description");
+    assert!(frames.try_recv().is_err(),"Completion must not launch the game");
+
+    ctrl.borrow_mut().pad_action(&ui,&wire,PadAction::Back);
     ctrl.borrow_mut().apply_snapshot(&ui,&snapshot);
     draw(); activate_card(7210); draw();
     assert_eq!(ui.get_detail_play_mode(),"play");

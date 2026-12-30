@@ -603,6 +603,7 @@
   "ui.last_played_63abe4e": "Last played",
   "ui.launch_failed_1755d50": "Launch failed",
   "ui.launch_options_5dfe538": "Launch options",
+  "ui.launch_options_example": "For example: {{command}}",
   "ui.launch_tools_c1a69e7": "Launch tools",
   "ui.launcher_ba8971d": "Launcher {{version}}",
   "ui.launching_game_1f36888": "Launching game",
