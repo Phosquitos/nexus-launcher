@@ -453,7 +453,8 @@ impl Session {
             ));
         }
         if override_runtime.is_some()
-            && crate::game_tools::Options::parse(&game["launchTools"])?.nondefault()
+            && (game["xboxControllerCompatibility"] == true
+                || crate::game_tools::Options::parse(&game["launchTools"])?.nondefault())
         {
             return Err(invalid(
                 "The isolated runner does not accept per-game launch tools.",
@@ -631,8 +632,9 @@ impl Session {
             let overlay = steam
                 .as_ref()
                 .is_some_and(|s| !s.overlay_libraries(&home).is_empty());
-            let mut tools = crate::game_tools::Options::parse(&game["launchTools"])?
-                .capture_with_controller_defaults(&path, overlay, settings)?;
+            let mut options = crate::game_tools::Options::parse(&game["launchTools"])?;
+            language_warnings.extend(options.apply_xbox_compatibility(game, || context.runtime.supports_xinput_steam_xbox()));
+            let mut tools = options.capture_with_controller_defaults(&path, overlay, settings)?;
             battleye_notice = crate::core_battleye::configure(
                 &mut tools, &path, executable, owner,
                 crate::core_battleye::Install {
