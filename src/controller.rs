@@ -1595,6 +1595,11 @@ impl Controller {
         self.saved_management_visible() && SettingsVm::from_json(&self.snapshot).multi_account_enabled
             && AuthVm::from_json(&self.snapshot).saved_accounts_enabled==Some(true)
     }
+    /// Signed in to the Store with account management still closed.
+    pub(crate) fn player_setup_available(&self)->bool {
+        self.saved_management_visible() && !self.saved_management_open() && self.account_sign_in_available()
+            && AuthVm::from_json(&self.snapshot).stored==Some(true)
+    }
     pub(crate) fn saved_management_busy(&self)->bool {
         self.pending_labels.values().any(|label|matches!(label.as_str(),"account-management"|"saved-account-list"|"saved-account-use"|"saved-account-forget"))
     }
@@ -4705,6 +4710,7 @@ impl Controller {
             "settings-player-sign-out" if ready=>self.request_signout(ui,true),
             "settings-player-sign-in" if ready && !self.account_busy()=>{
                 if let Some(args)=self.player_signin_args() {self.begin_signin_browser(ui,args);}
+                else if self.player_setup_available() {self.manage_saved_accounts(ui,wire);}
             }
             "settings-offline-refresh" if ready=>self.check_offline_permissions(ui,wire),
             "settings-offline-toggle" if ready && matches!(value,"true"|"false")=>self.confirm_offline_permissions(ui,value=="true"),

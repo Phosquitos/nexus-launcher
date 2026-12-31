@@ -751,6 +751,8 @@
   "ui.sign_in_player_account_c15aa58": "Sign in player account",
   "ui.sign_out_player_account_013bd34": "Sign out player account",
   "ui.xbox_player_account_021c236": "Xbox player account",
+  "native.choose_player_account": "Choose who plays",
+  "message.game_installed_with_another_store_account": "This game was installed with a different Store account, and the active one has no license for it. In Settings, sign in with the account that owns the game or its subscription as the Store account. You can still play with your own Xbox player.",
   "ui.please_report_nexus_issues_only_in_the_c9de146": "Please report Nexus Launcher issues only in the",
   "ui.preparing_5d1fa38": "Preparing…",
   "ui.preparing_sign_in_cdca952": "Preparing sign-in…",

@@ -731,6 +731,23 @@ mod pad_walk_tests {
     }
 
     #[test]
+    fn player_choice_is_visible_before_account_management_opens() {
+        let mut w = Walk::new(1440, 1000);
+        {
+            let mut c = w.host.controller.borrow_mut();
+            c.implemented.extend(["login", "logout", "saved-accounts", "saved-players", "update-settings", crate::domain::wire::SET_SIGNIN_BROWSER].map(str::to_owned));
+            c.apply_snapshot(&w.ui, &json!({"settings":{"firstRunCompleted":true,"interfaceLanguage":"es"},
+                "credentialStore":{"provider":"portable"},
+                "auth":{"stored":true,"running":false,"username":"store@example.invalid"},"games":[]}));
+            c.navigate(&w.ui, "settings");
+        }
+        w.draw();
+        assert!(w.ui.get_settings_player_card_visible());
+        assert_eq!(w.ui.get_settings_player_login_label(), "Elegir quién juega");
+        w.capture("player-choice");
+    }
+
+    #[test]
     fn pad_walk_repeat_and_surfaces() {
         let mut w = Walk::new(1280, 800);
         let down = || PadFrame {

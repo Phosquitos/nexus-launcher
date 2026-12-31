@@ -9417,14 +9417,17 @@ fn compiled_saved_players_follow_confirmed_management_and_current_roles() {
     let tick = || ctrl.borrow_mut().frame(&ui, &wire);
 
     tick(); draw();
-    assert!(!ui.get_settings_player_card_visible());
+    // The player role stays discoverable while management is closed.
+    assert!(ui.get_settings_player_card_visible());
+    assert_eq!(ui.get_settings_player_login_label(), "Choose who plays");
     assert_eq!(ui.get_settings_account_player_role(), "Xbox player: inert-player-a");
-    assert!(hit(6135).is_none() && hit(6136).is_none() && frames.try_recv().is_err());
+    assert!(hit(6135).is_none() && hit(6136).is_some() && frames.try_recv().is_err());
     click(6137, &mut draw);
     let show = request("update-settings", json!([{"multiAccountEnabled":true}]));
     reply(&show, &open["settings"]);
     tick(); draw();
-    assert!(!ui.get_settings_player_card_visible() && frames.try_recv().is_err());
+    assert_eq!(ui.get_settings_saved_player_names().row_count(), 0);
+    assert!(frames.try_recv().is_err());
     let mut open_with_cached_list = cached.clone();
     open_with_cached_list["settings"]["multiAccountEnabled"] = true.into();
     put(&open_with_cached_list); tick(); tick(); draw();
@@ -9481,7 +9484,7 @@ fn compiled_saved_players_follow_confirmed_management_and_current_roles() {
     let closed = state(false, store_b, b, THIRD, &[b]);
     reply(&hide, &closed["settings"]);
     put(&closed); tick(); tick(); draw();
-    assert!(!ui.get_settings_player_card_visible() && ui.get_settings_saved_player_names().row_count() == 0);
+    assert!(ui.get_settings_player_card_visible() && ui.get_settings_saved_player_names().row_count() == 0);
     assert_eq!(ui.get_settings_account_player_role(), "Xbox player: inert-player-b");
     assert_eq!(ui.get_settings_account_title(), store_b);
 
@@ -9506,10 +9509,13 @@ fn compiled_saved_players_follow_confirmed_management_and_current_roles() {
         assert!(frames.try_recv().is_err());
     }
 
-    for action in ["settings-player-sign-in", "settings-player-sign-out"] {
-        ctrl.borrow_mut().intent(&ui, &wire, "fixture", &crate::domain::connection::Connection::Ready, action, "", "");
-    }
+    let press = |action: &str| ctrl.borrow_mut().intent(&ui, &wire, "fixture", &crate::domain::connection::Connection::Ready, action, "", "");
+    press("settings-player-sign-out");
     assert!(!ui.get_dialog_open() && frames.try_recv().is_err());
+    // Choosing a player first opens account management; it never signs in.
+    press("settings-player-sign-in");
+    request("update-settings", json!([{"multiAccountEnabled":true}]));
+    assert!(!ui.get_dialog_open());
 }
 
 

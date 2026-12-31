@@ -1075,6 +1075,8 @@
   "ui.xbox_friends_and_chat_84d8cb6": "Amigos y chat de Xbox",
   "ui.xbox_has_no_activity_available_for_this_game_1316723": "Xbox no tiene actividad disponible para este juego.",
   "ui.xbox_player_account_021c236": "Cuenta de jugador de Xbox",
+  "native.choose_player_account": "Elegir quién juega",
+  "message.game_installed_with_another_store_account": "Este juego se instaló con otra cuenta de tienda y la que está activa no tiene licencia. En Configuración, inicia sesión como cuenta de tienda con la que tiene el juego o la suscripción. Podrás seguir jugando con tu propio jugador de Xbox.",
   "ui.xbox_profile_picture_f6ca315": "Imagen de perfil de Xbox",
   "ui.xbox_time_played_1e875b7": "Tiempo jugado en Xbox",
   "ui.xodus_backend_a99abd3": "Backend de Xodus",

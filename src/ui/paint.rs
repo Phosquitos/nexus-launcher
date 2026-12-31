@@ -2861,13 +2861,15 @@ fn paint_settings(ctrl: &mut Controller, ui: &App) {
     let players=ctrl.saved_players();
     let player_signout=ctrl.signout_visible(true);
     let player_signin=ctrl.player_signin_args().is_some();
-    ui.set_settings_player_card_visible(player_signout || player_signin || ctrl.saved_player_management());
+    // Keep the player role discoverable while account management is closed.
+    let player_setup=ctrl.player_setup_available();
+    ui.set_settings_player_card_visible(player_signout || player_signin || player_setup || ctrl.saved_player_management());
     ui.set_settings_player_logout_visible(player_signout);
     ui.set_settings_player_logout_enabled(ctrl.signout_enabled(true));
     ui.set_settings_player_logout_busy(ctrl.signout_pending(true));
-    ui.set_settings_player_login_visible(player_signin);
-    ui.set_settings_player_login_enabled(player_signin&&!account_busy);
-    ui.set_settings_player_login_label(t.t("ui.sign_in_bfd402b").into());
+    ui.set_settings_player_login_visible(player_signin||player_setup);
+    ui.set_settings_player_login_enabled((player_signin||player_setup)&&!account_busy);
+    ui.set_settings_player_login_label(t.t(if player_setup {"native.choose_player_account"} else {"ui.sign_in_bfd402b"}).into());
     ui.set_settings_saved_player_actions_enabled(!account_busy);
     ui.set_settings_saved_player_use_allowed(ctrl.implemented(crate::core_saved_players::USE));
     ui.set_settings_saved_player_forget_allowed(ctrl.implemented(crate::core_saved_players::FORGET));

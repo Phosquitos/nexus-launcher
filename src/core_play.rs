@@ -336,6 +336,9 @@ impl ExitProbe {
     }
 }
 
+// Names no account: this text can reach diagnostic exports.
+const OTHER_STORE_ACCOUNT: &str = "This game was installed with a different Store account, and the active one has no license for it. In Settings, sign in with the account that owns the game or its subscription as the Store account. You can still play with your own Xbox player.";
+
 pub(crate) struct Session {
     pub id: String,
     child: Scope,
@@ -365,6 +368,8 @@ pub(crate) struct Session {
     achievements: Option<(u32, InviteOwner)>,
     invite_unavailable: &'static str,
     offline:bool,
+    /// The game was installed with a Store account other than the active one.
+    other_store_account: bool,
 }
 
 pub(crate) enum InviteOutcomeState {
@@ -929,6 +934,8 @@ impl Session {
             achievements: achievement_title.zip(InviteOwner::from_auth(&auth)),
             invite_unavailable,
             offline,
+            other_store_account: crate::core_saved_accounts::license_account(&game["licenseAccount"])
+                .is_some_and(|owner| auth["username"].as_str() != Some(owner)),
         })
     }
 
@@ -1078,7 +1085,11 @@ impl Session {
             terminal["phase"] = if warning { "Cloud saves need attention." } else { "The game session has finished." }.into();
         } else {
             let guidance = if let Some(failure) = self.diagnostics.license.failure() {
-                failure.to_string()
+                if self.other_store_account && failure == crate::core_content_license::Failure::NotEntitled {
+                    OTHER_STORE_ACCOUNT.to_owned()
+                } else {
+                    failure.to_string()
+                }
             } else if self.diagnostics.diagnostics.preparation_failed {
                 "Cloud save preparation failed before the game started. Local files were kept.".to_owned()
             } else if warning {
@@ -1399,7 +1410,8 @@ pub(crate) mod session_tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
-    pub(crate) fn fixture_license_terminal(status:u8,lines:&str)->Value {
+    pub(crate) fn fixture_license_terminal(status:u8,lines:&str)->Value {license_terminal(status,lines,false)}
+    fn license_terminal(status:u8,lines:&str,other_store_account:bool)->Value {
         let slot=tempfile::Builder::new().prefix("license-terminal-").tempdir_in(crate::core::profiles_root()).unwrap();
         let runner=tempfile::tempdir_in(slot.path()).unwrap();
         let log_path=runner.path().join("sdk.log");let log=File::create(&log_path).unwrap();
@@ -1411,7 +1423,7 @@ pub(crate) mod session_tests {
             _runner_dir:runner,_lease:File::open(slot.path()).unwrap(),transfer_scope:None,_prefix:None,_runtime_lease:None,_steamrt:None,next_exit_check:Instant::now(),
             settled:false,cloud:None,cloud_session:false,display_inhibit:None,diagnostics:crate::core_cloud_diagnostics::Log::new(File::open(&log_path).unwrap()),
             exit_probe:None,finalizing:false,last_log_scan:Instant::now(),request_id:Some("fixture-request".into()),language_warnings:vec![],
-            invitation:None,achievements:None,invite_unavailable:"unsupported-runtime",offline:false,
+            invitation:None,achievements:None,invite_unavailable:"unsupported-runtime",offline:false,other_store_account,
         };
         let deadline=Instant::now()+Duration::from_secs(5);
         let exit=loop {
@@ -1439,7 +1451,7 @@ pub(crate) mod session_tests {
             _runner_dir:runner,_lease:File::open(slot.path()).unwrap(),transfer_scope:None,_prefix:None,_runtime_lease:None,_steamrt:None,next_exit_check:Instant::now(),
             settled:false,cloud:None,cloud_session:false,display_inhibit:None,diagnostics:crate::core_cloud_diagnostics::Log::new(log),
             exit_probe:None,finalizing:false,last_log_scan:Instant::now(),request_id:None,language_warnings:vec![],
-            invitation:None,achievements:Some((42,InviteOwner::from_auth(&auth).unwrap())),invite_unavailable:"unsupported-runtime",offline:false,
+            invitation:None,achievements:Some((42,InviteOwner::from_auth(&auth).unwrap())),invite_unavailable:"unsupported-runtime",offline:false,other_store_account:false,
         };
         let id=session.operation_id().unwrap().to_owned();
         assert_eq!(session.projection()["achievementNotices"],true);
@@ -1472,7 +1484,7 @@ pub(crate) mod session_tests {
             _runner_dir:runner,_lease:File::open(slot.path()).unwrap(),transfer_scope:None,_prefix:None,_runtime_lease:None,_steamrt:None,next_exit_check:Instant::now(),
             settled:false,cloud:None,cloud_session:false,display_inhibit:None,diagnostics:crate::core_cloud_diagnostics::Log::new(File::open(&log_path).unwrap()),
             exit_probe:None,finalizing:false,last_log_scan:Instant::now(),request_id:None,language_warnings:vec![],
-            invitation:None,achievements:None,invite_unavailable:"unsupported-runtime",offline:false,
+            invitation:None,achievements:None,invite_unavailable:"unsupported-runtime",offline:false,other_store_account:false,
         };
         assert!(session.display_inhibit.is_none());
         let portal=Portal::start(Reply::Direct);
@@ -1492,6 +1504,16 @@ pub(crate) mod session_tests {
         assert_eq!(session.projection()["status"],"finalizing");
         assert!(session.poll().unwrap().unwrap().success());
         session.inhibit_display_with(||panic!("Never reacquire after game exit"));
+    }
+
+    #[test]
+    fn missing_license_names_the_other_store_account_only_when_it_applies() {
+        let denied="NEXUS_CONTENT_LICENSE_DIAGNOSTIC_V1 content-not-entitled 200\n";
+        assert_eq!(license_terminal(1,denied,true)["error"],OTHER_STORE_ACCOUNT);
+        assert_ne!(license_terminal(1,denied,false)["error"],OTHER_STORE_ACCOUNT);
+        let server="NEXUS_CONTENT_LICENSE_DIAGNOSTIC_V1 content-http 501\n";
+        assert_ne!(license_terminal(1,server,true)["error"],OTHER_STORE_ACCOUNT);
+        assert_ne!(crate::i18n::Lang::new("es").text(OTHER_STORE_ACCOUNT),OTHER_STORE_ACCOUNT);
     }
 
     #[test]
@@ -1581,7 +1603,7 @@ pub(crate) mod session_tests {
             invitation: None,
             achievements: None,
             invite_unavailable: "unsupported-runtime",
-            offline:false,
+            offline:false,other_store_account:false,
         }
     }
 
