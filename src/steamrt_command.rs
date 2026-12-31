@@ -360,7 +360,10 @@ pub(super) fn configure(
         .env_remove("LD_AUDIT")
         .env_remove("STEAM_RUNTIME")
         .env("PRESSURE_VESSEL_VARIABLE_DIR", base.join("var"));
-    if let Ok(tools) = std::env::join_paths([root]) {
+    // Outside HOME, pressure-vessel exports the release but not its sibling
+    // alias. Rebased Wine links (including umu.exe) need both spellings.
+    let alias = crate::core_runtime_import::prefix_files_alias(root);
+    if let Ok(tools) = std::env::join_paths(std::iter::once(root).chain(alias.as_deref())) {
         command.env("STEAM_COMPAT_TOOL_PATHS", tools);
     } else {
         // Valve also accepts the corresponding non-list form.

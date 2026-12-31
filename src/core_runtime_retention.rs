@@ -201,6 +201,19 @@ pub(crate) fn managed_runtime_root(runtime: &Path) -> Option<&Path> {
     Some(root)
 }
 
+/// Only expose the alias used by this captured build. Unlike current_files,
+/// container setup (including Stop) must never create or redirect a link.
+pub(crate) fn prefix_files_alias(runtime: &Path) -> Option<PathBuf> {
+    managed_runtime_root(runtime)?;
+    let family = Dir::capture(runtime.parent()?.parent()?).ok()?;
+    let (id, pinned) = read_alias(&family).ok()??;
+    if pinned || runtime.file_name()? != OsStr::new(&id) {
+        return None;
+    }
+    checked_alias_files(&family, &id).ok()?;
+    Some(family.path.join(SHARED))
+}
+
 pub(crate) fn current_files(runtime: &Path) -> io::Result<Option<PathBuf>> {
     let Some(root) = managed_runtime_root(runtime) else {
         return Ok(None);
