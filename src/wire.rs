@@ -202,6 +202,10 @@ pub fn spawn_core(profile: &Path) -> Result<(Arc<Wire>, Child), WireError> {
     command.env(crate::i18n::CORE_SYSTEM_LANGUAGE, crate::i18n::resolve_local(None));
     crate::core_play::forward_configuration(&mut command);
     crate::core_login::forward_display(&mut command);
+    // The core starts the selected browser with a clean environment.
+    if std::env::var("XDG_SESSION_TYPE").as_deref() == Ok("wayland") {
+        command.env("XDG_SESSION_TYPE", "wayland");
+    }
     crate::app_paths::forward_core(&mut command);
     crate::core::forward_trash_home(&mut command);
     let mut child = command.spawn().map_err(|error| WireError::Io(error.to_string()))?;
