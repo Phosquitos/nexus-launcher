@@ -172,6 +172,11 @@ const CLOUD_SAVE_LOADERS: [&str; 2] = [
 impl Resolved {
     pub(crate) fn supports_game_invites(&self) -> bool {self.supports_xgame_runtime_feature("xgame-invitations-v1")}
     pub(crate) fn supports_offline_identity(&self) -> bool {self.supports_xgame_runtime_feature("xuser-offline-identity-v2")}
+    pub(crate) fn supports_xinput_steam_xbox(&self) -> bool {
+        !self.legacy && self.xgame_contract_metadata().is_ok_and(|(_, metadata)| {
+            metadata["features"].as_array().is_some_and(|f| f.iter().any(|v| v == "xinput-steam-xbox-v1"))
+        })
+    }
     /// Validate both save SDKs and the Wine loaders that prohibit fallback to
     /// a different SDK when a game opts out of cloud saves.
     pub(crate) fn supports_cloud_save_disable(&self) -> bool {
@@ -300,6 +305,17 @@ mod invite_tests {
         assert!(!write(&[]).supports_game_invites());
         assert!(!write(&[]).supports_offline_identity());
         assert!(!write(&[]).supports_cloud_save_disable());
+        assert!(!write(&[]).supports_xinput_steam_xbox());
+        let mut xbox = write(&["xinput-steam-xbox-v1"]);
+        for family in ["nexus", "nexus-cachyos"] {
+            xbox.family = family.into();
+            assert!(xbox.supports_xinput_steam_xbox());
+        }
+        xbox.legacy = true;
+        assert!(!xbox.supports_xinput_steam_xbox());
+        xbox.legacy = false;
+        fs::write(root.join(patch), br#"{"features":["xinput-steam-xbox-v1"],"edited":true}"#).unwrap();
+        assert!(!xbox.supports_xinput_steam_xbox());
     }
 
     #[test]

@@ -228,7 +228,7 @@ mod install_flow_tests {
     #[test]
     fn desktop_game_choices_share_pad_values_and_reject_headers_unknown_or_busy_selection(){
         let mut ctrl=Controller::new(Lang::new("en"));
-        ctrl.game_settings=Some(GameSettingsDraft{title:"Fixture".into(),locale:"sr-Latn-RS".into(),runtime:"default".into(),runtime_at_open:"default".into(),cloud_saves_disabled:false,cloud_saves_disabled_at_open:false,launch_tools:Default::default(),tools_at_open:Default::default(),package_locales:vec!["cs-CZ".into()],locale_request:None,save_request:None});
+        ctrl.game_settings=Some(GameSettingsDraft{title:"Fixture".into(),locale:"sr-Latn-RS".into(),runtime:"default".into(),runtime_at_open:"default".into(),cloud_saves_disabled:false,cloud_saves_disabled_at_open:false,xbox_compatibility:false,xbox_at_open:false,launch_tools:Default::default(),tools_at_open:Default::default(),package_locales:vec!["cs-CZ".into()],locale_request:None,save_request:None});
         let locale=ctrl.game_locale_options();let system=locale.iter().find(|(key,_,_)|key.is_empty()).unwrap();
         assert_eq!(ctrl.game_setting_key_for_label("game-locale",&system.1),Some(String::new()));
         let custom=locale.iter().find(|(key,_,_)|key=="sr-Latn-RS").unwrap();assert!(custom.2);
@@ -246,6 +246,7 @@ mod install_flow_tests {
         ctrl.game_settings = Some(GameSettingsDraft {
             title: "Fixture".into(), locale: String::new(), runtime: "nexus".into(), runtime_at_open: "nexus".into(),
             cloud_saves_disabled: false, cloud_saves_disabled_at_open: false, launch_tools: Default::default(),
+            xbox_compatibility: false, xbox_at_open: false,
             tools_at_open: Default::default(), package_locales: vec![], locale_request: None, save_request: None,
         });
         for (id, label) in [
@@ -702,6 +703,8 @@ pub struct GameSettingsDraft {
     runtime_at_open: String,
     pub cloud_saves_disabled:bool,
     cloud_saves_disabled_at_open:bool,
+    pub xbox_compatibility: bool,
+    xbox_at_open: bool,
     pub launch_tools: LaunchToolsDraft,
     tools_at_open: LaunchToolsDraft,
     pub package_locales: Vec<String>,
@@ -4369,6 +4372,7 @@ impl Controller {
                     match target {
                         "title" => draft.title = value.to_owned(),
                         "cloud-saves-disabled" if matches!(value,"true"|"false")=>draft.cloud_saves_disabled=value=="true",
+                        "xbox-compatibility" if matches!(value, "true" | "false") => draft.xbox_compatibility = value == "true",
                         "mango-hud" => draft.launch_tools.mango_hud = value == "true",
                         "gamescope" => draft.launch_tools.gamescope = value == "true",
                         "gamescope-args" => draft.launch_tools.gamescope_args = value.to_owned(),
@@ -6215,7 +6219,7 @@ impl Controller {
         let runtime = self.snapshot.child("runtime");
         let backend = self.snapshot.child("backend");
         let auth = self.snapshot.child("auth");
-        ["id", "path", "storeId", "installState", "importIdentity", "installedVersion", "packageName", "executable", "runtime", "runtimePrefixes", "runtimePrefixIdentity", "runtimePrefixDataRoot", "runtimeBuild", "runtimeSeparatePrefix", "importedRuntimeContext", "launchTools", "locale", "licenseAccount", "cloudSavesDisabled"]
+        ["id", "path", "storeId", "installState", "importIdentity", "installedVersion", "packageName", "executable", "runtime", "runtimePrefixes", "runtimePrefixIdentity", "runtimePrefixDataRoot", "runtimeBuild", "runtimeSeparatePrefix", "importedRuntimeContext", "launchTools", "locale", "licenseAccount", "cloudSavesDisabled", "xboxControllerCompatibility"]
             .into_iter().map(|key| game.and_then(|v| v.child(key)).cloned())
             .chain(["runtimeRoot", "defaultRuntimeRoot", "winePath", "market", crate::game_tools::DUAL_SENSE, crate::game_tools::DUAL_SHOCK_4].into_iter().map(|key| settings.and_then(|v| v.child(key)).cloned()))
             .chain(["stored", "username", "player", "running"].into_iter().map(|key| auth.and_then(|v| v.child(key)).cloned()))
@@ -7731,6 +7735,7 @@ impl Controller {
         let runtime = game.text("runtime").unwrap_or("default").to_owned();
         let launch_tools = LaunchToolsDraft::from_game(game);
         let cloud_saves_disabled=game.flag("cloudSavesDisabled")==Some(true);
+        let xbox_compatibility = game.flag("xboxControllerCompatibility") == Some(true);
         self.dialog = Some(DialogState {
             kind: "game-settings".into(), target: id.to_owned(), title: self.lang.t("ui.game_settings_fece860"),
             detail: String::new(), cancel: self.lang.t("ui.cancel_19766ed"),
@@ -7740,6 +7745,7 @@ impl Controller {
         self.game_settings = Some(GameSettingsDraft {
             title, locale, runtime_at_open: runtime.clone(), runtime,
             cloud_saves_disabled,cloud_saves_disabled_at_open:cloud_saves_disabled,
+            xbox_compatibility, xbox_at_open: xbox_compatibility,
             tools_at_open: launch_tools.clone(), launch_tools,
             package_locales: Vec::new(), locale_request, save_request: None,
         });
@@ -8367,6 +8373,9 @@ impl Controller {
                 }
                 if draft.launch_tools != draft.tools_at_open {
                     patch["launchTools"] = draft.launch_tools.patch();
+                }
+                if draft.xbox_compatibility != draft.xbox_at_open {
+                    patch["xboxControllerCompatibility"] = draft.xbox_compatibility.into();
                 }
                 if draft.cloud_saves_disabled!=draft.cloud_saves_disabled_at_open {
                     patch["cloudSavesDisabled"]=draft.cloud_saves_disabled.into();

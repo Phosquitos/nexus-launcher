@@ -3447,6 +3447,14 @@ fn paint_overlays(ctrl: &mut Controller, ui: &App) {
                 ("command", "PROTON_ENABLE_WAYLAND=1 gamemoderun %command% --launcher-skip"),
             ]).into(),
             launch_options_help: t.text("NAME=value and wrappers before %command%, game arguments after it.").into(),
+            xbox_label: t.t("controllers.xbox_compatibility").into(),
+            xbox_help: t.t("controllers.xbox_help").into(),
+            xbox_compatibility: draft.xbox_compatibility,
+            xbox_notice: if draft.xbox_compatibility && !tools.launch_options.is_empty()
+                && crate::game_tools::Options::parse(&serde_json::json!({"launchOptions":tools.launch_options}))
+                    .is_ok_and(|options| options.manual_controller_id()) {
+                t.t("controllers.xbox_manual").into()
+            } else { Default::default() },
             dual_sense: controller_field(DUAL_SENSE, 5310, previous.dual_sense.options),
             dual_shock: controller_field(DUAL_SHOCK_4, 5311, previous.dual_shock.options),
             mango_hud: tools.mango_hud, gamescope: tools.gamescope,
