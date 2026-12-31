@@ -108,6 +108,7 @@ pub enum PadCapability {
 
 pub struct Pad {
     path: String,
+    generation: Option<String>,
     device: Device,
     sample: Sample,
 }
@@ -153,6 +154,22 @@ impl Pads {
 
     pub fn len(&self) -> usize {
         self.pads.len()
+    }
+
+    pub(crate) fn desktop_pad(&self) -> Option<(&str,&str)> {
+        let [pad] = self.pads.as_slice() else { return None; };
+        let id=pad.device.input_id();
+        let keys=pad.device.supported_keys()?;
+        if (id.vendor(),id.product())==(0x28de,0x11ff) || !keys.contains(KeyCode::BTN_SELECT) || !keys.contains(KeyCode::BTN_START) {return None;}
+        Some((&pad.path,pad.generation.as_deref()?))
+    }
+    pub(crate) fn steam_pad(&self) -> Option<(&str,&str)> {
+        let mut candidates = self.pads.iter().filter(|pad| {
+            let id = pad.device.input_id();
+            (id.vendor(), id.product()) == (0x28de, 0x11ff)
+        });
+        let pad = candidates.next()?;
+        candidates.next().is_none().then_some((pad.path.as_str(),pad.generation.as_deref()?))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -217,6 +234,9 @@ impl Pads {
                 eprintln!("[nexus-pad] cannot set non-blocking on {}", path.display());
                 continue;
             }
+            // Match the opened evdev node, not an event number reused after hotplug.
+            use std::os::unix::fs::MetadataExt;
+            let generation=file.metadata().ok().map(|m|format!("{:016x}{:016x}",m.rdev(),m.ino()));
             let Ok(device) = Device::try_from(file) else {
                 continue;
             };
@@ -265,6 +285,7 @@ impl Pads {
             );
             self.pads.push(Pad {
                 path: key,
+                generation,
                 device,
                 sample,
             });

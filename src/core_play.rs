@@ -36,6 +36,11 @@ const KEYS: [&str; 6] = [
 ];
 
 pub(crate) fn forward_configuration(command: &mut Command) {
+    if crate::deck_guide::desktop() {
+        command.env("XDG_SESSION_TYPE", "wayland").env("XDG_CURRENT_DESKTOP", "KDE");
+    } else if crate::deck_guide::gamescope() {
+        command.env("NEXUS_RUST_GAMESCOPE_GUIDE", "1");
+    }
     crate::steam_context::forward(command);
     crate::game_tools::forward(command);
     crate::game_locale::forward(command);
@@ -640,7 +645,24 @@ impl Session {
             check()?;
             let locale =
                 crate::game_locale::Captured::capture(game["locale"].as_str().unwrap_or(""))?;
-            let mut prefix_display = display.clone();
+            // The first prefix helper can create the persistent Wine service.
+            // Use one operation identity from bootstrap through the actual game.
+            let mut helper_display=display.clone();
+            let managed = !context.runtime.legacy
+                && matches!(context.runtime.family.as_str(), "nexus" | "nexus-cachyos");
+            let guide_enabled = if steam.is_some() {
+                std::env::var_os("NEXUS_RUST_GAMESCOPE_GUIDE").is_some()
+                    && tools.environment.get("PROTON_NO_STEAMINPUT").map(String::as_str) != Some("1")
+                    && crate::platform::guide_shortcut::deck_preference(profile).ok().flatten() == Some(true)
+            } else {
+                crate::deck_guide::desktop()
+            };
+            // Old Wine builds do not reply to the handshake and keep normal input.
+            let guide_session = (managed && guide_enabled).then(crate::deck_guide::session).and_then(Result::ok);
+            if let Some(id) = &guide_session {
+                helper_display.push((crate::deck_guide::session_key(steam.is_some()), OsString::from(id)));
+            }
+            let mut prefix_display = helper_display.clone();
             prefix_display.extend(
                 locale
                     .inherited_environment()
@@ -675,14 +697,15 @@ impl Session {
             )?;
             plan.writer_lease=Some(prepared._prefix_lease.clone());
             plan.prefix_log=Some(std::sync::Arc::new(bootstrap_log));
-            crate::core_vc_runtime::automatic_after_prepare(vc_required,context,&plan,&display,offline,download.is_some(),cancel,prerequisite_progress).inspect_err(retain_prefix)?;
+            crate::core_vc_runtime::automatic_after_prepare(vc_required,context,&plan,&helper_display,offline,download.is_some(),cancel,prerequisite_progress).inspect_err(retain_prefix)?;
             check()?;
-            crate::core_elytra::after_prepare(elytra,&plan,runner_dir.path(),&display,download.is_some(),cancel,prerequisite_progress).inspect_err(retain_prefix)?;
+            crate::core_elytra::after_prepare(elytra,&plan,runner_dir.path(),&helper_display,download.is_some(),cancel,prerequisite_progress).inspect_err(retain_prefix)?;
             check()?;
+            plan.guide_session = guide_session;
             plan.steam = steam;
             plan.tools = Some(tools);
             language_warnings.extend(crate::game_locale::sync_prefix(
-                &plan, &locale, &display, cancel,
+                &plan, &locale, &helper_display, cancel,
             ).inspect_err(retain_prefix)?);
             plan.prefix_log=None;
             check()?;
@@ -1039,7 +1062,8 @@ impl Session {
     }
     pub(crate) fn projection(&self) -> Value {
         let (live, previews) = self.invitation.as_ref().map(|(_, bridge)| bridge.invite_views()).unwrap_or_default();
-        json!({"id":self.operation_id(),"requestId":self.request_id,"steamGameId":self.runtime.shared.as_ref().and_then(|(plan,_)|plan.steam.as_ref().map(|steam|steam.game_id())),"gameId":self.id,"kind":"launch","guideProcess":self.guide_process.filter(|_|!self.finalizing&&!self.settled).map(crate::guide_process::GuideProcess::value),"status":if self.finalizing{"finalizing"}else{"running"},"phase":if self.finalizing {if self.offline {"Finishing the offline game session..."} else {"Finishing the game session and cloud service..."}}
+        let deck = self.runtime.shared.as_ref().and_then(|(plan,_)| plan.guide_session.as_deref());
+        json!({"guideSession":deck,"id":self.operation_id(),"requestId":self.request_id,"steamGameId":self.runtime.shared.as_ref().and_then(|(plan,_)|plan.steam.as_ref().map(|steam|steam.game_id())),"gameId":self.id,"kind":"launch","guideProcess":self.guide_process.filter(|_|!self.finalizing&&!self.settled).map(crate::guide_process::GuideProcess::value),"status":if self.finalizing{"finalizing"}else{"running"},"phase":if self.finalizing {if self.offline {"Finishing the offline game session..."} else {"Finishing the game session and cloud service..."}}
             else if self.evidence_lost() {crate::steamrt::LOST}
             else if matches!(self.exit_probe, Some(ExitProbe::Failed)) {crate::steamrt::WAIT_FAILED}
             else if self.offline {"Running with offline license checks."} else {"Game session is active."},"offline":self.offline,"achievementNotices":self.can_show_achievements(),"runtimeRoot":self.runtime.path,"compatibilityDataPath":self.compat,"cloudSaveWarning":self.warning(),"cloudSaveWarningKind":self.diagnostics.diagnostics.status(),"cloudSaveReason":self.diagnostics.diagnostics.reason(),"cloudSaveErrorCode":self.diagnostics.diagnostics.error_code(),"cloudSession":self.cloud_session,"languageWarning":self.language_warning(),"inviteState":self.invite_state(),"inviteInboxTitle":self.invitation.as_ref().and_then(|(_,bridge)|bridge.inbox_title()),"incomingInvites":live,"invitePreviews":previews,"invitePickerRequests":self.invitation.as_ref().map_or_else(Vec::new,|(_,bridge)|bridge.picker_requests())})

@@ -1,4 +1,8 @@
 {
+  "guide.deck_setup": "Open Nexus Overlay by holding View + Menu (Back + Start) together for half a second, then release. This reserves the pair and may delay either button by 0.1 s. Change this in Controllers & Overlay.",
+  "guide.deck_chord": "View + Menu / Back + Start",
+  "guide.deck_runtime": "From the next launch, requires a compatible Nexus runtime and one Steam virtual gamepad.",
+  "guide.deck_unavailable": "Nexus Overlay is currently unavailable in Gaming Mode. Play is unaffected.",
   "message.game_session_error": "The game session ended with an error.",
   "message.cloud_preparation_failed": "Cloud save preparation failed before the game started. Local files were kept.",
   "message.steamrt_prefix_lost": "Nexus could not confirm that the Wine prefix preparation processes exited. Close any remaining preparation processes, then fully quit and reopen Nexus.",

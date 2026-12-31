@@ -106,6 +106,7 @@ mod steam_context;
 mod process_signals;
 mod native_instance;
 mod guide_process;
+mod deck_guide;
 mod native_overlay;
 mod game_tools;
 mod game_locale;

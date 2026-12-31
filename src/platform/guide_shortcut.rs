@@ -251,6 +251,9 @@ impl Drop for Worker {
 
 #[derive(Default)]
 pub(crate) struct Shortcut {
+    pub(crate) gaming: bool,
+    pub(crate) deck: Option<bool>,
+    pub(crate) deck_save_failed: bool,
     profile: Option<PathBuf>,
     restore: bool,
     opted_in: bool,
@@ -267,7 +270,12 @@ pub(crate) struct Shortcut {
 }
 impl Shortcut {
     pub(crate) fn set_primary_profile(&mut self, profile: &Path) {
+        self.load_profile(profile, crate::deck_guide::gamescope());
+    }
+    fn load_profile(&mut self, profile: &Path, gaming: bool) {
         self.profile = Some(profile.to_owned());
+        self.gaming = gaming;
+        self.deck = if gaming { deck_preference(profile).unwrap_or(Some(false)) } else { None };
         let saved = preference(profile).unwrap_or_default();
         self.opted_in = saved.0;
         self.preferred = saved.1;
@@ -336,6 +344,14 @@ impl Shortcut {
                 .as_ref()
                 .is_some_and(|path| write_side(path, side).is_err());
         }
+    }
+    pub(crate) fn deck_enabled(&self) -> bool {
+        self.gaming && self.deck == Some(true)
+    }
+    pub(crate) fn set_deck(&mut self, enabled: bool) {
+        if !self.gaming {return;}
+        self.deck_save_failed = self.profile.as_ref().is_none_or(|p| save_deck(p, enabled).is_err());
+        if !self.deck_save_failed { self.deck = Some(enabled); }
     }
     pub(crate) fn can_record(&self) -> bool {
         !self.desktop_editor && (matches!(self.status, Status::Active(_))
@@ -502,6 +518,25 @@ fn save_preference(profile: &Path, enabled: bool, preferred: Option<&str>) -> io
     dir.sync_all()
 }
 
+const DECK_PREF: &str = "guide-gamepad-v1";
+pub(crate) fn deck_preference(profile:&Path) -> io::Result<Option<bool>> {
+    let owner = fs::metadata("/proc/self")?.uid();
+    let dir = crate::core::profile_directory(profile, owner)?;
+    let Some(file)=checked_preference(&dir,owner,DECK_PREF)? else {return Ok(None)};
+    let mut bytes=Vec::new();file.take(4).read_to_end(&mut bytes)?;
+    Ok(Some(bytes==b"1\n"))
+}
+fn save_deck(profile:&Path,enabled:bool)->io::Result<()> {
+    let owner=fs::metadata("/proc/self")?.uid();
+    let dir=crate::core::profile_directory(profile,owner)?;
+    checked_preference(&dir,owner,DECK_PREF)?;
+    let root=crate::core::beneath(&dir);
+    let mut file=tempfile::NamedTempFile::new_in(&root)?;
+    file.write_all(if enabled {b"1\n"} else {b"0\n"})?;
+    file.as_file().sync_all()?;
+    file.persist(root.join(DECK_PREF)).map_err(|e|e.error)?;
+    dir.sync_all()
+}
 fn read_side(profile: &Path) -> io::Result<Side> {
     let owner = fs::metadata("/proc/self")?.uid();
     let dir = crate::core::profile_directory(profile, owner)?;
@@ -1113,6 +1148,39 @@ mod tests {
         assert!(!key.signal("owned", "owned", ID, true));
         assert!(!key.signal("owned", "owned", ID, false));
         assert!(key.signal("owned", "owned", ID, true));
+    }
+
+    #[test]
+    fn deck_preference_is_separate_and_rejects_redirects() {
+        let temp = tempfile::tempdir_in(crate::core::profiles_root()).unwrap();
+        let profile = temp.path().join("service");
+        fs::create_dir(&profile).unwrap();
+        save_preference(&profile,true,Some("Alt+H")).unwrap();
+        assert_eq!(deck_preference(&profile).unwrap(),None);
+        save_deck(&profile,true).unwrap();
+        assert_eq!(deck_preference(&profile).unwrap(),Some(true));
+        save_deck(&profile,false).unwrap();
+        assert_eq!(deck_preference(&profile).unwrap(),Some(false));
+        assert_eq!(preference(&profile).unwrap(),(true,Some("Alt+H".into())));
+        let mut shortcut = Shortcut::default();
+        shortcut.load_profile(&profile, true);
+        assert!(shortcut.enabled() && shortcut.restore && !shortcut.deck_enabled());
+        assert_eq!(shortcut.preferred.as_deref(), Some("Alt+H"));
+        shortcut.set_deck(true);
+        assert!(shortcut.enabled() && shortcut.restore && shortcut.deck_enabled());
+        shortcut.toggle(String::new()); // Disable keyboard only, without starting a worker.
+        let mut restored = Shortcut::default();
+        restored.load_profile(&profile, true);
+        assert!(!restored.enabled() && !restored.restore && restored.deck_enabled());
+        restored.set_deck(false);
+        assert!(!restored.enabled() && !restored.deck_enabled());
+        save_preference(&profile,true,Some("Alt+H")).unwrap();
+        let other=temp.path().join("other");
+        fs::create_dir(&other).unwrap();
+        std::os::unix::fs::symlink(profile.join(PREF),other.join(DECK_PREF)).unwrap();
+        assert!(deck_preference(&other).is_err());
+        assert!(save_deck(&other,true).is_err());
+        assert_eq!(preference(&profile).unwrap(),(true,Some("Alt+H".into())));
     }
 
     #[test]

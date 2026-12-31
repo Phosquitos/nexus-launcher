@@ -331,6 +331,8 @@ pub struct Controller {
     guide: Option<overlay_controller::Guide>,
     guide_problem: Option<overlay_controller::GuideProblem>,
     pub(crate) guide_shortcut: crate::platform::guide_shortcut::Shortcut,
+    pub(crate) deck: crate::deck_guide::Link,
+    pub(crate) deck_focus: crate::deck_guide::Foreground,
     pub(crate) guide_display: crate::native_overlay::DisplayProbe,
     game_notices: overlay_controller::GameNotices,
     party_notices: party_notice_controller::PartyNotices,
@@ -1039,6 +1041,8 @@ impl Controller {
             guide: None,
             guide_problem: None,
             guide_shortcut: Default::default(),
+            deck: Default::default(),
+            deck_focus: Default::default(),
             guide_display: Default::default(),
             game_notices: Default::default(),
             party_notices: Default::default(),
@@ -4315,6 +4319,13 @@ impl Controller {
                         self.toast(ui,"error",&self.lang.text(&reason));
                     }
                 }
+            }
+            "settings-controller-default" if target == "guide-gamepad" && ready && self.page == "settings"
+                && self.dialog.is_none() && self.picker.is_none() && matches!(value, "true" | "false")
+                && self.guide_shortcut.gaming && (value == "false" || (self.guide_shortcut_available()
+                    && self.guide_display.status == crate::native_overlay::DisplayCapability::Ready)) => {
+                self.guide_shortcut.set_deck(value == "true");
+                self.paint(ui);
             }
             "settings-controller-default" if ready && self.page == "settings" && self.dialog.is_none()
                 && self.picker.is_none() && matches!(value, "true" | "false") && self.controller_default_editable(target) => {

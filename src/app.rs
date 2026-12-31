@@ -1555,7 +1555,17 @@ impl Host {
         let text_entry=self.controller.borrow().text_entry_active(ui);
         let now=Instant::now();
         let elapsed=state.last_poll.replace(now).map(|before|now.saturating_duration_since(before).as_secs_f32().min(0.040)).unwrap_or(0.);
-        let frames=pads.poll_window(interactive);
+        let gaming=self.controller.borrow().guide_shortcut.gaming;
+        let desktop=crate::deck_guide::desktop();
+        let frames=pads.poll_window(interactive || gaming || desktop);
+        if gaming || desktop {
+            let source=if desktop {pads.desktop_pad()} else {pads.steam_pad()};
+            let steam=source.and_then(|(path,node)| frames.iter().find(|(id,_)|id==path).map(|(_,frame)|(node,frame)));
+            let connected=!self.close_requested.get() && *self.connection.borrow()==Connection::Ready;
+            if self.controller.borrow_mut().deck_frame(ui,steam,interactive,connected) {
+                state.reset();PADS.with(|slot|slot.borrow_mut().replace(owned));return;
+            }
+        }
         self.controller.borrow_mut().set_pad_capability(pads.capability());
         if frames.is_empty() && state.pad_mode {
             // Only the device backend knows an unplug; idle pads still have a frame.

@@ -685,6 +685,9 @@ impl Controller {
         self.game_invites.failed = false;
         match self.send(ui, wire, ACCEPT, args, "runtime-invite-accept") {
             Ok(id) => {
+                if self.deck.captured() {
+                    if let Some(guide) = &mut self.guide {guide.deck_accept = Some(id.clone());}
+                }
                 self.game_invites.pending = Some((id, invitation.into()));
                 if let Some(slot) = self.game_invites.slots.iter_mut().find(|s|s.id == invitation) {
                     slot.consumed = true;
@@ -762,6 +765,8 @@ impl Controller {
                 if let Some(slot) = state.slots.iter_mut().find(|s|s.present && s.id==invitation) { slot.consumed = false; }
             }
         }
+        if ok && result["queued"] == true && self.deck.captured()
+            && self.guide.as_ref().is_some_and(|g|g.deck_accept.as_deref()==Some(request)) { self.stop_guide(); }
         self.paint(ui);
         self.update_guide_incoming();
     }
