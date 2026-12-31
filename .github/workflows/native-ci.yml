@@ -50,7 +50,10 @@ jobs:
             -o "$scratch/downloads/nexus-backend-0.2.21-linux-x86_64.tar.xz"
           python3 packaging/prepare-source-test-backend.py "$scratch/downloads" "$scratch/source/private/profiles"
           install -m644 -- "$scratch/source/packaging/Containerfile" "$scratch/context/Containerfile"
-          builder=$(podman build --quiet --pull=missing --platform linux/amd64 \
+          bash "$scratch/source/packaging/prepare-builder-base.sh" \
+            "$scratch/source/packaging/registries.conf" "$scratch/context/Containerfile"
+          builder=$(CONTAINERS_REGISTRIES_CONF="$scratch/source/packaging/registries.conf" \
+            podman build --quiet --pull=never --platform linux/amd64 \
             --file "$scratch/context/Containerfile" "$scratch/context")
           podman run --rm --pull=never --platform linux/amd64 --userns=keep-id --read-only \
             --cap-drop=ALL --security-opt=no-new-privileges --tmpfs /tmp:rw,mode=1777 \
