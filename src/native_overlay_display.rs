@@ -62,7 +62,7 @@ impl Probe {
         if !self.done && self.worker.is_none() {
             let x11_session =
                 std::env::var("XDG_SESSION_TYPE").is_ok_and(|v| v.eq_ignore_ascii_case("x11"));
-            let wayland = (!x11_session).then(socket_path).flatten();
+            let wayland = (!x11_session || crate::deck_guide::gamescope()).then(socket_path).flatten();
             let x11 = super::x11::display_name();
             if wayland.is_some() || x11.is_some() {
                 self.worker = std::thread::Builder::new()
@@ -104,7 +104,8 @@ fn select_capability(wayland: Option<Capability>, x11: Option<bool>) -> Capabili
 fn socket_path() -> Option<PathBuf> {
     // A second client must not consume a one-shot inherited WAYLAND_SOCKET
     // intended for the main GUI, nor change the environment of other threads.
-    let name = PathBuf::from(std::env::var_os("WAYLAND_DISPLAY")?);
+    let name = PathBuf::from(crate::deck_guide::gamescope().then(||std::env::var_os("GAMESCOPE_WAYLAND_DISPLAY"))
+        .flatten().filter(|n|!n.is_empty()).or_else(||std::env::var_os("WAYLAND_DISPLAY"))?);
     if name.as_os_str().is_empty() {
         return None;
     }

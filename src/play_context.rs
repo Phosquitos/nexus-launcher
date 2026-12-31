@@ -27,6 +27,7 @@ pub(crate) struct Shared {
     pub host_libraries: bool,
     pub wine_overrides: String,
     pub steam: Option<crate::steam_context::Steam>,
+    pub guide_session: Option<String>,
     pub tools: Option<crate::game_tools::Captured>,
     pub locale: Option<crate::game_locale::Captured>,
     pub verbose_logs: bool,
@@ -139,6 +140,7 @@ impl Shared {
             host_libraries,
             wine_overrides,
             steam: None,
+            guide_session: None,
             tools: None,
             locale: None,
             verbose_logs: false,
@@ -149,6 +151,8 @@ impl Shared {
     pub fn verify(&self) -> io::Result<()> {
         let owner = fs::metadata("/proc/self")?.uid();
         if self.schema != 1
+            || self.guide_session.as_ref().is_some_and(|id|self.tools.is_none()
+                || id.len()!=32 || !id.bytes().all(|b|b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
             || self.wine_overrides.len() > 1024
             || self.wine_overrides.chars().any(char::is_control)
             || self.xdg_config_home.as_deref().is_some_and(|value| !valid_xdg_config_home(value))
@@ -182,7 +186,9 @@ impl Shared {
         let owner = fs::metadata("/proc/self")?.uid();
         let parent = path.parent().ok_or_else(bad)?;
         private_parent(parent, owner)?;
-        let data=serde_json::to_vec(&json!({"schema":self.schema,"root":self.root,"compat":self.compat,"home":self.home,"proton":self.proton,"wineserver":self.wineserver,"hostLibraries":self.host_libraries,"wineOverrides":self.wine_overrides,"steam":self.steam.as_ref().map(|s|s.value()),"tools":self.tools.as_ref().map(|t|t.value()),"locale":self.locale.as_ref().map(|l|l.value()),"verboseLogs":self.verbose_logs,"shaderCacheLimitGiB":self.shader_limit.gib(),"xdgConfigHome":self.xdg_config_home.as_deref()})).map_err(|_|bad())?;
+        let mut captured=json!({"schema":self.schema,"root":self.root,"compat":self.compat,"home":self.home,"proton":self.proton,"wineserver":self.wineserver,"hostLibraries":self.host_libraries,"wineOverrides":self.wine_overrides,"steam":self.steam.as_ref().map(|s|s.value()),"tools":self.tools.as_ref().map(|t|t.value()),"locale":self.locale.as_ref().map(|l|l.value()),"verboseLogs":self.verbose_logs,"shaderCacheLimitGiB":self.shader_limit.gib(),"xdgConfigHome":self.xdg_config_home.as_deref()});
+        if let Some(session)=&self.guide_session {captured["guideSession"]=json!(session);}
+        let data=serde_json::to_vec(&captured).map_err(|_|bad())?;
         if data.len() > 524288 {
             return Err(bad());
         }
@@ -220,7 +226,7 @@ impl Shared {
         let object = value
             .as_object()
             .filter(|o| {
-                matches!(o.len(), 8..=14)
+                matches!(o.len(), 8..=15)
                     && o.keys().all(|k| {
                         matches!(
                             k.as_str(),
@@ -233,6 +239,7 @@ impl Shared {
                                 | "hostLibraries"
                                 | "wineOverrides"
                                 | "steam"
+                                | "guideSession"
                                 | "tools"
                                 | "locale"
                                 | "verboseLogs"
@@ -267,6 +274,7 @@ impl Shared {
             wineserver: text("wineserver", 64)?,
             host_libraries: value["hostLibraries"].as_bool().ok_or_else(bad)?,
             wine_overrides: text("wineOverrides", 1024)?,
+            guide_session: object.get("guideSession").map(|_|text("guideSession",32)).transpose()?,
             steam: if value["steam"].is_null() {
                 None
             } else {
@@ -417,6 +425,20 @@ mod tests {
         assert_eq!(saved.home, alias);
         assert_eq!(saved.compat, compat);
         assert_eq!(saved.steam.as_ref().unwrap().game_id(), "456");
+        assert!(saved.guide_session.is_none());
+        let mut with_guide=saved.clone();
+        with_guide.guide_session=Some("abcdef0123456789abcdef0123456789".into());
+        assert!(with_guide.verify().is_err()); // No captured game tools.
+        with_guide.tools=Some(crate::game_tools::Options::parse(&json!({})).unwrap().capture(&real_home,false).unwrap());
+        let with_file=parent.join("guide.json");
+        with_guide.write(&with_file).unwrap();
+        assert_eq!(Shared::read(&with_file).unwrap().guide_session,with_guide.guide_session);
+        with_guide.steam=None;
+        let desktop_file=parent.join("desktop-guide.json");
+        with_guide.write(&desktop_file).unwrap();
+        assert_eq!(Shared::read(&desktop_file).unwrap().guide_session,with_guide.guide_session);
+        with_guide.guide_session=Some("invalid".into());
+        assert!(with_guide.verify().is_err());
         assert!(saved.verbose_logs);
         let mut raw:serde_json::Value=serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
         raw["verboseLogs"]="true".into();

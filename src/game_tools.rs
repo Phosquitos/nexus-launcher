@@ -72,7 +72,7 @@ fn name(value: &str) -> bool {
 }
 fn managed(value: &str) -> bool {
     value != "STEAM_COMPAT_CONFIG"
-        && (matches!(value, "WINEPREFIX" | "WINEARCH" | "WINE_DLL_FILE_MAP" | "NEXUS_INVITE_PORT" | "NEXUS_INVITE_KEY")
+        && (matches!(value, "WINEPREFIX" | "WINEARCH" | "WINE_DLL_FILE_MAP" | "NEXUS_INVITE_PORT" | "NEXUS_INVITE_KEY" | "NEXUS_GUIDE_SESSION" | "NEXUS_DESKTOP_GUIDE_SESSION")
             || value.starts_with("XODUS_")
             || value.starts_with("STEAM_COMPAT_")
             || value.starts_with("PRESSURE_VESSEL_")
@@ -582,6 +582,8 @@ mod tests {
             "NEXUS_RUST_SESSION_CONTEXT=x %command%",
             "NEXUS_INVITE_PORT=1337 %command%",
             "NEXUS_INVITE_KEY=x %command%",
+            "NEXUS_GUIDE_SESSION=x %command%",
+            "NEXUS_DESKTOP_GUIDE_SESSION=x %command%",
             "%command% %command%",
             "abc%command%",
             "'unterminated",
