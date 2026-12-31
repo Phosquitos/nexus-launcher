@@ -28,12 +28,19 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
+      - name: Select source checks for this exact checkout
+        id: mode
+        run: python3 -I .github/source_mode.py
       - name: Check packaging scripts and candidate verifier
         run: |
+          python3 -IB -m unittest discover -s .github -p test_source_mode.py
           bash -n build-appimage.sh
           bash -n packaging/make-appimage.sh
           python3 -m unittest discover -s packaging -p 'test_*.py'
-      - name: Check AppImage compilation and run source-mode tests in the pinned builder
+          python3 -IB -m unittest discover -s scripts -p test_tolgee_compare.py
+      # Check AppImage compilation and run source-mode tests in the pinned builder.
+      - name: Full source ${{ github.ref }} ${{ github.base_ref }} ${{ github.sha }}
+        if: steps.mode.outputs.mode == 'full'
         run: |
           set -euo pipefail
           scratch=$(mktemp -d -- "$RUNNER_TEMP/nexus-source.XXXXXXXX")
@@ -50,7 +57,12 @@ jobs:
             -o "$scratch/downloads/nexus-backend-0.2.21-linux-x86_64.tar.xz"
           python3 packaging/prepare-source-test-backend.py "$scratch/downloads" "$scratch/source/private/profiles"
           install -m644 -- "$scratch/source/packaging/Containerfile" "$scratch/context/Containerfile"
-          builder=$(podman build --quiet --pull=missing --platform linux/amd64 \
+          bash "$scratch/source/packaging/prepare-builder-base.sh" \
+            "$scratch/source/packaging/registries.conf" \
+            "$scratch/source/packaging/registries-docker-hub.conf" \
+            "$scratch/context/Containerfile"
+          builder=$(CONTAINERS_REGISTRIES_CONF="$scratch/source/packaging/registries.conf" \
+            podman build --quiet --pull=never --platform linux/amd64 \
             --file "$scratch/context/Containerfile" "$scratch/context")
           podman run --rm --pull=never --platform linux/amd64 --userns=keep-id --read-only \
             --cap-drop=ALL --security-opt=no-new-privileges --tmpfs /tmp:rw,mode=1777 \
