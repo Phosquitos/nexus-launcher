@@ -100,7 +100,9 @@ install -m644 -- "$tmp/src/packaging/Containerfile" "$tmp/context/Containerfile"
 recipe=$(sha256sum "$tmp/context/Containerfile" | cut -d' ' -f1)
 tag="localhost/nexus-appimage-builder:${recipe:0:32}"
 bash "$tmp/src/packaging/prepare-builder-base.sh" \
-    "$tmp/src/packaging/registries.conf" "$tmp/context/Containerfile"
+    "$tmp/src/packaging/registries.conf" \
+    "$tmp/src/packaging/registries-docker-hub.conf" \
+    "$tmp/context/Containerfile"
 CONTAINERS_REGISTRIES_CONF="$tmp/src/packaging/registries.conf" \
 podman build --pull=never --platform linux/amd64 --layers --tag "$tag" \
     --file "$tmp/context/Containerfile" "$tmp/context"

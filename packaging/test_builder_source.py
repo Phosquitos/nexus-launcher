@@ -35,17 +35,33 @@ class BuilderSourceTests(unittest.TestCase):
         build = (ROOT / "build-appimage.sh").read_text(encoding="utf-8")
         self.assertIn(
             'bash "$tmp/src/packaging/prepare-builder-base.sh" \\\n'
-            '    "$tmp/src/packaging/registries.conf" "$tmp/context/Containerfile"',
+            '    "$tmp/src/packaging/registries.conf" \\\n'
+            '    "$tmp/src/packaging/registries-docker-hub.conf" \\\n'
+            '    "$tmp/context/Containerfile"',
             build,
         )
         self.assertIn("podman build --pull=never --platform linux/amd64", build)
         workflow = (ROOT / ".github/workflows/native-ci.yml").read_text(encoding="utf-8")
         self.assertIn(
             'bash "$scratch/source/packaging/prepare-builder-base.sh" \\\n'
-            '            "$scratch/source/packaging/registries.conf" "$scratch/context/Containerfile"',
+            '            "$scratch/source/packaging/registries.conf" \\\n'
+            '            "$scratch/source/packaging/registries-docker-hub.conf" \\\n'
+            '            "$scratch/context/Containerfile"',
             workflow,
         )
         self.assertIn("podman build --quiet --pull=never --platform linux/amd64", workflow)
+
+    def test_fallback_registry_is_docker_hub_only(self):
+        config = tomllib.loads(
+            (ROOT / "packaging/registries-docker-hub.conf").read_text(encoding="utf-8")
+        )
+        self.assertEqual(config["unqualified-search-registries"], [])
+        self.assertNotIn("credential-helpers", config)
+        self.assertEqual(config["registry"], [{
+            "prefix": "docker.io/library",
+            "location": "docker.io/library",
+            "mirror-by-digest-only": True,
+        }])
 
 
 class PrepareBuilderBaseTests(unittest.TestCase):
@@ -55,6 +71,8 @@ class PrepareBuilderBaseTests(unittest.TestCase):
         self.directory = Path(temporary.name)
         self.registries = self.directory / "registries.conf"
         self.registries.write_text("unqualified-search-registries = []\n", encoding="utf-8")
+        self.fallback = self.directory / "registries-docker-hub.conf"
+        self.fallback.write_text("unqualified-search-registries = []\n", encoding="utf-8")
         self.containerfile = self.directory / "Containerfile"
         self.digest = "a" * 64
         self.containerfile.write_text(
@@ -69,6 +87,9 @@ class PrepareBuilderBaseTests(unittest.TestCase):
             'printf "%s\\n" "$*" >> "$FAKE_LOG"\n'
             'if [[ $1 == pull ]]; then\n'
             '  printf "%s\\n" "$CONTAINERS_REGISTRIES_CONF" >> "$FAKE_LOG"\n'
+            '  if [[ $CONTAINERS_REGISTRIES_CONF == "$FAKE_FALLBACK" ]]; then\n'
+            "    exit ${FAKE_FALLBACK_PULL_EXIT:-0}\n"
+            "  fi\n"
             "  exit ${FAKE_PULL_EXIT:-0}\n"
             "fi\n"
             'if [[ $1 == image && $2 == exists ]]; then\n'
@@ -94,11 +115,12 @@ class PrepareBuilderBaseTests(unittest.TestCase):
             "FAKE_DIGEST": f"sha256:{self.digest}",
             "FAKE_PLATFORM": "linux/amd64",
             "FAKE_IMAGE_EXISTS": "1",
+            "FAKE_FALLBACK": str(self.fallback),
             **extra_environment,
         }
         return subprocess.run(
             ["bash", str(ROOT / "packaging/prepare-builder-base.sh"),
-             str(self.registries), str(self.containerfile)],
+             str(self.registries), str(self.fallback), str(self.containerfile)],
             env=environment, text=True, capture_output=True, check=False,
         )
 
@@ -110,6 +132,25 @@ class PrepareBuilderBaseTests(unittest.TestCase):
         self.assertEqual(calls[1], f"pull --platform linux/amd64 --quiet "
                                     f"docker.io/library/rust@sha256:{self.digest}")
         self.assertEqual(calls[2], str(self.registries))
+        self.assertNotIn(str(self.fallback), calls)
+
+    def test_retries_a_failed_pull_from_docker_hub(self):
+        result = self.run_helper(FAKE_PULL_EXIT="125")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = self.log.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(calls[1], f"pull --platform linux/amd64 --quiet "
+                                    f"docker.io/library/rust@sha256:{self.digest}")
+        self.assertEqual(calls[2], str(self.registries))
+        self.assertEqual(calls[3], f"pull --platform linux/amd64 --quiet "
+                                    f"docker.io/library/rust@sha256:{self.digest}")
+        self.assertEqual(calls[4], str(self.fallback))
+        self.assertIn("retrying from Docker Hub", result.stderr)
+
+    def test_fails_when_docker_hub_retry_also_fails(self):
+        result = self.run_helper(FAKE_PULL_EXIT="125", FAKE_FALLBACK_PULL_EXIT="125")
+        self.assertNotEqual(result.returncode, 0)
+        calls = self.log.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(calls[4], str(self.fallback))
 
     def test_reuses_a_preexisting_image_without_pulling(self):
         result = self.run_helper(FAKE_IMAGE_EXISTS="0")
@@ -140,11 +181,6 @@ class PrepareBuilderBaseTests(unittest.TestCase):
         result = self.run_helper(FAKE_PLATFORM="linux/arm64")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("platform mismatch", result.stderr)
-
-    def test_fails_when_no_source_provides_the_base(self):
-        result = self.run_helper(FAKE_PULL_EXIT="125")
-        self.assertNotEqual(result.returncode, 0)
-
 
 if __name__ == "__main__":
     unittest.main()
