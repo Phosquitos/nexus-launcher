@@ -46,6 +46,10 @@ pub(super) struct RuntimeInvitePicker {
 }
 
 impl Controller {
+    pub(super) fn deck_picker_requested(&self) -> bool {
+        self.guide_shortcut.deck_enabled() && self.runtime_picker_supported()
+            && self.runtime_invites.reveal && self.runtime_invites.rows.iter().any(Request::choosing)
+    }
     pub(super) fn sync_runtime_invite_picker(&mut self) {
         let next = owner(&self.snapshot);
         let state = &mut self.runtime_invites;
@@ -125,6 +129,13 @@ impl Controller {
     }
 
     pub(crate) fn advance_runtime_invite_picker(&mut self, ui: &App, wire: &Wire) -> bool {
+        // Give the virtual controller a bounded opportunity to acknowledge
+        // isolation before the existing visible fallback/cancellation flow.
+        if self.deck_picker_requested() && self.guide.is_none() {
+            let started=self.runtime_invites.opening.get_or_insert_with(std::time::Instant::now);
+            if started.elapsed()<std::time::Duration::from_secs(2) {return false;}
+            self.runtime_invites.opening=None; // No lease: allow the original keyboard picker.
+        }
         self.advance_picker_with(ui, wire, Self::open_picker_guide)
     }
 

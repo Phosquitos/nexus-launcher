@@ -111,6 +111,7 @@ struct PartyRecipient {
 }
 
 pub(super) struct Guide {
+    pub(super) deck_accept: Option<String>,
     scope: Scope,
     pub(super) picker_owned: bool,
     worker: Worker,
@@ -159,6 +160,7 @@ impl Guide {
     fn new(scope: Scope, worker: Worker, panel: Panel) -> Self {
         Self {
             scope,
+            deck_accept: None,
             picker_owned: false,
             worker,
             panel,
@@ -585,7 +587,7 @@ impl Controller {
         self.toggle_guide_from_shortcut(ui, ready);
     }
     fn toggle_guide_from_shortcut(&mut self, ui: &App, ready: bool) {
-        if !ready {
+        if !ready || self.deck.captured() {
             return;
         }
         let Some(scope) = self.guide_scope() else {
@@ -625,6 +627,54 @@ impl Controller {
                 self.start_guide(ui, scope, true);
             }
         }
+    }
+    pub(crate) fn deck_frame(&mut self, ui:&App, sample:Option<(&str,&crate::input::PadFrame)>, launcher_active:bool, connected:bool) -> bool {
+        let was = self.deck.captured();
+        let desktop=crate::deck_guide::desktop();
+        let enabled=desktop || self.guide_shortcut.deck_enabled();
+        let link = (|| {
+            // A late capture or picker may not take over a keyboard-owned surface.
+            if !was && self.guide.is_some() {return None;}
+            if !connected || !enabled || self.guide_display.status != crate::native_overlay::DisplayCapability::Ready
+                || (launcher_active && !was) {return None;}
+            let scope = self.guide_scope()?;
+            let picker=!desktop && self.deck_picker_requested();
+            self.deck.request_picker(picker);
+            let operation = self.snapshot.child("gameOperation")?;
+            let session = operation.text("guideSession")?;
+            let (node, pad) = sample?;
+            let composing=self.deck.captured() && self.guide.as_ref().is_some_and(|g|g.worker.composing());
+            let owner=if desktop {
+                if operation.text("steamGameId").is_some() || operation.text("status")!=Some("running") {return None;}
+                if was {crate::deck_guide::Owner::Game} else {
+                    self.deck_focus.desktop_game(session)?
+                }
+            } else {self.deck_focus.owner(operation.text("steamGameId")?,composing)?};
+            // Steam+X belongs to Steam. While composing, suppress the chord
+            // without tearing down the focused Wayland text field.
+            if pad.buttons[16] && !composing {return None;}
+            if self.deck.poll(session,node,pad).ok()? {
+                if self.guide.is_some() {return None;}
+                self.start_guide(ui,scope,picker);
+            }
+            if self.deck.captured() {
+                let guide = self.guide.as_ref()?;
+                if guide.worker.finished() {return None;}
+                if guide.worker.stopping() {return self.deck.closing().then_some(true);}
+                let ready = guide.worker.deck_ready();
+                if !self.deck.focused(ready) {return None;}
+                if ready && owner==crate::deck_guide::Owner::Game {guide.worker.pad_input(pad);}
+                return Some(true);
+            }
+            Some(false)
+        })();
+        if let Some(owned) = link {return owned;}
+        if !connected || !enabled || self.guide_scope().is_none() || (desktop && (sample.is_none() || launcher_active)) {
+            self.deck_focus=Default::default();
+        }
+        if was || self.deck.captured() {self.stop_guide();}
+        self.deck=Default::default();
+        was
     }
     fn start_guide(&mut self, ui: &App, scope: Scope, picker_owned: bool) {
         let lang = &self.lang;
@@ -673,11 +723,14 @@ impl Controller {
             .child("gameOperation")
             .and_then(|op| op.child("guideProcess"))
             .and_then(crate::guide_process::GuideProcess::from_json);
-        match Worker::start_on(
+        let permit=if self.deck.captured() && crate::deck_guide::desktop() {
+            let Some(permit)=self.deck_focus.permit() else {return;};Some(permit)
+        }else{None};
+        match Worker::start_mode(
             panel.clone(),
             self.guide_shortcut.side,
             self.guide_display.status,
-            process,
+            process, self.deck.captured(),permit,
         ) {
             Ok(worker) => {
                 let mut guide = Guide::new(scope, worker, panel);
@@ -2111,6 +2164,11 @@ mod tests {
         let mut data=json!({"settings":{"firstRunCompleted":true},"auth":{"stored":true,"username":"fixture"},
             "games":[{"id":"demo","title":"Fixture"}],"gameOperation":{"kind":"launch","status":"running","id":"demo-run","gameId":"demo","offline":false,"invitePreviews":[preview]}});
         c.apply_snapshot(&ui,&data);
+        c.guide_shortcut.gaming=true;
+        c.guide_shortcut.deck=Some(false);
+        assert!(c.guide_enabled(), "keyboard Overlay remains available without a pad lease");
+        c.guide_shortcut.deck=Some(true);
+        assert!(c.guide_enabled(), "an older runtime must not disable keyboard access");
         c.social_open=true;c.social.tab="friends".into();c.social.identity=Some("fixture".into());
         let rows: Vec<_>=(1..=45).map(|id|json!({"gamertag":"Same","xuid":id.to_string(),"online":id<45})).collect();
         c.social.friends=Some(crate::domain::json::Json::from_value(&json!(rows)));
@@ -2119,6 +2177,9 @@ mod tests {
         guide.peers=projection.peers;guide.all_friends=projection.people;
         let selected=guide.all_friends[1].token;let first=guide.all_friends[0].token;let target=guide.all_friends[44].token;
         guide.panel.selected=selected;guide.order_friends();c.guide=Some(guide);
+        assert!(!c.deck_frame(&ui,None,false,true));
+        assert!(c.guide_mapped() && !c.deck.captured());
+        c.guide_shortcut.gaming=false;
         c.update_guide_incoming();c.paint(&ui);
         let panel=c.guide.as_ref().unwrap().panel.clone();
         assert_eq!(panel.people[0].token,target);assert_eq!(panel.people[1].token,first);assert_eq!(panel.selected,selected);

@@ -100,10 +100,11 @@ tungstenite = { version = "=0.28.0", default-features = false, features = ["hand
 # Already locked; decode WebDriver BiDi's opaque header ByteValue representation.
 base64 = "0.23"
 
+# Read actual GuideView touch targets, including scroll containers.
+i-slint-core = { version = "=1.18.1", default-features = false }
+
 # Browser identity feasibility example only. These are already cached transitive dependencies.
 [dev-dependencies]
-# Reproduce Winit animated wheel input in the offscreen Slint tests.
-i-slint-core = { version = "=1.18.1", default-features = false }
 lzma-rust2 = { version = "=0.25.0", default-features = false, features = ["std", "xz", "encoder"] }
 getrandom = "0.3"
 httparse = "1.10"

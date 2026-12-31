@@ -1,4 +1,8 @@
 {
+  "guide.deck_setup": "Nexus Overlay otevřeš současným podržením View + Menu (Back + Start) na půl sekundy. Pak tlačítka pusť. Kombinace bude vyhrazená a jednotlivé stisky se mohou opozdit o 0,1 s. Volbu změníš v části Ovladače a Overlay.",
+  "guide.deck_chord": "View + Menu / Back + Start",
+  "guide.deck_runtime": "Od příštího spuštění hry vyžaduje kompatibilní runtime Nexusu a jeden virtuální ovladač Steamu.",
+  "guide.deck_unavailable": "Nexus Overlay teď v herním režimu není dostupný. Hru můžeš hrát dál.",
   "message.game_session_error": "Herní relace skončila chybou.",
   "message.cloud_preparation_failed": "Před spuštěním hry se nepodařilo připravit uložené pozice pro cloud. Místní soubory zůstaly zachované.",
   "message.steamrt_prefix_lost": "Nexus nemůže potvrdit ukončení procesů přípravy prefixu Wine. Ukonči případné zbývající procesy přípravy, pak Nexus úplně zavři a znovu otevři.",

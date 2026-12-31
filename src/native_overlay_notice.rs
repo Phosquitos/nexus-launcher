@@ -523,6 +523,7 @@ fn present(
         window,
         pointer: None,
         pointer_position: None,
+        enter_serial:None, controller:false,
         drag_anchor: None,
         drag_delta: None,
         movable: false,

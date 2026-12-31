@@ -1129,8 +1129,14 @@ slint::slint! {
     }
 }
 
+#[path = "native_overlay_pad.rs"]
+mod pad;
+
 #[derive(Default)]
 struct Mailbox {
+    composing: bool,
+    focused_at: Option<Instant>,
+    pad: Option<(Instant, crate::input::PadFrame)>,
     update: Option<Panel>,
     actions: VecDeque<Action>,
     stopped: bool,
@@ -1155,6 +1161,9 @@ impl Worker {
         backend: DisplayCapability,
         process: Option<GuideProcess>,
     ) -> io::Result<Self> {
+        Self::start_mode(panel,side,backend,process,false,None)
+    }
+    pub(crate) fn start_mode(panel:Panel,side:Side,backend:DisplayCapability,process:Option<GuideProcess>,controller:bool,permit:Option<crate::deck_guide::Permit>)->io::Result<Self>{
         let mailbox = Arc::new(Mutex::new(Mailbox {
             update: Some(panel),
             ..Default::default()
@@ -1164,7 +1173,7 @@ impl Worker {
             .name("nexus-overlay-view".into())
             .spawn(move || {
                 match backend {
-                    DisplayCapability::Ready => run(&render, side, process),
+                    DisplayCapability::Ready => run(&render, side, process,controller,permit),
                     DisplayCapability::X11Ready => x11::run(&render, side, process),
                     _ => Err("No verified Guide display backend".into()),
                 }
@@ -1228,6 +1237,15 @@ impl Worker {
     #[cfg(test)]
     pub(crate) fn fixture_action(&self, action: Action) {
         push_action(&self.mailbox, action);
+    }
+    pub(crate) fn composing(&self)->bool { self.deck_ready() && self.mailbox.lock().is_ok_and(|s|s.composing) }
+    pub(crate) fn deck_ready(&self) -> bool {
+        self.mapped() && self.mailbox.lock().is_ok_and(|s|s.focused_at.is_some_and(|t|t.elapsed()<Duration::from_millis(300)))
+    }
+    pub(crate) fn pad_input(&self, sample:&crate::input::PadFrame) {
+        if let Ok(mut state)=self.mailbox.lock() {
+            if !state.stopped {state.pad=Some((Instant::now(),sample.clone()));}
+        }
     }
     pub(crate) fn mapped(&self) -> bool {
         self.was_presented() && !self.stopping() && !self.finished()
@@ -1330,6 +1348,8 @@ struct Host {
     layer: Option<Layer>,
     pointer: Option<wl_pointer::WlPointer>,
     pointer_position: Option<LogicalPosition>,
+    enter_serial: Option<u32>,
+    controller:bool,
     drag_anchor: Option<LogicalPosition>,
     drag_delta: Option<(i32, i32)>,
     movable: bool,
@@ -1444,7 +1464,17 @@ impl Dispatch<wl_seat::WlSeat, ()> for Host {
     }
 }
 impl Host {
+    fn input_mode(&mut self,controller:bool){
+        if self.controller==controller{return;}
+        self.controller=controller;
+        if let (Some(serial),Some(pointer))=(self.enter_serial,&self.pointer){
+            pointer.set_cursor(serial,if controller{None}else{self.cursor.as_ref()},1,1);
+        }
+        if controller{self.window.window().dispatch_event(WindowEvent::PointerExited);}
+        self.window.window().request_redraw();
+    }
     fn cancel_pointer(&mut self) {
+        self.enter_serial=None;
         self.pointer_position = None;
         self.drag_anchor = None;
         self.drag_delta = None;
@@ -1597,6 +1627,11 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Host {
             }
             return;
         }
+        if host.controller && host.pointer_position.is_some() && match &event {
+            wl_pointer::Event::Motion{surface_x,surface_y,..}=>host.pointer_position.is_some_and(|p|(p.x-*surface_x as f32).abs()>0.5 || (p.y-*surface_y as f32).abs()>0.5),
+            wl_pointer::Event::Button{..}|wl_pointer::Event::Axis{..}=>true,
+            _=>false,
+        } {host.input_mode(false);}
         let window = host.window.window();
         match event {
             wl_pointer::Event::Enter {
@@ -1610,12 +1645,11 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Host {
                 .as_ref()
                 .is_some_and(|layer| layer.surface == surface) =>
             {
-                if let Some(cursor) = &host.cursor {
-                    pointer.set_cursor(serial, Some(cursor), 1, 1);
-                }
+                host.enter_serial=Some(serial);
+                pointer.set_cursor(serial,if host.controller {None}else{host.cursor.as_ref()},1,1);
                 let position = LogicalPosition::new(surface_x as f32, surface_y as f32);
                 host.pointer_position = Some(position);
-                window.dispatch_event(WindowEvent::PointerMoved { position });
+                if !host.controller {window.dispatch_event(WindowEvent::PointerMoved { position });}
             }
             wl_pointer::Event::Leave { surface, .. }
                 if host
@@ -1629,7 +1663,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Host {
                 surface_x,
                 surface_y,
                 ..
-            } if host.pointer_position.is_some() => {
+            } if host.pointer_position.is_some() && !host.controller => {
                 let position = LogicalPosition::new(surface_x as f32, surface_y as f32);
                 host.pointer_position = Some(position);
                 if let Some(anchor) = host.drag_anchor {
@@ -1749,6 +1783,8 @@ fn draw(
     qh: &QueueHandle<Host>,
     side: Side,
     chat: bool,
+    navigation: &pad::Navigation,
+    permit: &mut Option<crate::deck_guide::Permit>,
 ) -> Result<()> {
     let Some(layer) = host
         .layer
@@ -1777,7 +1813,8 @@ fn draw(
     {
         return Err("Nexus Overlay frame lacks its transparent border or opaque content".into());
     }
-    let bytes: Vec<_> = pixels.iter().flat_map(|pixel| argb(*pixel)).collect();
+    let mut bytes: Vec<_> = pixels.iter().flat_map(|pixel| argb(*pixel)).collect();
+    if host.controller {navigation.paint(&mut bytes,width,height);}
     let mut fd = File::from(memfd_create(
         c"nexus-overlay",
         MemFdCreateFlag::MFD_CLOEXEC,
@@ -1807,6 +1844,7 @@ fn draw(
     layer.surface.attach(Some(&buffer), 0, 0);
     layer.surface.damage(0, 0, width as i32, height as i32);
     layer.surface.frame(qh, layer.surface.clone());
+    if permit.take().is_some_and(|p|!p.verify()) {return Err("Desktop game lost focus before first frame".into());}
     layer.surface.commit();
     layer.buffers.push(buffer);
     layer.frame_pending = true;
@@ -2260,14 +2298,11 @@ fn apply_panel(view: &GuideView, panel: &Panel, previous: Option<&Panel>) {
     }
 }
 
-fn arrow_cursor(
-    shm: &wl_shm::WlShm,
-    compositor: &wl_compositor::WlCompositor,
-    qh: &QueueHandle<Host>,
-) -> Result<wl_surface::WlSurface> {
+const CURSOR_SIZE:i32 = 18;
+fn arrow_pixels() -> Vec<u8> {
     // Stable arrow on compositors without a cursor-shape manager. The game
     // may have left the previously focused surface with a hidden cursor.
-    const SIZE: i32 = 18;
+    const SIZE: i32 = CURSOR_SIZE;
     let mut bytes = Vec::new();
     for y in 0..SIZE {
         for x in 0..SIZE {
@@ -2284,6 +2319,15 @@ fn arrow_cursor(
             bytes.extend(pixel.to_ne_bytes());
         }
     }
+    bytes
+}
+fn arrow_cursor(
+    shm: &wl_shm::WlShm,
+    compositor: &wl_compositor::WlCompositor,
+    qh: &QueueHandle<Host>,
+) -> Result<wl_surface::WlSurface> {
+    const SIZE:i32 = CURSOR_SIZE;
+    let bytes=arrow_pixels();
     let mut fd = File::from(memfd_create(
         c"nexus-overlay-cursor",
         MemFdCreateFlag::MFD_CLOEXEC,
@@ -2438,7 +2482,31 @@ fn wayland_output(
     }
 }
 
-fn run(mailbox: &Arc<Mutex<Mailbox>>, side: Side, process: Option<GuideProcess>) -> Result<()> {
+// Request release, never reactivate a game ourselves. Keep the existing scene
+// only if the compositor returns to this exact XWayland client after Leave.
+fn release_editor(host:&mut Host, queue:&mut EventQueue<Host>, compositor:&wl_compositor::WlCompositor,
+                  qh:&QueueHandle<Host>, game:&crate::deck_guide::Permit) -> Result<bool> {
+    let Some(layer)=host.layer.as_ref() else {return Ok(false);};
+    let empty=compositor.create_region(qh,());
+    layer.surface.set_input_region(Some(&empty));
+    empty.destroy();
+    layer.role.set_keyboard_interactivity(zwlr_layer_surface_v1::KeyboardInteractivity::None);
+    layer.surface.commit();
+    host.cancel_pointer();
+    host.keyboard_entered=false; // only the requested Leave is expected
+    let end=Instant::now()+Duration::from_millis(180);
+    while Instant::now()<end {
+        dispatch(queue,host)?;
+        if host.closed || host.dismiss || host.keyboard_entered {break;}
+        if !host.keyboard_focused && game.current() {
+            host.window.window().request_redraw();
+            return Ok(game.verify());
+        }
+    }
+    Ok(false)
+}
+
+fn run(mailbox: &Arc<Mutex<Mailbox>>, side: Side, process: Option<GuideProcess>,controller:bool,mut permit:Option<crate::deck_guide::Permit>) -> Result<()> {
     let mut registry = display::Registry::current()?;
     let mut queue = registry.queue::<Host>();
     let qh = queue.handle();
@@ -2476,10 +2544,15 @@ fn run(mailbox: &Arc<Mutex<Mailbox>>, side: Side, process: Option<GuideProcess>)
     let (anchor, (top, right, bottom, left)) = placed.wayland(side, centered);
     role.set_anchor(anchor);
     role.set_margin(top, right, bottom, left);
-    role.set_exclusive_zone(if centered { -1 } else { 0 });
-    // Opening the Guide deliberately focuses it while mapped, so ordinary
-    // focus-bound game pointer locks can release. Unmapping returns focus.
-    role.set_keyboard_interactivity(zwlr_layer_surface_v1::KeyboardInteractivity::Exclusive);
+    // Only the desktop pad path has a permit. Keep KWin's active fullscreen
+    // window in place while Wine owns pad capture. Do not activate the layer
+    // just to browse; the ordinary shortcut and Gamescope keep their policy.
+    use zwlr_layer_surface_v1::KeyboardInteractivity;
+    let game_focus = permit.clone();
+    let desktop_pad = game_focus.is_some();
+    let mut requesting_keyboard: Option<Instant> = None;
+    role.set_exclusive_zone(if centered || desktop_pad { -1 } else { 0 });
+    role.set_keyboard_interactivity(if desktop_pad { KeyboardInteractivity::None } else { KeyboardInteractivity::Exclusive });
     let cursor = arrow_cursor(&shm, &compositor, &qh)?;
     surface.commit();
     let mut host = Host {
@@ -2496,6 +2569,7 @@ fn run(mailbox: &Arc<Mutex<Mailbox>>, side: Side, process: Option<GuideProcess>)
         }),
         pointer: None,
         pointer_position: None,
+        enter_serial:None, controller,
         drag_anchor: None,
         drag_delta: None,
         movable: !centered && initial_bounds.is_some(),
@@ -2513,6 +2587,8 @@ fn run(mailbox: &Arc<Mutex<Mailbox>>, side: Side, process: Option<GuideProcess>)
         left_pressed: false,
     };
     let mut previous = None;
+    let mut navigation=pad::Navigation::default();
+    let (mut revision,mut submitted,mut displayed)=(1u64,0u64,0u64);
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
         registry.dispatch_pending()?;
@@ -2523,7 +2599,26 @@ fn run(mailbox: &Arc<Mutex<Mailbox>>, side: Side, process: Option<GuideProcess>)
             host.closed = true;
         }
         let frames = host.layer.as_ref().map_or(0, |layer| layer.frames);
-        let update = {
+        // Never reinterpret a stale focus sample as a new owner. During an
+        // explicit text handoff, wait for wl_keyboard.enter before dispatching
+        // any more pad actions. A subsequent leave always dismisses the Guide.
+        if let Some(game)=game_focus.as_ref().filter(|_| !host.dismiss && !host.closed && !host.wants_keyboard) {
+            if host.keyboard_focused {
+                requesting_keyboard=None;
+                if !release_editor(&mut host,&mut queue,&compositor,&qh,game)? {host.dismiss=true;}
+                compose.set(false);
+                if let Ok(mut state)=mailbox.lock() {state.pad=None;}
+            } else if requesting_keyboard.is_some() || host.keyboard_entered {
+                host.dismiss=true; // aborted entry or lost seat: unmap instead of guessing
+            }
+        }
+        let browsing = desktop_pad && requesting_keyboard.is_none() && !host.keyboard_entered;
+        if host.keyboard_focused { requesting_keyboard = None; }
+        if (browsing && !game_focus.as_ref().is_some_and(|p| p.current()))
+            || requesting_keyboard.is_some_and(|at| at.elapsed() > Duration::from_millis(400)) {
+            host.dismiss = true;
+        }
+        let (update,pad_sample) = {
             let mut state = mailbox.lock().map_err(|_| "Overlay owner is unavailable")?;
             if host.closed && !state.stopped && !close.get() && !host.dismiss {
                 state.frames = state.frames.max(frames);
@@ -2535,8 +2630,11 @@ fn run(mailbox: &Arc<Mutex<Mailbox>>, side: Side, process: Option<GuideProcess>)
                 state.actions.clear();
                 break;
             }
+            if frames>state.frames {displayed=submitted;}
             state.frames = frames;
-            state.update.take()
+            state.focused_at=((host.keyboard_focused || browsing || requesting_keyboard.is_some()) && frames>0).then(Instant::now);
+            state.composing=host.wants_keyboard && host.keyboard_focused;
+            (state.update.take(),state.pad.take())
         };
         if frames == 0 && Instant::now() >= deadline {
             return Err("No compositor frame for Nexus Overlay".into());
@@ -2554,14 +2652,24 @@ fn run(mailbox: &Arc<Mutex<Mailbox>>, side: Side, process: Option<GuideProcess>)
                 host.stop_typing();
             }
             apply_panel(&view, &panel, previous.as_ref());
+            navigation.panel(&view);
             previous = Some(panel);
+            revision+=1;
+            host.window.window().request_redraw();
         }
         let chat = previous.as_ref().is_some_and(|panel| {
             panel.game_dialog.is_none() && panel.chat.is_some() && !panel.party.open && panel.profile.is_none() && panel.party.input_note.is_none()
         });
         let recipient = previous.as_ref().is_some_and(|p| p.recipient.visit > 0 || p.game_dialog.is_some());
-        let can_compose = (chat || recipient) && host.keymap.is_some() && host.keyboard_focused;
+        let can_compose = (chat || recipient) && host.keymap.is_some() && (host.keyboard_focused || browsing || requesting_keyboard.is_some());
         if compose.replace(false) && can_compose {
+            if browsing {
+                if !game_focus.as_ref().is_some_and(|p| p.verify()) {host.dismiss=true;continue;}
+                let Some(layer)=host.layer.as_ref() else {break;};
+                layer.role.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+                layer.surface.commit();
+                requesting_keyboard=Some(Instant::now());
+            }
             host.wants_keyboard = true;
         }
         if !can_compose && host.wants_keyboard {
@@ -2573,6 +2681,8 @@ fn run(mailbox: &Arc<Mutex<Mailbox>>, side: Side, process: Option<GuideProcess>)
             view.set_typing(typing);
             if typing {
                 view.invoke_focus_compose();
+                if let Ok(mut state)=mailbox.lock(){state.composing=true;}
+                let _=crate::platform::steam_keyboard::keyboard(chat && !recipient);
             }
         }
         if let Some(layer) = host.layer.as_mut() {
@@ -2603,14 +2713,36 @@ fn run(mailbox: &Arc<Mutex<Mailbox>>, side: Side, process: Option<GuideProcess>)
                 let (anchor, (top, right, bottom, left)) = placed.wayland(side, centered);
                 if changed {
                     layer.role.set_anchor(anchor);
-                    layer.role.set_exclusive_zone(if centered { -1 } else { 0 });
+                    layer.role.set_exclusive_zone(if centered || desktop_pad { -1 } else { 0 });
                 }
                 layer.role.set_margin(top, right, bottom, left);
                 layer.surface.commit();
             }
         }
+        let pad_owned = (host.keyboard_focused && (!desktop_pad || host.wants_keyboard))
+            || (browsing && requesting_keyboard.is_none() && game_focus.as_ref().is_some_and(|p| p.current()));
+        if let Some((at,sample))=pad_sample.filter(|(t,_)|pad_owned && !host.left_pressed && t.elapsed()<Duration::from_millis(120)) {
+            if !host.controller && (sample.buttons.iter().any(|b|*b) || sample.left_x.abs().max(sample.left_y.abs())>=crate::input::DEADZONE || sample.right_y.abs()>crate::input::SCROLL_DEADZONE){
+                navigation.invalidate();host.input_mode(true);revision+=1;
+            }
+            if host.controller && host.layer.as_ref().and_then(|layer|layer.size).is_some() {
+                // While typing, Steam owns the pad. Never let a key selection
+                // click a social action. B leaves the editor before navigating.
+                let sized=host.layer.as_ref().is_some_and(|l|!l.resized && l.size.is_some_and(|s|s.0==l.requested_width || (chat && s.0!=WIDTH)));
+                let effect=if host.wants_keyboard {navigation.typing(&sample,at)} else {navigation.input(&sample,at,displayed==revision && sized,host.window.window())};
+                match effect {
+                    pad::Effect::Escape if host.wants_keyboard=>host.stop_typing(),
+                    pad::Effect::Escape if sample.buttons[1] && pad::back(&view)=>navigation.invalidate(),
+                    pad::Effect::Escape=>{host.dismiss=true;continue;},
+                    pad::Effect::Changed=>{revision+=1;host.window.window().request_redraw();},
+                    pad::Effect::Idle=>(),
+                }
+            }
+        }
         slint::platform::update_timers_and_animations();
-        draw(&mut host, &shm, &compositor, &qh, side, chat)?;
+        let pending=host.layer.as_ref().is_some_and(|layer|layer.frame_pending);
+        draw(&mut host, &shm, &compositor, &qh, side, chat,&navigation,&mut permit)?;
+        if !pending && host.layer.as_ref().is_some_and(|layer|layer.frame_pending){submitted=revision;}
         dispatch(&mut queue, &mut host)?;
     }
     drop(host.layer.take());
@@ -4186,6 +4318,131 @@ mod tests {
                 .save(path)
                 .unwrap();
         }
+    }
+
+    #[test]
+    fn gamepad_desktop_overlay_focus_scroll_and_activate() {
+        use crate::input::PadFrame;
+        let mailbox=Arc::new(Mutex::new(Mailbox::default()));
+        let Scene{window,view,..}=scene(&mailbox,Side::Right).unwrap();
+        window.set_size(PhysicalSize::new(WIDTH,HEIGHT));view.show().unwrap();
+        let mut panel=sample_panel();
+        for token in 5..=30 { panel.people.push(Person{token,name:format!("Friend {token}"),presence:"Online".into(),online:true}); }
+        apply_panel(&view,&panel,None);
+        let mut nav=pad::Navigation::default();let mut at=Instant::now();
+        let mut tap=|c:&mut pad::Navigation,key:usize|{
+            let mut s=PadFrame::default();
+            at+=Duration::from_millis(20);c.input(&s,at,true,view.window());
+            if key==99{return pad::Effect::Idle;}if key==98{s.left_y=0.9;}else{s.buttons[key]=true;}at+=Duration::from_millis(20);c.input(&s,at,true,view.window())
+        };
+        tap(&mut nav,99);
+        let first=nav.selected().unwrap().center();
+        let mut buf=vec![0;WIDTH as usize*HEIGHT as usize*4];nav.paint(&mut buf,WIDTH,HEIGHT);
+        assert!(buf.chunks_exact(4).filter(|p|*p==0xff8affbdu32.to_ne_bytes()).count()>100);
+        tap(&mut nav,15);assert!(nav.selected().unwrap().center().x>first.x);
+        tap(&mut nav,14);assert_eq!(nav.selected().unwrap().center(),first);
+        for i in 1..20 {assert_eq!(tap(&mut nav,if i%2==0{13}else{98}),pad::Effect::Changed,"{i}");}
+        assert!(nav.selected().unwrap().center().y<HEIGHT as f32);
+        tap(&mut nav,0);assert_eq!(mailbox.lock().unwrap().actions.pop_front(),Some(Action::OpenChat(20)));
+        tap(&mut nav,12);tap(&mut nav,0);assert_eq!(mailbox.lock().unwrap().actions.pop_front(),Some(Action::OpenChat(19)));
+        let mut stick=PadFrame::default();
+        nav.input(&stick,at,true,view.window());stick.left_y=0.25;
+        assert_eq!(nav.input(&stick,at,true,view.window()),pad::Effect::Idle);
+        stick.left_y=-0.9;assert_eq!(nav.input(&stick,at,true,view.window()),pad::Effect::Changed);
+        for _ in 0..3{at+=Duration::from_millis(100);assert_eq!(nav.input(&stick,at,true,view.window()),pad::Effect::Idle);}
+        at+=Duration::from_millis(100);assert_eq!(nav.input(&stick,at,true,view.window()),pad::Effect::Changed);
+        stick.left_y=0.;stick.right_y=1.;at+=Duration::from_millis(35);
+        assert_eq!(nav.input(&stick,at,true,view.window()),pad::Effect::Changed);assert!(nav.selected().is_some());
+        nav.invalidate();let mut held=PadFrame::default();held.buttons[0]=true;nav.input(&held,at,true,view.window());assert!(mailbox.lock().unwrap().actions.is_empty());
+        assert!(!pad::back(&view));view.set_chat_open(true);assert!(pad::back(&view));
+        assert_eq!(mailbox.lock().unwrap().actions.pop_front(),Some(Action::CloseChat));
+        let mut s=PadFrame::default();nav.typing(&s,at);s.buttons[0]=true;
+        assert_eq!(nav.typing(&s,at),pad::Effect::Idle);s.buttons[0]=false;nav.typing(&s,at);s.buttons[1]=true;
+        assert_eq!(nav.typing(&s,at),pad::Effect::Escape);
+    }
+
+    #[test]
+    fn gamepad_desktop_overlay_friend_refresh_chat_and_history() {
+        use crate::input::PadFrame;
+        let mailbox=Arc::new(Mutex::new(Mailbox::default()));
+        let Scene{window,view,compose,..}=scene(&mailbox,Side::Right).unwrap();
+        window.set_size(PhysicalSize::new(WIDTH,HEIGHT));view.show().unwrap();
+        let mut panel=sample_panel();
+        for token in 5..=18 { panel.people.push(Person{token,name:format!("Friend {token}"),presence:"Online".into(),online:true}); }
+        let mut nav=pad::Navigation::default();let mut at=Instant::now();
+        let apply=|nav:&mut pad::Navigation,p:&Panel,old:Option<&Panel>|{
+            apply_panel(&view,p,old);view.set_can_compose(p.chat.is_some());nav.panel(&view);
+            slint::platform::update_timers_and_animations();view.window().take_snapshot().unwrap();
+        };
+        let mut tick=|nav:&mut pad::Navigation,key:usize|{
+            let mut s=PadFrame::default();
+            match key {90=>s.left_y=0.9,91=>{s.left_y=0.59;s.left_x=0.63;},92=>s.left_y=-0.9,93=>s.right_y=-1.,99=>(),k=>s.buttons[k]=true}
+            at+=Duration::from_millis(35);nav.input(&s,at,true,view.window())
+        };
+        apply(&mut nav,&panel,None);tick(&mut nav,99);let start=nav.selected();
+        tick(&mut nav,90);let row=nav.selected();assert_ne!(start,row);
+        tick(&mut nav,91);assert_eq!(nav.selected(),row,"diagonal jitter");
+        tick(&mut nav,92);assert_eq!(nav.selected(),start,"immediate reversal");
+        for _ in 1..12 {tick(&mut nav,99);tick(&mut nav,13);}
+        let previous=panel.clone();panel.people.reverse();apply(&mut nav,&panel,Some(&previous));
+        tick(&mut nav,0);assert!(mailbox.lock().unwrap().actions.is_empty());
+        tick(&mut nav,99);tick(&mut nav,0);assert_eq!(mailbox.lock().unwrap().actions.pop_front(),Some(Action::OpenChat(12)));
+        let mut chat=panel.clone();chat.chat=Some(Chat{token:12,name:"Friend 12".into(),messages:(1..=30).map(|i|Message{author:"Fixture".into(),text:format!("Message {i}"),time:"12:00".into(),mine:false}).collect(),..Default::default()});
+        window.set_size(PhysicalSize::new(CHAT_WIDTH,HEIGHT));apply(&mut nav,&chat,Some(&panel));
+        tick(&mut nav,99);let editor=nav.selected();view.invoke_scroll_end();
+        tick(&mut nav,93);assert!(view.get_history_gap()>10.);assert_eq!(nav.selected(),editor);
+        tick(&mut nav,99);tick(&mut nav,0);assert!(compose.replace(false));
+        assert!(pad::back(&view));assert_eq!(mailbox.lock().unwrap().actions.pop_front(),Some(Action::CloseChat));
+        window.set_size(PhysicalSize::new(WIDTH,HEIGHT));apply(&mut nav,&previous,Some(&chat));
+        tick(&mut nav,99);tick(&mut nav,0);assert_eq!(mailbox.lock().unwrap().actions.pop_front(),Some(Action::OpenChat(12)));
+    }
+
+    #[test]
+    fn gamepad_desktop_overlay_uses_exact_slint_hit_targets() {
+        use crate::input::PadFrame;
+        use pad::{Navigation,Effect};
+        let mailbox=Arc::new(Mutex::new(Mailbox::default()));
+        let Scene{window,view,..}=scene(&mailbox,Side::Right).unwrap();
+        window.set_size(PhysicalSize::new(WIDTH,HEIGHT));
+        view.show().unwrap();
+        let mut panel=sample_panel();
+        apply_panel(&view,&panel,None);
+        let mut nav=Navigation::default();
+        let mut at=Instant::now();
+        let mut tick=|nav:&mut Navigation,button:Option<usize>,visible:bool| {
+            let mut sample=PadFrame::default();
+            if let Some(i)=button {if i==17{sample.left_y=1.;}else{sample.buttons[i]=true;}}
+            at+=Duration::from_millis(20);
+            nav.input(&sample,at,visible,view.window())
+        };
+        tick(&mut nav,Some(9),true);
+        tick(&mut nav,None,true);
+        let y=nav.selected().unwrap().center().y;
+        tick(&mut nav,Some(17),true);
+        assert!(nav.selected().unwrap().center().y>y);
+        tick(&mut nav,None,true);tick(&mut nav,Some(12),true);
+        tick(&mut nav,None,true);
+        tick(&mut nav,Some(0),false);
+        tick(&mut nav,Some(0),true);
+        assert!(mailbox.lock().unwrap().actions.is_empty());
+        tick(&mut nav,None,true);
+        tick(&mut nav,Some(0),true);
+        tick(&mut nav,Some(0),true);
+        assert_eq!(mailbox.lock().unwrap().actions.drain(..).collect::<Vec<_>>(),vec![Action::OpenChat(1)]);
+        let previous=panel.clone();
+        panel.incoming_title="Game invitations".into();panel.accept_label="Accept".into();
+        panel.incoming=vec![IncomingInvite{token:14400,title:"Fixture title".into(),detail:"Invitation from Fixture sender".into(),enabled:true}];
+        apply_panel(&view,&panel,Some(&previous));
+        nav.invalidate();
+        tick(&mut nav,None,true);tick(&mut nav,Some(0),true);
+        assert_eq!(mailbox.lock().unwrap().actions.pop_front(),Some(Action::AcceptIncoming(14400)));
+        let previous=panel.clone();panel.incoming[0].enabled=false;
+        apply_panel(&view,&panel,Some(&previous));
+        tick(&mut nav,None,true);tick(&mut nav,Some(0),true);
+        assert!(mailbox.lock().unwrap().actions.is_empty());
+        tick(&mut nav,None,true);assert_eq!(tick(&mut nav,Some(1),true),Effect::Escape);
+        nav.invalidate();let mut bytes=vec![0;4*20*20];nav.paint(&mut bytes,20,20);
+        assert!(bytes.iter().all(|v|*v==0));
     }
 
     #[test]

@@ -158,6 +158,13 @@ impl Owner {
     }
 }
 
+pub(crate) fn keyboard(bottom: bool) {
+    if !crate::deck_guide::gamescope() {return;}
+    let y = if bottom { 600 } else { 120 };
+    let _ = thread::Builder::new().name("nexus-overlay-keyboard".into()).spawn(move || {
+        let _ = request(format!("steam://open/keyboard?XPosition=0&YPosition={y}&Width=480&Height=40&Mode=0"));
+    });
+}
 fn request(url: String) -> io::Result<()> {
     if !crate::steam_install::running()? {
         return Err(io::Error::new(
