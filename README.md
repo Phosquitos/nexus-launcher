@@ -1,3 +1,5 @@
+![Nexus Launcher · Juegos en Linux](cabecera-proyecto.svg)
+
 <div align="center">
 
 <img src="assets/icon.png" width="96" alt="Nexus Launcher" />
